@@ -20,6 +20,11 @@ public final class CodeRunTool: AgentTool {
         + "(or call it from here via subprocess). "
         + "Supported languages: python (default), swift, bash/sh/zsh, node, ruby, perl, php. "
         + "Killed after 30s unless overridden."
+        + " Output is classified and compressed before entering context; the FULL output "
+        + "(ANSI/progress/control chars normalized) is appended as an id-tagged segment "
+        + "to logs/<yyyy-MM-dd>.log. To read omitted parts, use the exact retrieval commands "
+        + "printed in the result hint (shell_run sed -n 'A,Bp' by line range; "
+        + "file_tools only works for small logs)."
     public let destructive = true
 
     private let config: AgentConfig
@@ -92,6 +97,9 @@ public final class CodeRunTool: AgentTool {
             try code.write(to: scriptURL, atomically: true, encoding: .utf8)
 
             let callbacks = self.callbacks
+            let startedAt = Date()
+            let log = ShellOutputLog(workspace: config.workspace,
+                                     tool: "code_run", command: code, date: startedAt)
             // Python 代码通过 sitecustomize 注入「工作区外禁写 + L0/L1 记忆禁写」
             // 护栏。其他语言没有可注入的等价钩子，只依赖 shouldConfirm 的风险判定
             // 与文件工具侧的守卫（shell/MCP 属 OS 级能力，无法在此层拦截）。
@@ -119,55 +127,57 @@ public final class CodeRunTool: AgentTool {
                 currentDirectory: workspace,
                 environment: environment,
                 timeout: timeout,
+                logTee: log,
                 shouldCancel: { callbacks?.isCancelled() ?? false })
 
             if let launchError = outcome.launchError {
+                log.discard()
                 return .fail(launchError)
             }
 
-            let output = ToolSupport.combineOutput(stdout: outcome.stdout,
-                                                   stderr: outcome.stderr)
+            let duration = Date().timeIntervalSince(startedAt)
+            let rawOutput = ToolSupport.combineOutput(stdout: outcome.stdout,
+                                                      stderr: outcome.stderr)
+            let trimmed = rawOutput.trimmingCharacters(in: .whitespacesAndNewlines)
+            let succeeded = !outcome.cancelled && !outcome.timedOut && outcome.exitCode == 0
 
+            // 防幻觉提示（原 code_run 行为）：交给处理器的 note 段，不塞回输出正文。
+            var notes: [String] = []
+            if succeeded && trimmed.isEmpty {
+                notes.append("脚本执行成功但没有任何输出；未产生结果或完成确认。"
+                    + "批量任务必须显式打印处理数量与结果，禁止据此声称完成")
+            } else if succeeded && !Self.hasCompletionCount(trimmed) {
+                notes.append("输出中没有完成计数（如 DONE count=N）。"
+                    + "不要仅凭 exit 0 就声称任务已完成；批量任务须打印实际处理数量。")
+            }
+
+            let invocation = ShellInvocation(
+                tool: "code_run", command: code,
+                stdout: outcome.stdout, stderr: outcome.stderr,
+                exitCode: outcome.exitCode, duration: duration,
+                timedOut: outcome.timedOut, cancelled: outcome.cancelled,
+                workspace: config.workspace, notes: notes)
+            let processed = ShellOutputProcessor.process(invocation, log: log)
+
+            // error 字段只保留一行摘要（内核失败账本会取前 300 字符），
+            // 结构化片段通过 contextProcessed 的 toMessage() 展示。
+            // 注意：stderr 非空 ≠ 失败。pip 警告、DeprecationWarning、进度信息
+            // 都写 stderr；早期版本一有 stderr 就 return success:false，会让
+            // 成功脚本被计进 failStreak、触发「连续失败」恢复提示去换方案重试。
+            let shortError: String
             if outcome.cancelled {
-                var message = "用户取消了对话，代码执行被中断"
-                if !output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    message += "\n[取消前已产生的输出]\n\(String(output.suffix(3000)))"
-                }
-                return .fail(message)
+                shortError = "用户取消了对话，代码执行被中断"
+            } else if outcome.timedOut {
+                shortError = "Code execution timed out after \(Int(timeout))s"
+            } else if let code = outcome.exitCode {
+                let hint = ToolSupport.firstErrorLine(outcome.stderr)
+                shortError = "Exit code \(code)" + (hint.isEmpty ? "" : ": " + hint)
+            } else {
+                shortError = "进程未能被回收（可能仍在运行或被信号终止）"
             }
-
-            if outcome.timedOut {
-                var message = "Code execution timed out after \(Int(timeout))s"
-                if !output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    message += "\n[超时前已产生的输出]\n\(String(output.suffix(3000)))"
-                }
-                return .fail(message)
-            }
-
-            if outcome.exitCode == 0 {
-                // 防幻觉：脚本成功退出 ≠ 任务成功完成。批量任务若没有显式打印
-                // 完成计数，模型容易把「exit 0」当成「全量完成」并编造结果。
-                // 只在输出里确实有计数确认时保持原样；否则追加轻量提示。
-                let trimmed = output.trimmingCharacters(in: .whitespacesAndNewlines)
-                if trimmed.isEmpty {
-                    return .ok("(脚本执行成功但没有任何输出；未产生结果或完成确认。"
-                        + "批量任务必须显式打印处理数量与结果，禁止据此声称完成)")
-                }
-                if !Self.hasCompletionCount(trimmed) {
-                    return .ok(trimmed + "\n[提示] 输出中没有完成计数（如 DONE count=N）。"
-                        + "不要仅凭 exit 0 就声称任务已完成；批量任务须打印实际处理数量。")
-                }
-                return .ok(output)
-            }
-
-            var detail = outcome.exitCode.map { "Exit code \($0)" }
-                ?? "进程未能被回收（可能仍在运行或被信号终止）"
-            // ToolResult.toMessage 失败时只渲染 error；把 traceback 带进 error，
-            // 否则模型只看到“Exit code 1”而无从定位（对齐 Python 的做法）。
-            if !outcome.stderr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                detail += "\n" + String(outcome.stderr.suffix(3_000))
-            }
-            return ToolResult(success: false, output: output, error: detail)
+            return ToolResult(success: succeeded, output: processed.rendered,
+                              error: succeeded ? "" : shortError,
+                              contextProcessed: true)
         } catch {
             return ToolSupport.failure(error)
         }
@@ -176,12 +186,16 @@ public final class CodeRunTool: AgentTool {
     /// 输出中是否有明确的「完成计数」凭证。若脚本打印了处理数量
     /// （`DONE count=N` / `processed N` / `wrote N` / `已完成 N 个` 等），
     /// 认为模型有据可依，无需追加防幻觉提示。
+    /// ASCII 词必须按词边界匹配：`count` 不能命中 `discount`、
+    /// `done` 不能命中 `abandoned`、`wrote` 不能命中 `rewrote`，
+    /// 否则「没打印数量的输出」会被误认为有完成凭证、漏掉防幻觉提醒。
     private static func hasCompletionCount(_ output: String) -> Bool {
-        let patterns = [
-            "DONE", "done", "count", "COUNT", "processed", "PROCESSED",
-            "wrote", "WROTE", "written", "saved", "已完成", "已处理", "已写入",
-        ]
-        guard patterns.contains(where: { output.contains($0) }) else { return false }
+        let wordRegex = #"\b(done|count|processed|wrote|written|saved)\b"#
+        guard output.range(of: wordRegex,
+                           options: [.regularExpression, .caseInsensitive]) != nil
+            || ["已完成", "已处理", "已写入"].contains(where: { output.contains($0) }) else {
+            return false
+        }
         // 必须同时出现数字，避免只有 "done" 字样却无实际数量。
         return output.unicodeScalars.contains(where: { (s: Unicode.Scalar) in
             s.value >= 48 && s.value <= 57

@@ -282,11 +282,13 @@ final class LegacyExcelExtractorTests: XCTestCase {
                 (3, "yyyy-mm-dd"),
             ],
             xfFormatIDs: [0, 1, 2, 3])
-        let doc = try LegacyExcelExtractor().extract(url: try write(builder.build()))
-        XCTAssertTrue(doc.text.contains("¥"), "货币符号应保留")
-        XCTAssertTrue(doc.text.contains("1,234,567"), "千分位分隔符应保留")
-        XCTAssertTrue(doc.text.contains("1900-02-29"), "序列号 60 是 Excel 虚构闰日")
-        XCTAssertNotNil(doc.metadata["skipped_cells"])
+        let output = try LegacyExcelExtractor().extract(url: try write(builder.build()))
+        XCTAssertTrue(output.markdown.contains("¥"), "货币符号应保留：\(output.markdown)")
+        XCTAssertTrue(output.markdown.contains("1,234,567"),
+                      "千分位分隔符应保留：\(output.markdown)")
+        XCTAssertTrue(output.markdown.contains("1900-02-29"),
+                      "序列号 60 是 Excel 虚构闰日：\(output.markdown)")
+        XCTAssertNotNil(output.metadata["skipped_cells"])
     }
 
     // MARK: - helpers

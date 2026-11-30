@@ -68,7 +68,7 @@ func headTail(_ text: String, maxChars: Int) -> String {
 
 /// 工具返回的那一刻就上硬上限。
 ///
-/// 工具内部通常已有自己的上限（file_read 200K、shell_run 200KB…），
+/// 工具内部通常已有自己的上限（file_read 200K、shell_run/code_run 每路 20K…），
 /// 这里是内核侧的统一兜底，保证任何工具都不可能把 MB 级内容带进上下文。
 public func l0Capture(_ raw: JSONValue?, hardCap: Int = 20_000) -> String {
     guard let raw else { return "" }

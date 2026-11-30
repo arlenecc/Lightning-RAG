@@ -2180,6 +2180,19 @@ public final class KernelLoop {
             if tc.name == "start_long_term_update", res.success {
                 distillRequested = true
             }
+            // 已处理结果仍要纳入 `remainingForTool` 的段内动态预算：否则一份
+            // 20k+ 结构化原文会原样计入 RAW 区，越顶后 `Session.windows()` 丢旧轮、
+            // 提前折叠 / CONSOLIDATE 触发 invalidateKV，KV 前缀复用被打断。
+            // `fitToBudget` 只裁正文，保住 exit_code / log_id / hint 外壳与省略标记，
+            // 也不会像 l1Trim 那样剥掉日志里的 `<...>` 原文。
+            if res.contextProcessed {
+                let captured = l0Capture(res.toMessage(),
+                                         hardCap: ShellOutputProcessor.l0ExemptCap)
+                out.append(Self.outcome(
+                    data: ShellOutputProcessor.fitToBudget(captured, maxChars: maxChars),
+                    result: res))
+                continue
+            }
             // L0：先兜住病态长度；L1：再按 RAW 区余额裁到真正要注入的长度。
             let captured = l0Capture(res.toMessage(), hardCap: l0HardCap)
             out.append(Self.outcome(data: l1Trim(captured, maxChars: maxChars),

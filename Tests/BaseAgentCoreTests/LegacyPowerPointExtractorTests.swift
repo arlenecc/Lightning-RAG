@@ -380,8 +380,9 @@ final class LegacyPowerPointExtractorTests: XCTestCase {
         ], notes: [
             .init(slideIdRef: 999, blocks: [.init(headerType: 2, text: "孤立备注")]),
         ])
-        let doc = try LegacyPowerPointExtractor().extract(url: try write(builder.build()))
-        XCTAssertTrue(doc.text.contains("孤立备注"), "未匹配备注应兜底到幻灯片")
+        let output = try LegacyPowerPointExtractor().extract(url: try write(builder.build()))
+        XCTAssertTrue(output.markdown.contains("孤立备注"),
+                      "未匹配备注应兜底到幻灯片：\(output.markdown)")
     }
 
     // MARK: - helpers

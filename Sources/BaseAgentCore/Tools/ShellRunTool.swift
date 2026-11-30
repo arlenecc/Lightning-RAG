@@ -15,6 +15,12 @@ public final class ShellRunTool: AgentTool {
         + "For CLI tools, git, pip, build scripts, etc. "
         + "This is code_run's system-side extension: use it whenever a task needs "
         + "OS-level commands rather than Python logic."
+        + " Output is classified and compressed before entering context: DATA answers are kept "
+        + "verbatim, build/test logs keep errors+summaries, success-only operations fold to one line. "
+        + "The FULL output (ANSI/progress/control chars normalized) is appended "
+        + "as an id-tagged segment to logs/<yyyy-MM-dd>.log. "
+        + "To read omitted parts, use the exact retrieval commands printed in the result "
+        + "hint (shell_run sed -n 'A,Bp' by line range; file_tools only works for small logs)."
     public let destructive = true
 
     private let config: AgentConfig
@@ -100,6 +106,9 @@ public final class ShellRunTool: AgentTool {
             }
 
             let callbacks = self.callbacks
+            let startedAt = Date()
+            let log = ShellOutputLog(workspace: config.workspace,
+                                     tool: "shell_run", command: command, date: startedAt)
             let outcome = await ToolProcessRunner.run(
                 executable: executable,
                 arguments: ["-c", command],
@@ -109,43 +118,44 @@ public final class ShellRunTool: AgentTool {
                     ? nil
                     : ToolSupport.sanitizedEnvironment(overrides: extraEnv),
                 timeout: timeout,
+                logTee: log,
                 shouldCancel: { callbacks?.isCancelled() ?? false })
 
             if let launchError = outcome.launchError {
+                log.discard()
                 return .fail(launchError)
             }
 
-            let output = ToolSupport.combineOutput(stdout: outcome.stdout,
-                                                   stderr: outcome.stderr)
+            let duration = Date().timeIntervalSince(startedAt)
+            let invocation = ShellInvocation(
+                tool: "shell_run", command: command,
+                stdout: outcome.stdout, stderr: outcome.stderr,
+                exitCode: outcome.exitCode, duration: duration,
+                timedOut: outcome.timedOut, cancelled: outcome.cancelled,
+                workspace: config.workspace)
+            let processed = ShellOutputProcessor.process(invocation, log: log)
 
-            // ToolResult.toMessage 失败时只渲染 error；把截断后的输出并入
-            // error，否则模型只看到「Exit code 1」而无从定位（对齐 code_run）。
-            func withOutput(_ message: String) -> String {
-                let tail = output.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !tail.isEmpty else { return message }
-                return message + "\n[命令输出（尾部）]\n\(String(tail.suffix(3_000)))"
-            }
-
+            // 失败时 toMessage() 会展示结构化 output（contextProcessed），
+            // error 只放一行短摘要供内核失败账本/恢复提示使用；成功时 error 必须为空，
+            // 否则 stderr 里的普通警告会被误当成失败原因（与 code_run 保持一致）。
+            let shortError: String
             if outcome.cancelled {
-                return ToolResult(success: false, output: output,
-                                  error: withOutput("用户取消了对话，命令被中断"))
+                shortError = "用户取消了对话，命令被中断"
+            } else if outcome.timedOut {
+                shortError = "Command timed out after \(Int(timeout))s: "
+                    + String(command.prefix(200))
+            } else if let code = outcome.exitCode {
+                let hint = ToolSupport.firstErrorLine(outcome.stderr)
+                shortError = "Exit code \(code)" + (hint.isEmpty ? "" : ": " + hint)
+            } else {
+                shortError = "进程未能被回收（可能仍在运行或被信号终止）"
             }
-
-            if outcome.timedOut {
-                return ToolResult(
-                    success: false,
-                    output: output,
-                    error: withOutput("Command timed out after \(Int(timeout))s: "
-                        + String(command.prefix(200))))
-            }
-
-            if outcome.exitCode == 0 {
-                return .ok(output.isEmpty ? "(no output)" : output)
-            }
-
-            let detail = outcome.exitCode.map { "Exit code \($0)" }
-                ?? "进程未能被回收（可能仍在运行或被信号终止）"
-            return ToolResult(success: false, output: output, error: withOutput(detail))
+            let succeeded = !outcome.cancelled && !outcome.timedOut && outcome.exitCode == 0
+            return ToolResult(
+                success: succeeded,
+                output: processed.rendered,
+                error: succeeded ? "" : shortError,
+                contextProcessed: true)
         } catch {
             return ToolSupport.failure(error)
         }

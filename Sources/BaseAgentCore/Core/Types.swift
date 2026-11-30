@@ -213,21 +213,31 @@ public struct ToolResult: Sendable {
     public var shouldExit: Bool
     /// 结构化指标（如 RAG 最高相似度），供内核决策使用，不展示给模型。
     public var metrics: [String: Double]
+    /// true 表示工具已自行完成「分类压缩 + 预算控制 + 全量日志落盘」。
+    /// 内核 `Loop.toOutcomes` 对这类结果走 L0 硬顶 + `ShellOutputProcessor.fitToBudget`
+    /// 的专用二次收紧，只跳过 `l1Trim`：通用 head/tail 与 HTML 降噪会破坏带行号/
+    /// 省略标记的结构化结果，还会把尾部的 log_id / hint 一并裁掉。
+    public var contextProcessed: Bool
 
     public init(success: Bool, output: String = "", error: String = "",
-                shouldExit: Bool = false, metrics: [String: Double] = [:]) {
+                shouldExit: Bool = false, metrics: [String: Double] = [:],
+                contextProcessed: Bool = false) {
         self.success = success
         self.output = output
         self.error = error
         self.shouldExit = shouldExit
         self.metrics = metrics
+        self.contextProcessed = contextProcessed
     }
 
     public static func ok(_ output: String) -> ToolResult { .init(success: true, output: output) }
     public static func fail(_ error: String) -> ToolResult { .init(success: false, error: error) }
 
     public func toMessage() -> String {
-        success ? output : (error.isEmpty ? "ERROR: unknown" : "ERROR: \(error)")
+        // 已压缩结果无论成功失败都展示结构化 output；失败账本仍用短的 error 字段，
+        // 避免把 2 万字符片段灌进 [System] 恢复提示（见 Loop.resultOK）。
+        if contextProcessed { return output.isEmpty ? "ERROR: \(error)" : output }
+        return success ? output : (error.isEmpty ? "ERROR: unknown" : "ERROR: \(error)")
     }
 }
 

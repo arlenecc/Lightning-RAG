@@ -24,7 +24,7 @@ public enum ToolError: Error, LocalizedError {
 // MARK: - 公共辅助
 
 /// 基础工具层共享的辅助函数：工作区路径安全解析、参数校验、体积/超时限制、
-/// head+tail 截断、受限进程执行、HTML/Markdown 文本化与错误包装。
+/// 确认提示的文本截断、受限进程执行、HTML/Markdown 文本化与错误包装。
 public enum ToolSupport {
 
     // MARK: 限制常量（对齐 Python tools）
@@ -35,8 +35,11 @@ public enum ToolSupport {
     public static let maxWriteChars = 5 * maxReadChars
     /// file_modify 允许整文件读入的最大字节数。
     public static let maxModifyBytes = 10 * 1024 * 1024
-    /// shell_run/code_run 单路 stdout/stderr 的字符上限。
-    public static let maxOutputChars = 200_000
+    /// shell_run/code_run 单路采集的安全网（不是进上下文的预算）。
+    /// 采集层不再做 head/tail 截断：输出要完整交给 ShellOutputProcessor，
+    /// 由体裁分类 / 显著性抽取 / 动态预算决定什么进上下文。
+    /// 这里只兜住失控进程（如 `yes` 跑满超时），正常输出远达不到该值。
+    public static let maxOutputChars = 4 * 1024 * 1024
     /// 进程超时的上下限（秒）。
     public static let minTimeout: Double = 1
     public static let maxTimeout: Double = 600
@@ -427,6 +430,16 @@ public enum ToolSupport {
     public static func combineOutput(stdout: String, stderr: String) -> String {
         guard !stderr.isEmpty else { return stdout }
         return stdout + (stdout.isEmpty ? "" : "\n") + "[stderr]\n" + stderr
+    }
+
+    /// shell_run / code_run 失败时给内核失败账本的一行线索（stderr 首个非空行）。
+    /// 只用于「已经判定失败」的结果：stderr 非空本身**不是**失败信号，
+    /// pip / Python / 构建工具常把警告与进度写到 stderr。
+    public static func firstErrorLine(_ stderr: String, limit: Int = 200) -> String {
+        guard let first = stderr.split(separator: "\n").first(where: {
+            !$0.trimmingCharacters(in: .whitespaces).isEmpty
+        }) else { return "" }
+        return String(first.prefix(limit))
     }
 
     // MARK: UTF-8 解码
@@ -1255,62 +1268,40 @@ public enum ToolSupport {
 
 /// 线程安全的有界输出收集器：保留头部与尾部，中间截断。
 /// `readabilityHandler` 在内部队列回调，多个数据块会并发进入。
+///
+/// 采集层只做一件事：按到达顺序完整累积解码后的 stdout/stderr，交给
+/// `ShellOutputProcessor` 做分类压缩。**不再做 head/tail 截断**——那会在
+/// 处理器看到数据之前就丢掉中间内容，导致 DATA 类输出被误判为「只有头尾」。
+/// `limit` 只是防止失控进程打爆内存的兜底，触发时保留前缀并显式标注。
 public final class BoundedOutputCollector: @unchecked Sendable {
     private let lock = NSLock()
     private let limit: Int
-    private let headBudget: Int
-    private let tailBudget: Int
-    private var head = ""
-    private var tail = ""
-    private var truncated = false
+    private var text = ""
+    private var overflow = false
 
-    public init(limit: Int = ToolSupport.maxOutputChars, tailRatio: Double = 0.25) {
-        self.limit = limit
-        let tail = Int(Double(limit) * tailRatio)
-        self.tailBudget = tail
-        self.headBudget = max(0, limit - tail)
+    public init(limit: Int = ToolSupport.maxOutputChars) {
+        self.limit = max(1, limit)
     }
 
-    public func feed(_ text: String) {
-        guard !text.isEmpty else { return }
+    public func feed(_ chunk: String) {
+        guard !chunk.isEmpty else { return }
         lock.lock()
         defer { lock.unlock() }
-
-        if !truncated {
-            let room = headBudget - head.count
-            if text.count <= room {
-                head += text
-                return
-            }
-            if room > 0 {
-                head += String(text.prefix(room))
-                truncated = true
-                appendTail(String(text.dropFirst(room)))
-            } else {
-                truncated = true
-                appendTail(text)
-            }
+        guard !overflow else { return }
+        let room = limit - text.count
+        if chunk.count <= room {
+            text += chunk
             return
         }
-        appendTail(text)
-    }
-
-    private func appendTail(_ text: String) {
-        guard !text.isEmpty else { return }
-        tail += text
-        if tail.count > tailBudget {
-            tail = String(tail.suffix(tailBudget))
-        }
+        if room > 0 { text += String(chunk.prefix(room)) }
+        overflow = true
     }
 
     public func value() -> String {
         lock.lock()
         defer { lock.unlock() }
-        var text = head
-        if truncated {
-            text += "\n… [输出超过 \(limit) 字符，中间已截断] …"
-        }
-        return text + tail
+        guard overflow else { return text }
+        return text + "\n… [输出超过 \(limit) 字符，后续内容未采集；完整输出见日志] …"
     }
 }
 
@@ -1351,6 +1342,7 @@ public enum ToolProcessRunner {
                            currentDirectory: String? = nil,
                            environment: [String: String]? = nil,
                            timeout: Double,
+                           logTee: ShellOutputLog? = nil,
                            shouldCancel: @escaping () -> Bool = { false }) async -> ProcessOutcome {
         let outCollector = BoundedOutputCollector()
         let errCollector = BoundedOutputCollector()
@@ -1380,8 +1372,10 @@ public enum ToolProcessRunner {
         // 启动成功后再挂读取回调：管道里已有的数据会在 handler 安装后立即到达。
         drainGroup.enter()
         drainGroup.enter()
-        attachReader(stdoutPipe.fileHandleForReading, collector: outCollector, group: drainGroup)
-        attachReader(stderrPipe.fileHandleForReading, collector: errCollector, group: drainGroup)
+        attachReader(stdoutPipe.fileHandleForReading, collector: outCollector,
+                     group: drainGroup, tee: logTee, channel: .stdout)
+        attachReader(stderrPipe.fileHandleForReading, collector: errCollector,
+                     group: drainGroup, tee: logTee, channel: .stderr)
 
         let deadline = Date().addingTimeInterval(timeout)
         var timedOut = false
@@ -1436,7 +1430,9 @@ public enum ToolProcessRunner {
 
     private static func attachReader(_ handle: FileHandle,
                                      collector: BoundedOutputCollector,
-                                     group: DispatchGroup) {
+                                     group: DispatchGroup,
+                                     tee: ShellOutputLog? = nil,
+                                     channel: ShellOutputLog.Channel = .stdout) {
         let eof = EOFGuard()
         let decoder = UTF8StreamDecoder()
         handle.readabilityHandler = { readable in
@@ -1449,6 +1445,11 @@ public enum ToolProcessRunner {
                 }
                 return
             }
+            // 原始字节旁路写临时文件；解码文本侧全量交给后续处理器分类压缩，
+            // 采集层不再做 head/tail 截断。日志段在 finalize 时逐行规范化
+            // （去 ANSI / \r 进度中间帧 / 控制字符）后落盘，内容行全保留，
+            // 但每路有 maxBytesPerStream 字节硬顶。
+            tee?.append(data, channel: channel)
             collector.feed(decoder.decode(data))
         }
     }

@@ -15,6 +15,11 @@ public final class ScheduleTaskTool: AgentTool, ShutdownableTool {
         + "(`time` only), weekly on a weekday at HH:mm (`weekday` + `time`, "
         + "weekday 1=Monday … 7=Sunday), one specific date at HH:mm (`date` + `time`, "
         + "date=YYYY-MM-DD), or a one-shot delay from now (`in_minutes` or `in_hours`). "
+        + "IMPORTANT: for 'every day at HH:mm' (e.g. '每天8点') ALWAYS use "
+        + "`time=\"08:00\"` (daily). NEVER use `every_minutes=1440` for that — "
+        + "it means 'every 24 hours from creation time' and will drift away from "
+        + "the intended wall-clock hour. Use `every_minutes` only when the user "
+        + "explicitly wants a fixed interval (e.g. '每3小时'). "
         + "Use exactly one of these rule sets. The `prompt` is executed later by you "
         + "(the agent) and may call any tool — external MCP tools, shell_run, code_run, "
         + "file_tools, rag_tools, web_scan — so it must contain every detail needed "
@@ -60,8 +65,9 @@ public final class ScheduleTaskTool: AgentTool, ShutdownableTool {
                 "every_minutes": ToolSupport.numberProperty(
                     "周期触发：每多少分钟执行一次（范围 1-10080；与其它规则互斥）"),
                 "time": ToolSupport.stringProperty(
-                    "触发时刻，24 小时制 \"HH:mm\"（如 \"09:30\"）。单独使用=每天；"
-                    + "配合 weekday=每周；配合 date=指定日期一次性"),
+                    "触发时刻，24 小时制 \"HH:mm\"（如 \"09:30\"）。单独使用=每天固定时刻；"
+                    + "配合 weekday=每周；配合 date=指定日期一次性。"
+                    + "「每天8点」必须用 time=\"08:00\"，不要用 every_minutes=1440"),
                 "weekday": ToolSupport.numberProperty(
                     "每周触发的星期：1=周一 … 7=周日（需配合 time；create）"),
                 "date": ToolSupport.stringProperty(
