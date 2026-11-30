@@ -338,11 +338,24 @@ final class ShellOutputProcessorTests: XCTestCase {
         let lines = (1...120).map {
             "2026-11-30 12:00:0\($0 % 10) INFO worker-\($0) handled request in \($0)ms"
         }
-        let result = process(command: "tail -n 200 app.log",
+        // 体裁兜底只作用于未知命令（自定义脚本/CLI）。
+        let result = process(command: "mycli --verbose",
                              stdout: lines.joined(separator: "\n"))
         XCTAssertEqual(result.classification, "LOG")
         XCTAssertTrue(result.rendered.contains("[日志流] 折叠"),
-                      "真日志流即使由 cat/tail 产出也要按 LOG 抽取")
+                      "未知命令输出的真日志流要按 LOG 抽取")
+    }
+
+    func testDataCommandOutputIsNotDemotedToLogByGenre() {
+        let lines = (1...120).map {
+            "2026-11-30 12:00:0\($0 % 10) INFO worker-\($0) handled request in \($0)ms"
+        }
+        let result = process(command: "tail -n 200 app.log",
+                             stdout: lines.joined(separator: "\n"))
+        XCTAssertEqual(result.classification, "DATA",
+                       "DATA 集合命令的输出即答案，禁止语义删减，不能因内容像日志流就被当 LOG 压缩")
+        XCTAssertEqual(result.omittedLines, 0)
+        XCTAssertFalse(result.rendered.contains("[日志流] 折叠"))
     }
 
     func testBracketInfoLineIsNotMisclassifiedAsJSON() {
@@ -703,7 +716,7 @@ final class ShellOutputProcessorTests: XCTestCase {
         XCTAssertEqual(process(command: "awk 'NR>=1' app.log", stdout: raw).classification,
                        "DATA")
         XCTAssertEqual(process(command: "tail -n 120 app.log", stdout: raw).classification,
-                       "LOG", "浏览日志仍按 LOG 抽取，避免几万行 INFO 灌进上下文")
+                       "DATA", "tail 属 DATA 集合：输出即答案，必须整份保留，不能被日志流体裁降级成 LOG")
     }
 
     func testVerbatimRetrievalBeatsErrorishGenreWhenReadingBackErrorDetails() {

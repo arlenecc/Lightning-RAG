@@ -1035,23 +1035,24 @@ public enum ShellOutputProcessor {
             // 只有明确的测试/编译/异常日志才按 LOG 抽取。
             return errorish.contains(genre) ? .log : .data
         }
-        // 精确取行/回查命令优先于**所有体裁判定**：回查最常见的目标恰恰是
+        // 精确取行/回查命令优先于**所有判定**：回查最常见的目标恰恰是
         // 错误段，内容必然命中 Traceback / FAIL / error 等 errorish 体裁，
-        // 若放在 errorish 之后就会被激进压缩，等于回查不到原文。
+        // 若被体裁抢先就会被激进压缩，等于回查不到原文。
         // 限定「整条命令都是取行/只读数据类」，避免 `pytest | sed -n ...`
         // 这类真实测试输出被误判成 DATA 而不压缩。
         let programs = segments.compactMap { $0.first }
         let hasVerbatim = programs.contains { verbatimCommands.contains($0) }
-        // `cat`/`tail`/`head` 同属 dataCommands，但它们常用于「浏览日志」，
-        // 必须继续让 `.log` 体裁生效；只有真正指定行范围/模式的取行命令才豁免。
         let verbatimOnly = hasVerbatim && programs.allSatisfy {
             !logCommands.contains($0)
                 && (verbatimCommands.contains($0) || dataCommands.contains($0))
         }
         if verbatimOnly { return .data }
-        if errorish.contains(genre) { return .log }
-        if genre == .diff { return .gitData }
 
+        // 命令集判定优先于**一切体裁判定**：DATA 集合的定义是「输出即答案，
+        // 禁止语义删减」。`cat app.log`、`tail -n 200 app.log`、
+        // `head traceback.txt` 等 DATA 命令的输出必须整份保留，
+        // 不能因为内容像日志流/错误栈就被当 LOG 激进压缩
+        // （超预算时仍走 genericFallback head/tail 兜底，有标记可回查）。
         var hasLog = false, hasData = false, hasEffect = false, hasGitData = false
         for tokens in segments {
             guard let first = tokens.first else { continue }
@@ -1076,11 +1077,13 @@ public enum ShellOutputProcessor {
         }
         if hasLog { return .log }
         if hasGitData { return .gitData }
-        // 即便命令是 cat/head/tail，输出若确为大段日志流也按 LOG 抽取显著性信息；
-        // 否则几万行 INFO/DEBUG 会原样灌进上下文。≤5000 字符仍走直返，零风险。
-        if genre == .log { return .log }
         if hasData { return .data }
         if hasEffect { return .effect }
+        // 体裁兜底：命令不在任何已知集合时（自定义脚本/CLI）按输出内容判定，
+        // 让几万行 INFO/DEBUG 的日志流与错误输出仍能被抽取压缩。
+        if errorish.contains(genre) { return .log }
+        if genre == .diff { return .gitData }
+        if genre == .log { return .log }
         return .generic
     }
 
