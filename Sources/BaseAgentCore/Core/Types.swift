@@ -145,8 +145,9 @@ public struct ChatMessage: Codable, Sendable, Equatable {
     public var name: String?
     public var toolCallID: String?
     public var toolCalls: [ToolCall]?
-    /// 可选图像附件（JPEG/PNG 字节）。本地多模态后端（llama.cpp + mmproj、
-    /// MLX VLM）消费；其它后端与 transcript/wire 序列化忽略此字段。
+    /// 可选图像附件。本地多模态后端（llama.cpp + mmproj、MLX VLM）直接消费
+    /// 原始字节；`wire()` 对 OpenAI 兼容端点只发送端点支持的格式（见 imageMIME）。
+    /// Codable（transcript/CodingKeys）不含此字段，避免改变既有 JSON 契约。
     public var images: [Data]?
 
     public init(role: Role, content: String, name: String? = nil,
@@ -165,9 +166,43 @@ public struct ChatMessage: Codable, Sendable, Equatable {
         case toolCallID = "tool_call_id"
     }
 
+    /// OpenAI 兼容视觉端点只接受 PNG / JPEG / GIF / WEBP。按文件头精确识别，
+    /// 其余格式返回 nil 由 `wire()` 跳过：伪造 MIME（把 HEIC / MP4 / BMP 标成
+    /// jpeg）只会让服务端解码失败并整轮 400。ISO-BMFF 的 `ftyp` 是
+    /// MP4/MOV/HEIC/AVIF 共用签名，不能据此判图片；本地 VLM 后端仍直接消费
+    /// `images` 原始字节，不受影响。
+    private static func imageMIME(_ data: Data) -> String? {
+        let bytes = [UInt8](data.prefix(12))
+        if bytes.starts(with: [0x89, 0x50, 0x4E, 0x47]) { return "image/png" }
+        if bytes.starts(with: [0xFF, 0xD8]) { return "image/jpeg" }
+        if bytes.starts(with: [0x47, 0x49, 0x46]) { return "image/gif" }
+        if bytes.starts(with: [0x52, 0x49, 0x46, 0x46]), bytes.count >= 12,
+           String(bytes: bytes[8..<12], encoding: .ascii) == "WEBP" { return "image/webp" }
+        return nil
+    }
+
     /// 发给 OpenAI 兼容端点的 wire 格式。
     public func wire() -> [String: Any] {
         var m: [String: Any] = ["role": role.rawValue, "content": content]
+        // 图片走 OpenAI 多模态 content 数组；旧实现 CodingKeys/wire 都忽略
+        // images，HTTP 后端会静默收不到图片且无任何报错。
+        // 只发送端点真正支持的格式：全部不支持时保持纯文本 content 字符串，
+        // 既避免伪造 MIME 造成 400，也避免空 parts 数组破坏请求体。
+        if let images, !images.isEmpty {
+            let imageParts: [[String: Any]] = images.compactMap { data in
+                guard let mime = Self.imageMIME(data) else { return nil }
+                return [
+                    "type": "image_url",
+                    "image_url": ["url": "data:\(mime);base64,\(data.base64EncodedString())"],
+                ] as [String: Any]
+            }
+            if !imageParts.isEmpty {
+                var parts: [[String: Any]] = []
+                if !content.isEmpty { parts.append(["type": "text", "text": content]) }
+                parts.append(contentsOf: imageParts)
+                m["content"] = parts
+            }
+        }
         if let name { m["name"] = name }
         if let toolCallID { m["tool_call_id"] = toolCallID }
         if let toolCalls, !toolCalls.isEmpty {
@@ -205,6 +240,16 @@ public struct ToolCall: Codable, Sendable, Equatable, Identifiable {
     }
 }
 
+/// 工具错误的结构化分类：目前**只用于日志与 trace 的离线统计**，不参与
+/// 内核重试/去重/退出决策（注入模型的错误文本与恢复提示保持既有行为）。
+/// 四个取值描述错误性质，供后续按需接入策略层。
+public enum ToolErrorKind: String, Sendable {
+    case retryable        // 瞬时错误（网络抖动、busy、429）
+    case permanent        // 参数/路径/权限/语法等，重试无意义
+    case needsUser        // 需要用户确认或补充信息
+    case executedUnknown  // 超时但副作用可能已发生，禁止盲目重试
+}
+
 public struct ToolResult: Sendable {
     public var success: Bool
     public var output: String
@@ -213,6 +258,8 @@ public struct ToolResult: Sendable {
     public var shouldExit: Bool
     /// 结构化指标（如 RAG 最高相似度），供内核决策使用，不展示给模型。
     public var metrics: [String: Double]
+    /// 结构化错误分类（仅失败时有值）；nil 保持旧行为，由提示文案驱动恢复。
+    public var errorKind: ToolErrorKind?
     /// true 表示工具已自行完成「分类压缩 + 预算控制 + 全量日志落盘」。
     /// 内核 `Loop.toOutcomes` 对这类结果走 L0 硬顶 + `ShellOutputProcessor.fitToBudget`
     /// 的专用二次收紧，只跳过 `l1Trim`：通用 head/tail 与 HTML 降噪会破坏带行号/
@@ -221,17 +268,25 @@ public struct ToolResult: Sendable {
 
     public init(success: Bool, output: String = "", error: String = "",
                 shouldExit: Bool = false, metrics: [String: Double] = [:],
-                contextProcessed: Bool = false) {
+                contextProcessed: Bool = false, errorKind: ToolErrorKind? = nil) {
         self.success = success
         self.output = output
         self.error = error
         self.shouldExit = shouldExit
         self.metrics = metrics
         self.contextProcessed = contextProcessed
+        self.errorKind = errorKind
     }
 
     public static func ok(_ output: String) -> ToolResult { .init(success: true, output: output) }
-    public static func fail(_ error: String) -> ToolResult { .init(success: false, error: error) }
+    public static func fail(_ error: String, kind: ToolErrorKind? = nil) -> ToolResult {
+        .init(success: false, error: error, errorKind: kind)
+    }
+    /// 工具侧的结构化中断（`shouldExit`）：供 ask_user / 需用户介入的工具
+    /// 使用，触发内核 `.interrupt` 终止边；预算护栏已改用 `.budgetExceeded`。
+    public static func interrupt(_ output: String) -> ToolResult {
+        .init(success: true, output: output, shouldExit: true)
+    }
 
     public func toMessage() -> String {
         // 已压缩结果无论成功失败都展示结构化 output；失败账本仍用短的 error 字段，
@@ -573,6 +628,43 @@ public enum TokenEstimator {
             }
         }
         return max(1, Int(Double(cjk) / cjkPerToken + Double(other) / asciiPerToken))
+    }
+
+    /// 词边界感知的校准估算（比纯字符比更接近 BPE）：仅用于 trace 偏差观测。
+    /// **不参与 ContextBudget 判定**——换成真实 tokenizer 计数会改变折叠
+    /// 时机，进而触发额外 invalidateKVCache（用户可见的响应变慢）。
+    public static func wordAwareEstimate(_ text: String) -> Int {
+        guard !text.isEmpty else { return 0 }
+        var tokens = 0
+        var cjkRun = 0
+        for scalar in text.unicodeScalars {
+            let isCJK = (0x4E00...0xA000).contains(scalar.value)
+                || (0x3400...0x4DC0).contains(scalar.value)
+            if isCJK {
+                cjkRun += 1
+                continue
+            }
+            if cjkRun > 0 { tokens += max(1, cjkRun); cjkRun = 0 }
+            if scalar.value == 0x20 || scalar.value == 0x0A {
+                tokens += 1 // 词边界近似一个 token 前缀
+            }
+        }
+        if cjkRun > 0 { tokens += max(1, cjkRun) }
+        let words = text.split(whereSeparator: { $0.isWhitespace }).count
+        return max(1, tokens + words / 2)
+    }
+
+    /// 图像 token 旁路估算（按 JPEG 字节数分档，粗估视觉 token）。
+    ///
+    /// **刻意不接入 ContextBudget 判定**：把图像 token 计入 raw/折叠阈值会
+    /// 改变既有折叠时机，进而触发额外 invalidateKVCache → 全量 prefill。
+    /// 当前只用于 trace/UI 的上下文压力观测，默认配置下预算口径保持不变。
+    public static func estimate(images: [Data]) -> Int {
+        guard !images.isEmpty else { return 0 }
+        return images.reduce(0) { sum, data in
+            // 512×512 左右的 JPEG 约 256 token；按字节量线性估算并夹紧。
+            sum + min(4_096, max(256, data.count / 4_096))
+        }
     }
 }
 

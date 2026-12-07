@@ -208,6 +208,9 @@ public final class KernelLoop {
     private var lastEarlyFoldTurn = -1
     private var totalTokens = 0
     private var finishNudge = 0
+    /// 请求级预算账本（由 Agent 注入，跨自动续跑各段共享）。
+    /// nil = 不启用任何请求级护栏，行为与旧版完全一致。
+    public var ledger: RequestLedger?
 
     // ---- 失败恢复记账（每次 run() 重置）----
     private var failStreak = 0
@@ -427,11 +430,27 @@ public final class KernelLoop {
         // 多模态图像只挂到「本次 run 的第一条用户消息」（即触发本轮的用户输入），
         // 不重复挂到后续的工具有/续跑轮次。resume（自动续跑）由 Agent 显式传空。
         var attachImages: [Data]? = images.isEmpty ? nil : images
+        if let attachImages {
+            // 旁路观测：图像 token 估算只进 trace，不参与折叠/预算判定（KV 保护）。
+            AgentTrace.record(turn: 0, phase: "images",
+                              detail: "count=\(attachImages.count) est_tokens=\(TokenEstimator.estimate(images: attachImages))")
+        }
 
         while turnsUsed < maxTurns {
             if cancelled() {
                 log("[kernel] 收到取消请求，终止")
                 exitReason = .cancelled
+                break
+            }
+            // 请求级预算（默认全禁用）：账本只做「是否停止」判定，不参与
+            // 消息渲染、不改 prompt，也不会触发 invalidateKVCache。
+            if let stop = ledger?.stopReasonIfExceeded() {
+                log("[kernel] 请求级预算命中，终止：\(stop.reason)（\(stop.detail)）")
+                // 与「工具主动中断」分开：下游文案/计划面板不能把工具中断
+                // 误报成「请求级预算耗尽」。
+                exitReason = .budgetExceeded
+                AgentTrace.record(turn: turnsUsed, phase: "budget_stop",
+                                  detail: "\(stop.reason): \(stop.detail)")
                 break
             }
 
@@ -535,6 +554,7 @@ public final class KernelLoop {
             let messages = session.buildMessages(systemPrompt: sys, userText: userText)
 
             var respOptional: LLMResponse? = nil
+            let llmStarted = Date()
             do {
                 respOptional = try await ask(
                     messages, toolsEnabled: toolsEnabled,
@@ -542,6 +562,9 @@ public final class KernelLoop {
                         enableThinking: forceNoThinking ? false : nil))
             } catch {
                 let msg = describe(error)
+                AgentTrace.record(turn: turnsUsed, phase: "llm_error",
+                                  durationSeconds: Date().timeIntervalSince(llmStarted),
+                                  detail: msg)
                 // 上下文超长：丢弃旧历史后重试同一轮，不生成摘要回注。
                 // 只有「占用 >90%」的自动收缩才允许把旧摘要写回上下文。
                 if isContextError(msg) && shrinkGuard < 3 {
@@ -561,9 +584,25 @@ public final class KernelLoop {
 
             guard let resp = respOptional else {
                 // 流式期间被取消：这一轮只有 user 没有 assistant，回退掉。
+                // 服务端 MLX/GGUF 的取消 catch 已裁剪生成段或 invalidateKVCache，
+                // 与此处 rollbackTurn 配套，前缀仍然对齐。
                 session.rollbackTurn()
                 exitReason = .cancelled
                 break
+            }
+            let turnUsage = resp.usage
+            ledger?.noteTurn(tokensIn: turnUsage["prompt_tokens"] ?? 0,
+                             tokensOut: turnUsage["completion_tokens"] ?? 0)
+            AgentTrace.record(turn: turnsUsed, phase: "turn",
+                              durationSeconds: Date().timeIntervalSince(llmStarted),
+                              stopReason: resp.finishReason?.rawValue,
+                              detail: "calls=\(resp.toolCalls.count)")
+            if config.contextTokenizerCalibration {
+                // 旁路校准：只写 trace，不参与 ContextBudget 判定（KV 保护）。
+                let heuristic = TokenEstimator.estimate(resp.content)
+                let calibrated = TokenEstimator.wordAwareEstimate(resp.content)
+                AgentTrace.record(turn: turnsUsed, phase: "token_calibration",
+                                  detail: "heuristic=\(heuristic) word_aware=\(calibrated)")
             }
 
             if !resp.hasCalls {
@@ -1233,6 +1272,7 @@ public final class KernelLoop {
             ragSearchCount = liveCount
 
             let rawResults: [ToolResult]
+            let toolsStarted = Date()
             do {
                 let executed = try await runtime.execute(executeCalls)
                 var it = executed.makeIterator()
@@ -1247,11 +1287,25 @@ public final class KernelLoop {
                     preset[i] ?? .fail("工具未返回结果")
                 }
             }
+            // 请求级工具配额 + 结构化耗时（旁路，不参与消息渲染）。
+            // 只统计真正交给 dispatcher 执行的调用：被段内上限/重复签名
+            // 预置失败的尝试没有产生检索，不应消耗请求级预算。
+            let batchRagSearches = executeCalls.filter {
+                $0.name == "rag_tools" && $0.arguments["op"]?.stringValue == "search"
+            }.count
+            ledger?.noteToolBatch(count: executeCalls.count,
+                                  ragSearchCount: batchRagSearches)
+            AgentTrace.record(turn: turnsUsed, phase: "tools",
+                              durationSeconds: Date().timeIntervalSince(toolsStarted),
+                              detail: "calls=\(executeCalls.count) rag=\(batchRagSearches)")
 
             // 失败记账必须在拼装 pending 之前：步骤内失败数要在 update_plan
             // 把它重置之前，被「未充分尝试就 blocked」的守卫读走。
             let stepFailsBefore = stepFails
             let batch = trackFailures(toolCalls, rawResults)
+            // 请求级「连续失败轮」护栏必须在 ACT 之后记账：THINK 阶段的
+            // noteTurn 此时还拿不到本轮结果，提前清零会让该维度永不触发。
+            ledger?.noteFailureOutcome(!batch.failed.isEmpty)
 
             // ---- 计划保障：纠正优先，内核代建只作最后兜底 ----
             // 每轮工具结果回来后检查计划是否落地。没落地时先给模型带正确
@@ -1536,15 +1590,28 @@ public final class KernelLoop {
             _ = transition("continue")
         }
 
-        if exitReason == .maxTurns && finalText.isEmpty {
+        if (exitReason == .maxTurns || exitReason == .interrupt
+            || exitReason == .budgetExceeded) && finalText.isEmpty {
             // 旧实现只回一句「任务可能未完成」：实测工具已执行 4 次、用户
             // 等了 6 轮，却拿不到任何结果。把已取得的工具结果一并汇总，
             // 让这次等待至少交付点东西；同时把 doing 步骤标 blocked，
-            // 计划面板要能看出「停在哪」。
-            markPlanBlocked(reason: "轮次上限（\(maxTurns)）耗尽，等待用户继续",
-                            includePending: false)
+            // 计划面板要能看出「停在哪」。三类停止原因分别给准确文案。
+            let stopLabel: String
+            switch exitReason {
+            case .budgetExceeded: stopLabel = "请求级预算耗尽，等待用户继续"
+            case .interrupt: stopLabel = "工具要求中断本轮，等待用户处理"
+            default: stopLabel = "轮次上限（\(maxTurns)）耗尽，等待用户继续"
+            }
+            markPlanBlocked(reason: stopLabel, includePending: false)
             let highlights = summarizeToolResults()
-            finalText = "（已达到本轮最大轮次上限 \(maxTurns)，本轮自动停止。）"
+            switch exitReason {
+            case .budgetExceeded:
+                finalText = "（请求级预算已达上限，本轮自动停止。）"
+            case .interrupt:
+                finalText = "（工具要求中断本轮，请查看引用气泡中的工具结果。）"
+            default:
+                finalText = "（已达到本轮最大轮次上限 \(maxTurns)，本轮自动停止。）"
+            }
             finalText += highlights.isEmpty ? "\n本轮尚未取得任何工具结果。" : highlights
         }
         // 提醒次数用尽后模型仍要收尾：尊重决定，但必须把「其实没做完」告诉用户。
@@ -1707,6 +1774,7 @@ public final class KernelLoop {
         let t0 = Date()
         var cancelled = false
         var seenDone = false
+        var streamFinishReason: LLMStreamEvent.FinishReason?
         let toolSchemas = toolsEnabled ? schemas() : []
 
         while true {
@@ -1720,6 +1788,9 @@ public final class KernelLoop {
             liveEst = 0
             seenDone = false
             truncated = false
+            // 重试时清空上一轮的结构化终止原因，避免放宽重试条件后
+            // 把旧的 stopReason 写进新事件的 trace。
+            streamFinishReason = nil
             var gotAny = false
             do {
                 // 只在有实际覆盖（关闭 thinking / isolated）时走 options 通道：
@@ -1791,6 +1862,7 @@ public final class KernelLoop {
                         usage = event.usage
                         rawBuf = event.rawContent
                         truncated = event.truncated
+                        streamFinishReason = event.finishReason
                         continue
                     }
                     if lastEmit == nil {
@@ -1867,6 +1939,12 @@ public final class KernelLoop {
                                completion > 0 ? Double(completion) / generated : 0.0)
 
         let toolCalls = calls.map(toolCallWithID)
+        AgentTrace.record(turn: turnsUsed, phase: "llm",
+                          durationSeconds: Date().timeIntervalSince(t0),
+                          tokensIn: usage["prompt_tokens"] ?? 0,
+                          tokensOut: usage["completion_tokens"] ?? 0,
+                          stopReason: streamFinishReason?.rawValue,
+                          detail: "calls=\(toolCalls.count) truncated=\(truncated)")
         return LLMResponse(
             content: text,
             reasoning: reasoningText,
@@ -1874,7 +1952,8 @@ public final class KernelLoop {
             usage: usage,
             summary: text.isEmpty ? "" : l2Summary(text, toolNames: toolCalls.map(\.name)),
             rawContent: rawBuf,
-            truncated: truncated
+            truncated: truncated,
+            finishReason: streamFinishReason
         )
     }
 
@@ -2244,6 +2323,13 @@ public final class KernelLoop {
             failedTotal += 1
             lastFail = ToolFailure(name: tc.name, error: err)
             stepFails += 1
+            // 结构化错误分类进入失败账本/trace：离线可按「可重试/参数
+            // 错误/超时但副作用未知」统计；不改变注入模型的错误文本，
+            // 保持既有恢复提示行为稳定。
+            if let kind = res.errorKind {
+                AgentTrace.record(turn: turnsUsed, phase: "tool_failure_kind",
+                                  detail: "name=\(tc.name) kind=\(kind.rawValue)")
+            }
             let sig = callSig(tc)
             if failSigs.contains(sig) {
                 batch.repeats.append((tc.name, err))

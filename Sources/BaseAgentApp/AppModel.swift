@@ -50,6 +50,20 @@ final class CancelFlag: @unchecked Sendable {
     }
 }
 
+/// 确认弹窗取消轮询的一次性状态：confirm 返回后立刻失效，避免迟到的
+/// `stopModal` 关掉随后弹出的其它模态框。
+private final class ConfirmGuard: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = true
+    var isActive: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return value
+    }
+    func deactivate() {
+        lock.lock(); value = false; lock.unlock()
+    }
+}
+
 /// 无人值守标志：定时任务执行期间置位。此时没有用户坐在屏幕前等待
 /// 确认弹窗，`confirm` 自动放行（并记录日志）、`askUser` 直接返回 nil。
 /// 与 `CancelFlag` 一样用锁做跨线程读取。
@@ -159,6 +173,25 @@ final class UICallbacks: AgentCallbacks, @unchecked Sendable {
             }
             return true
         }
+        // 弹窗前已取消：直接拒绝，不必再打扰用户。
+        let flag = model?.cancelFlag ?? CancelFlag()
+        if flag.isCancelled { return false }
+        // 弹窗期间轮询取消：用户点「停止」后同步模态框会立即以「拒绝」收尾，
+        // 不再出现「取消了对话但确认框还挂着」的悬挂状态。
+        let cancelWatcher = DispatchSource.makeTimerSource(queue: .global(qos: .userInitiated))
+        let watchState = ConfirmGuard()
+        cancelWatcher.schedule(deadline: .now() + 0.2, repeating: 0.2)
+        cancelWatcher.setEventHandler {
+            guard watchState.isActive, flag.isCancelled else { return }
+            DispatchQueue.main.async {
+                // 只中止仍在进行中的本次确认弹窗；已结束或没有模态框时不干预。
+                guard watchState.isActive, NSApp.modalWindow != nil else { return }
+                NSApp.stopModal(withCode: .alertFirstButtonReturn)
+                watchState.deactivate()
+            }
+        }
+        cancelWatcher.resume()
+        defer { watchState.deactivate(); cancelWatcher.cancel() }
         return runOnMain {
             let alert = NSAlert()
             alert.messageText = L("需要确认")
@@ -1285,8 +1318,14 @@ final class AppViewModel: ObservableObject {
         cancelFlag.set(true)
         runTask?.cancel()
         statusText = L("正在终止…")
-        appendLog("用户请求终止")
+        appendLog("[request] generation=\(runGeneration) 用户请求终止")
         agent?.ragEngine.cancel()
+        // 保险：若工具仍阻塞（如 MCP 300s 未轮询取消），2s 后检查并把排队
+        // 消息的处置结果写进日志，避免用户完全看不到任何反馈。
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
+            guard let self, self.isRunning, self.cancelFlag.isCancelled else { return }
+            self.appendLog("[request] 终止仍在进行（等待阻塞的工具返回）；排队消息将在循环收尾后处理")
+        }
     }
 
     /// 清空任务计划：运行中先请求终止，结束后再次清掉迟到的计划更新。
@@ -1333,7 +1372,11 @@ final class AppViewModel: ObservableObject {
         guard !text.isEmpty || !images.isEmpty, !isRunning, let agent else { return }
         // 知识同步 / 向量去重 / ANN 构建期间不再静默丢弃输入。
         if isSyncing || isDeduplicating || isBuildingANN {
-            if queuedSends.count >= 20 { queuedSends.removeFirst() }
+            // 队列满时明确拒绝并提示，不再静默丢弃最旧的用户消息。
+            if queuedSends.count >= 20 {
+                appendLog("[ui] 排队消息已满（20 条），本次输入未排队；请等待维护任务结束后重发")
+                return
+            }
             queuedSends.append(QueuedSend(text: text, images: images))
             statusText = L("维护任务进行中，消息已排队（\(queuedSends.count)）…")
             appendLog("[ui] 知识同步/向量去重/索引构建进行中，消息已排队，结束后自动发送")
@@ -1343,6 +1386,9 @@ final class AppViewModel: ObservableObject {
         cancelIdleUnload()
         runGeneration += 1
         let generation = runGeneration
+        // 请求代际入日志：与 AgentTrace 的 traceId 一起可离线定位「哪一代
+        // 请求的循环」；isRunning 守卫保证同一时刻只有一个内核循环使用 Session。
+        appendLog("[request] generation=\(generation) 开始")
         // 长会话只保留最近 1000 条消息，避免 UI 数组与布局无限增长。
         if chatItems.count > 1_000 { chatItems.removeFirst(chatItems.count - 1_000) }
         clearStreamingState()

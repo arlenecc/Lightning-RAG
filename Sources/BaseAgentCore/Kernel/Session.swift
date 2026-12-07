@@ -146,6 +146,66 @@ public final class Session: @unchecked Sendable {
         self.maxDigestLines = max(5, maxDigestLines)
     }
 
+    // MARK: 会话快照（显式保存/恢复；默认不自动恢复，保护 KV 前缀）
+
+    public func makeSnapshot() -> SessionSnapshot {
+        SessionSnapshot(
+            turns: turns.map { rec in
+                SessionTurnSnapshot(
+                    index: rec.index, prompt: rec.prompt,
+                    assistantText: rec.assistantText, rawContent: rec.rawContent,
+                    toolCalls: rec.toolCalls,
+                    toolResults: rec.toolResults.map {
+                        SessionToolResultSnapshot(id: $0.id, name: $0.name, content: $0.content)
+                    },
+                    summary: rec.summary, tokens: rec.tokens, images: rec.images)
+            },
+            working: working, extraDigest: extraDigest,
+            foldedCount: foldedCount, turnIndex: turnIndex,
+            planRevision: planRevision)
+    }
+
+    /// 折叠边界注入摘要（记忆召回用）。仅由已失效 KV 的边界调用。
+    /// 同前缀的召回行替换而非反复追加，避免多次折叠把旧摘要挤出摘要区。
+    public func appendDigest(_ lines: [String]) {
+        for line in lines {
+            let key = String(line.prefix(20))
+            if let index = extraDigest.firstIndex(where: { $0.hasPrefix(key) }) {
+                extraDigest[index] = line
+            } else {
+                extraDigest.append(line)
+            }
+        }
+        compactDigest()
+    }
+
+    /// 从快照恢复，返回是否真的替换了历史。调用方仅在返回 true 时
+    /// `invalidateKVCache()`，避免版本不符时无谓触发全量 prefill。
+    @discardableResult
+    public func restore(from snapshot: SessionSnapshot) -> Bool {
+        // 空快照不能覆盖活跃会话：否则当前历史被清空，还会白白触发一次
+        // invalidateKVCache → 全量 prefill（用户可见的响应变慢）。
+        guard snapshot.version == 1,
+              !(snapshot.turns.isEmpty && snapshot.working.isEmpty
+                && snapshot.extraDigest.isEmpty) else { return false }
+        turns = snapshot.turns.map { s in
+            TurnRecord(
+                index: s.index, prompt: s.prompt,
+                assistantText: s.assistantText, rawContent: s.rawContent,
+                toolCalls: s.toolCalls,
+                toolResults: s.toolResults.map {
+                    ToolResultRecord(id: $0.id, name: $0.name, content: $0.content)
+                },
+                summary: s.summary, tokens: s.tokens, images: s.images)
+        }
+        working = snapshot.working
+        extraDigest = snapshot.extraDigest
+        foldedCount = snapshot.foldedCount
+        turnIndex = snapshot.turnIndex
+        planRevision = snapshot.planRevision
+        return true
+    }
+
     // MARK: 轮次生命周期
 
     public var currentTurn: Int { turnIndex }
@@ -695,6 +755,12 @@ public final class Session: @unchecked Sendable {
         // 节流：相邻告警间隔 ≥8 轮，避免工具密集段每轮刷屏。
         if !old.isEmpty, currentTurn - lastOldSlidingWarnTurn >= 8 {
             lastOldSlidingWarnTurn = currentTurn
+            // 渲染层滑出的 old 轮不回注 <earlier_context>（会每轮改变前缀、
+            // 导致 KV 反复全量 prefill）；摘要只写 trace，供离线诊断与 L4
+            // 记忆层消费，不进入任何发给模型的消息。
+            let slidDigest = old.prefix(4).map { $0.digestLine() }.joined(separator: " | ")
+            AgentTrace.record(turn: currentTurn, phase: "context_slide",
+                              detail: "old=\(old.count) raw=\(raw.count) reason=raw-ceiling digest=[\(String(slidDigest.prefix(400)))]")
             let nonRaw = budget.used("system") + budget.used("earlier") + budget.used("tools")
             let rawCeiling = max(0, budget.total - budget.quota.reserve - nonRaw)
             let rawTokens = TokenEstimator.estimate(Self.renderRaw(raw))

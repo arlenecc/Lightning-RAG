@@ -16,8 +16,10 @@ public enum KernelState: String, Sendable, CaseIterable {
 /// 自动机的终止边标签（对齐 Python `ExitReason`）。
 public enum ExitReason: String, Sendable, Equatable {
     case done = "done"
-    /// 工具要求中断整轮（保留给未来的阻塞语义）。
+    /// 工具要求中断整轮（ask_user / 终止信号），与预算耗尽是两回事。
     case interrupt = "interrupt"
+    /// 请求级预算护栏命中：独立标签，避免把工具中断误报成「预算耗尽」。
+    case budgetExceeded = "budget_exceeded"
     case maxTurns = "max_turns"
     case cancelled = "cancelled"
     case error = "error"
@@ -97,11 +99,14 @@ public struct LLMResponse: Sendable {
     public var rawContent: String
     /// 本轮输出被截断（工具调用未生成完整）。
     public var truncated: Bool
+    /// 模型端结构化终止原因（HTTP SSE 的 finish_reason）；nil = 后端未提供。
+    public var finishReason: LLMStreamEvent.FinishReason?
 
     public init(content: String = "", reasoning: String = "",
                 toolCalls: [ToolCall] = [], usage: [String: Int] = [:],
                 summary: String = "", rawContent: String = "",
-                truncated: Bool = false) {
+                truncated: Bool = false,
+                finishReason: LLMStreamEvent.FinishReason? = nil) {
         self.content = content
         self.reasoning = reasoning
         self.toolCalls = toolCalls
@@ -109,6 +114,7 @@ public struct LLMResponse: Sendable {
         self.summary = summary
         self.rawContent = rawContent
         self.truncated = truncated
+        self.finishReason = finishReason
     }
 
     public var hasCalls: Bool { !toolCalls.isEmpty }

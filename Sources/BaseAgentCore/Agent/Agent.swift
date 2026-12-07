@@ -50,8 +50,19 @@ public final class AgentToolDispatcher {
         }
         var results = [Int: ToolResult]()
         var parallelJobs: [(Int, ToolCall)] = []
+        // 批内幂等：同一批里完全相同的调用只真实执行一次，其余复用结果。
+        // 之前两条同参调用会各跑一遍（写文件/发请求等副作用重复发生）。
+        var batchSignatures: [String: Int] = [:]
+        var duplicates: [Int: Int] = [:]
 
         for (index, call) in calls.enumerated() {
+            let signature = Self.batchCallSignature(call)
+            if let first = batchSignatures[signature] {
+                duplicates[index] = first
+                agent.log("[tool] \(call.name) 与同批第 \(first) 条参数完全相同，复用结果（幂等）")
+                continue
+            }
+            batchSignatures[signature] = index
             agent.log("[tool] \(call.name) \(call.compact)")
             AgentLog.info("[tool] 开始 \(call.name) \(call.compact)")
 
@@ -78,6 +89,18 @@ public final class AgentToolDispatcher {
                 agent.callbacks.onToolStart(call.name, call.arguments)
                 let result = ToolResult.fail("unknown tool: \(call.name)")
                 agent.callbacks.onToolEnd(call.name, result)
+                results[index] = result
+                continue
+            }
+
+            // 硬策略层：只读模式 / deny-list / 灾难性命令，先于确认弹窗判定。
+            // 默认配置下 evaluate 返回 .followDefault，完全保持原有行为。
+            if case .deny(let reason) = ToolPolicy.evaluate(
+                name: call.name, args: call.arguments, config: agent.config) {
+                agent.callbacks.onToolStart(call.name, call.arguments)
+                let result = ToolResult.fail(reason, kind: .permanent)
+                agent.callbacks.onToolEnd(call.name, result)
+                agent.log("[tool] \(call.name) POLICY-DENIED: \(reason)")
                 results[index] = result
                 continue
             }
@@ -115,10 +138,27 @@ public final class AgentToolDispatcher {
         if !parallelJobs.isEmpty {
             await runParallel(parallelJobs, agent: agent, into: &results)
         }
-
-        return (0..<calls.count).map {
-            results[$0] ?? .fail("工具未执行（harness 内部错误）")
+        // 幂等复用的 tool_call 也必须成对发开始/结束回调，否则 UI 工具活动
+        // 与 Session 历史（内核为每条 tool_call 都写结果）不一致。
+        for (index, first) in duplicates.sorted(by: { $0.key < $1.key }) {
+            let call = calls[index]
+            let result = results[first] ?? .fail("工具未执行（harness 内部错误）")
+            agent.callbacks.onToolStart(call.name, call.arguments)
+            agent.callbacks.onToolEnd(call.name, result)
         }
+
+        return (0..<calls.count).map { index in
+            if let first = duplicates[index] {
+                return results[first] ?? .fail("工具未执行（harness 内部错误）")
+            }
+            return results[index] ?? .fail("工具未执行（harness 内部错误）")
+        }
+    }
+
+    /// 批内幂等签名：工具名 + 规范化实参 JSON（jsonString 使用 sortedKeys，
+    /// 键顺序与空白差异不影响判定）。
+    private static func batchCallSignature(_ call: ToolCall) -> String {
+        call.name + "|" + JSONValue.object(call.arguments).jsonString()
     }
 
     private func runParallel(_ jobs: [(Int, ToolCall)], agent: Agent,
@@ -175,8 +215,31 @@ public final class AgentToolDispatcher {
         do {
             return try await tool.run(args)
         } catch {
-            return ToolResult.fail("\(type(of: error)): \(error.localizedDescription)")
+            let message = "\(type(of: error)): \(error.localizedDescription)"
+            return ToolResult.fail(message, kind: Self.classify(error))
         }
+    }
+
+    /// 结构化错误分类（保守启发式）：只写入 ToolResult.errorKind 供日志与
+    /// trace 观测，不改变错误文本与现有恢复提示，零行为回归。
+    static func classify(_ error: Error) -> ToolErrorKind? {
+        if error is CancellationError { return .needsUser }
+        let text = error.localizedDescription.lowercased()
+        if text.contains("timeout") || text.contains("timed out") || text.contains("超时") {
+            // 超时时副作用可能已发生，禁止盲目重试。
+            return .executedUnknown
+        }
+        if text.contains("denied") || text.contains("permission") || text.contains("权限")
+            || text.contains("not found") || text.contains("不存在")
+            || text.contains("invalid") || text.contains("非法")
+            || text.contains("parse") || text.contains("解析") {
+            return .permanent
+        }
+        if text.contains("network") || text.contains("429") || text.contains("503")
+            || text.contains("busy") || text.contains("temporarily") {
+            return .retryable
+        }
+        return nil
     }
 
 }
@@ -197,6 +260,15 @@ private final class AgentKernelHooks: KernelHooks {
 
     /// 折叠边界：刷新 system 前缀 + 预热 KV（周期性 / 90% / 提前折叠 / 异常重试）。
     func didFold(_ session: Session, reason: String, tools: [JSONValue]) async {
+        // 长期记忆自动召回只在折叠边界注入：每轮注入会改变 user 消息前缀，
+        // 导致 token 级 KV 前缀失配、反复全量 prefill。注入改变了
+        // <earlier_context>，故显式失效 KV 保证前缀与缓存一致。
+        if let config = agent?.config, config.memoryAutoRecallAtFoldBoundary,
+           let insight = agent?.memoryDirectory.loadL1(maxChars: 600),
+           !insight.isEmpty {
+            session.appendDigest(["[L1 记忆召回] " + insight])
+            agent?.invalidateKVCache()
+        }
         await agent?.onFoldBoundary(reason: reason, tools: tools)
     }
 
@@ -216,6 +288,10 @@ private final class AgentKernelHooks: KernelHooks {
 /// 经验在事实抽取 / L4 蒸馏。
 public final class Agent: @unchecked Sendable {
     public var config: AgentConfig
+    /// 工具执行扩展点：可改写调用参数（pre）与结果（post）；默认 nil。
+    /// 仅在显式注入时启用，不改变任何现有工具行为或消息内容。
+    public var preToolHook: (@Sendable (ToolCall) -> ToolCall)?
+    public var postToolHook: (@Sendable (ToolCall, ToolResult) -> ToolResult)?
     public var llm: LLMService
     public var auxLLM: LLMService?
     public let callbacks: AgentCallbacks
@@ -301,7 +377,9 @@ public final class Agent: @unchecked Sendable {
 
     /// 兼容 Python Agent.max_iterations：始终以 config 为唯一真源。
     public var maxIterations: Int {
-        get { max(1, config.maxIterations) }
+        // 0 表示「用内核默认」：与 KernelLoop.init 的钳制（0 → 15）保持
+        // 一致，避免配置 0 时这里变成 1 轮/段、请求级预算也跟着缩到 4 轮。
+        get { config.maxIterations == 0 ? 15 : max(1, config.maxIterations) }
         set { config.maxIterations = max(1, newValue) }
     }
 
@@ -428,6 +506,14 @@ public final class Agent: @unchecked Sendable {
                 skillJudge: skillJudge,
                 skillContextProvider: skillContextProvider,
                 sopTracker: sharedSOPTracker)
+            // 可选子代理工具：默认不注册（工具 schema 变化会让 KV 前缀重建）。
+            // 工具弱引用 owner，运行时取当前 auxLLM/llm，不捕获 init 时的实例。
+            if config.enableSubAgentTool {
+                let delegate = DelegateTaskTool()
+                delegate.owner = self
+                self.tools.registerAll([delegate])
+                self.dispatcher.invalidateSchemas()
+            }
             multiZoneSearchForward = { [weak self] query, topK, source in
                 guard let self else {
                     throw AgentError.storage("知识分区不可用")
@@ -478,7 +564,24 @@ public final class Agent: @unchecked Sendable {
             },
             execute: { [weak self] calls in
                 guard let self else { return calls.map { _ in .fail("agent 已释放") } }
-                return await self.dispatcher.dispatch(calls)
+                // pre_tool / post_tool 扩展点（默认 nil = 零行为变化）：
+                // 允许外部策略改写参数、否决调用或改写结果。
+                let mapped = self.preToolHook.map { hook in calls.map(hook) } ?? calls
+                if mapped.count == calls.count {
+                    for (original, rewritten) in zip(calls, mapped)
+                    where original.name != rewritten.name
+                        || original.arguments != rewritten.arguments {
+                        // 历史里记录的仍是原始 tool_calls，参数被改写会造成
+                        // 「记录参数 X、实际执行参数 Y」的不一致，留痕供诊断。
+                        AgentTrace.record(phase: "pre_tool_rewrite",
+                                          detail: "\(original.name) -> \(rewritten.name)")
+                    }
+                }
+                let results = await self.dispatcher.dispatch(mapped)
+                if let hook = self.postToolHook {
+                    return zip(mapped, results).map { hook($0, $1) }
+                }
+                return results
             },
             schemas: { [weak self] in self?.dispatcher.schemas() ?? [] },
             shouldCancel: { [weak self] in self?.callbacks.isCancelled() ?? false },
@@ -1104,6 +1207,40 @@ public final class Agent: @unchecked Sendable {
         (llm as? KVCacheInvalidating)?.invalidateKVCache()
     }
 
+    // MARK: 会话快照（显式 API；默认不自动恢复，启动行为与响应速度不变）
+
+    public var sessionSnapshotURL: URL {
+        URL(fileURLWithPath: (config.workspace as NSString)
+            .appendingPathComponent("memory/sessions/current.json"))
+    }
+
+    /// 显式保存当前会话。开关关闭时不写盘（返回 nil）。
+    @discardableResult
+    public func saveSessionSnapshot() throws -> URL? {
+        guard config.sessionSnapshotEnabled else { return nil }
+        let url = sessionSnapshotURL
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
+                                                withIntermediateDirectories: true)
+        let data = try JSONEncoder().encode(session.makeSnapshot())
+        try data.write(to: url, options: .atomic)
+        return url
+    }
+
+    /// 显式恢复会话。历史替换后必须失效 KV（一次性全量 prefill），
+    /// 因此只在用户主动调用时发生，不在启动时自动执行。
+    @discardableResult
+    public func restoreSessionSnapshot() throws -> Bool {
+        guard config.sessionSnapshotEnabled else { return false }
+        let url = sessionSnapshotURL
+        guard FileManager.default.fileExists(atPath: url.path) else { return false }
+        let data = try Data(contentsOf: url)
+        let snapshot = try JSONDecoder().decode(SessionSnapshot.self, from: data)
+        guard session.restore(from: snapshot) else { return false }
+        // 仅当历史确实被替换时才失效 KV：版本不符/空快照不应触发全量 prefill。
+        invalidateKVCache()
+        return true
+    }
+
     public func reloadRAG() {
         ragEngine.invalidateStatusCache()
         ragEngine.reload()
@@ -1139,10 +1276,12 @@ public final class Agent: @unchecked Sendable {
         // 底层组件（MLX/GGUF/RAG/解析）的 AgentLog 输出按本次请求路由到自己的
         // callbacks，而不是进程级全局 sink：并发会话/测试之间不会互相串日志。
         // detached 后台任务不继承 taskSink，仍由全局 sink 兜底。
-        await AgentLog.withTaskSink({ [weak self] line in
-            self?.callbacks.onLog(line)
-        }) {
-            await self.runInternal(userInput, images: images)
+        await AgentTrace.withNewTrace(enabled: config.agentTraceEnabled) {
+            await AgentLog.withTaskSink({ [weak self] line in
+                self?.callbacks.onLog(line)
+            }) {
+                await self.runInternal(userInput, images: images)
+            }
         }
     }
 
@@ -1241,6 +1380,16 @@ public final class Agent: @unchecked Sendable {
         // 因此不触发技能固化建议。
         let planRevisionBefore = session.planRevision
         kernel.maxTurns = maxIterations
+        // 请求级预算：默认上限与旧版「3 段 × 每段配额」等价（+1 避免边界差一轮），
+        // 但配额按请求累计而非每段重置；所有新增限额默认 0 = 禁用。
+        let requestLimits = RequestLedger.Limits(
+            wallClockSeconds: Double(config.requestWallClockSeconds),
+            maxTotalTurns: maxIterations * (autoContinueMax + 1) + 1,
+            maxToolCalls: config.requestMaxToolCalls,
+            maxCumulativeTokens: config.requestMaxCumulativeTokens,
+            maxConsecutiveFailures: config.requestMaxConsecutiveFailures,
+            maxRagSearches: config.requestMaxRagSearches)
+        kernel.ledger = RequestLedger(limits: requestLimits)
         var result = await kernel.run(userInput, resume: false,
                                       emitFinished: false,
                                       images: images)
@@ -1335,8 +1484,12 @@ public final class Agent: @unchecked Sendable {
             case .done:
                 text = "（模型多次重试后仍未返回可见正文，已停止。"
                     + "请换个说法再试，或检查模型的输出设置。）"
-            case .maxTurns, .interrupt:
+            case .maxTurns:
                 text = "（已达到本轮最大轮次上限，本轮自动停止，尚未取得可见结果。）"
+            case .budgetExceeded:
+                text = "（请求级预算已达上限，本轮自动停止；已取得的工具结果请查看引用气泡。）"
+            case .interrupt:
+                text = "（工具要求中断本轮，请查看引用气泡中的工具结果。）"
             }
             log("[agent] 空回复（reason=\(result.reason.rawValue)）：已向用户返回可见提示")
         }
@@ -1378,7 +1531,9 @@ public final class Agent: @unchecked Sendable {
             systemText: takeRequestSystemPrompt() ?? systemPrompt(),
             userText: lastUserText.isEmpty ? userInput : lastUserText,
             turns: takeFinishedTurnSnapshot(),
-            finalText: text)
+            finalText: text,
+            traceId: AgentTrace.current?.enabled == true
+                ? AgentTrace.current?.traceId : nil)
 
         // 改进7 前半：过期记录预处理/打包（纯文件，单次最多 1 天）。
         // 归档只处理「今天之前」的文件，与上面的当天追加写不冲突，因此
@@ -2141,12 +2296,18 @@ public final class Agent: @unchecked Sendable {
     }
 
     func logToolResult(_ name: String, _ result: ToolResult) {
+        // 结构化错误分类写入日志/trace：让离线诊断能区分「可重试/参数错误/
+        // 超时但副作用未知」，而不是只在 ToolResult 里留一个死字段。
+        let kind = result.errorKind?.rawValue ?? "-"
         let line = "[tool] \(name) -> success=\(result.success) out_len=\(result.output.count) "
-            + "err=\(String(result.error.prefix(120)))"
+            + "error_kind=\(kind) err=\(String(result.error.prefix(120)))"
         log(line)
         // 工具执行结果同时落日志文件：UI 日志面板不持久化，事后无法定位
         // 「模型说调用了工具但没执行」这类问题。
         AgentLog.info(line)
+        if !result.success {
+            AgentTrace.record(phase: "tool_error", detail: "name=\(name) kind=\(kind)")
+        }
     }
 
     private static func dayString() -> String {

@@ -126,6 +126,7 @@ let package = Package(
                 .product(name: "MCP", package: "mcp-swift-sdk"),
             ],
             path: "Tests/BaseAgentCoreTests",
+            resources: [.copy("Fixtures")],
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),
     ]

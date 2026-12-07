@@ -261,6 +261,37 @@ public struct AgentConfig: Sendable {
 
     // 内核：三态自动机 + 五级压缩
     public var kernelMaxContextTokens: Int = 30_000
+    // 请求级预算护栏（0 = 禁用该维度）。轮数上限按旧版「3 段 × 50 轮」
+    // 等价设置，其余维度默认禁用；只做「是否停止」判定，不参与消息渲染，
+    // 不会触发 KV 重建。
+    public var requestWallClockSeconds: Int = 0
+    public var requestMaxToolCalls: Int = 0
+    public var requestMaxCumulativeTokens: Int = 0
+    public var requestMaxConsecutiveFailures: Int = 0
+    /// 一次请求（含自动续跑）累计检索上限；默认 0 = 禁用。
+    /// 旧版由每段 5 次的段内上限控制；请求级累计上限若默认开启，会在
+    /// 累计达上限时直接中断整条请求并丢弃已取得的工具结果，故默认禁用。
+    public var requestMaxRagSearches: Int = 0
+    /// 结构化 trace（JSONL）开关；纯旁路观测（不参与消息渲染）。
+    /// 默认关闭：与其它新护栏一致，未显式开启时零额外磁盘 IO，
+    /// 完全保持既有行为与响应速度。
+    public var agentTraceEnabled: Bool = false
+    // 工具硬策略：只读模式 / deny-list 默认关闭；硬拦截默认关闭，因为子串
+    // 匹配可能误伤正常命令，需要显式开启并审阅规则后才生效。
+    public var toolReadOnlyMode: Bool = false
+    /// 逗号分隔的禁用工具名。
+    public var toolDenyList: String = ""
+    public var toolHardDenyEnabled: Bool = false
+    /// 会话快照保存/恢复（默认不自动恢复，避免启动时改变消息前缀）。
+    public var sessionSnapshotEnabled: Bool = false
+    /// 折叠边界自动召回 L1 长期记忆（默认关闭；只在已失效 KV 的边界注入，
+    /// 不会每轮改变 user 前缀、不会导致反复全量 prefill）。
+    public var memoryAutoRecallAtFoldBoundary: Bool = false
+    /// trace 里同时记录启发式/词边界校准两种 token 估算（默认关闭；不驱动预算）。
+    public var contextTokenizerCalibration: Bool = false
+    /// 注册可选的 delegate_task 子代理工具（默认关闭：避免工具 schema 变化
+    /// 导致 KV 前缀失效；开启后仅影响新会话）。
+    public var enableSubAgentTool: Bool = false
     /// 稳定 raw 窗口：段内（两次 CONSOLIDATE 之间）保留最近 `kernelRawTurns` 个
     /// 已完成轮作为原文；溢出的旧轮**直接丢弃**，不再折成摘要回注上下文。
     /// 默认 20 = 折叠周期 18 + 折叠时保留的 2 轮：段内最多正好 20 轮，
@@ -817,6 +848,19 @@ public struct AgentConfig: Sendable {
         auxKvCacheInt8 = bool("aux_kv_cache_int8") ?? kvCacheInt8
         if let v = int("aux_kv_cache_max_tokens") { auxKvCacheMaxTokens = v }
         if let v = int("kernel_max_context_tokens") { kernelMaxContextTokens = v }
+        if let v = int("request_wall_clock_seconds") { requestWallClockSeconds = v }
+        if let v = int("request_max_tool_calls") { requestMaxToolCalls = v }
+        if let v = int("request_max_cumulative_tokens") { requestMaxCumulativeTokens = v }
+        if let v = int("request_max_consecutive_failures") { requestMaxConsecutiveFailures = v }
+        if let v = int("request_max_rag_searches") { requestMaxRagSearches = v }
+        if let v = bool("agent_trace_enabled") { agentTraceEnabled = v }
+        if let v = bool("tool_read_only_mode") { toolReadOnlyMode = v }
+        if let v = string("tool_deny_list") { toolDenyList = v }
+        if let v = bool("tool_hard_deny_enabled") { toolHardDenyEnabled = v }
+        if let v = bool("session_snapshot_enabled") { sessionSnapshotEnabled = v }
+        if let v = bool("memory_auto_recall_at_fold_boundary") { memoryAutoRecallAtFoldBoundary = v }
+        if let v = bool("context_tokenizer_calibration") { contextTokenizerCalibration = v }
+        if let v = bool("enable_sub_agent_tool") { enableSubAgentTool = v }
         if let v = int("kernel_raw_turns") { kernelRawTurns = v }
         if let v = int("kernel_consolidate_every") { kernelConsolidateEvery = v }
         if let v = bool("memory_history_insight_enabled") { memoryHistoryInsightEnabled = v }
@@ -1065,14 +1109,18 @@ public struct AgentConfig: Sendable {
         if let servers = d["mcp_servers"]?.arrayValue {
             mcpServers = servers.compactMap { item in
                 guard let o = item.objectValue,
-                      let name = o["name"]?.stringValue,
-                      let command = o["command"]?.stringValue else { return nil }
+                      let name = o["name"]?.stringValue else { return nil }
+                // 纯 HTTP server 只有 url，没有 command；此前会被整体丢弃。
+                let url = o["url"]?.stringValue
+                let command = o["command"]?.stringValue ?? ""
+                guard !command.isEmpty || (url?.isEmpty == false) else { return nil }
                 let args = o["args"]?.arrayValue?.compactMap(\.stringValue) ?? []
                 var env: [String: String] = [:]
                 if let e = o["env"]?.objectValue {
                     env = e.compactMapValues(\.stringValue)
                 }
-                return MCPServerConfig(name: name, command: command, args: args, env: env)
+                return MCPServerConfig(name: name, command: command, args: args,
+                                       env: env, url: url)
             }
         }
     }
@@ -1370,6 +1418,19 @@ public struct AgentConfig: Sendable {
             "aux_llm_kv_reuse": auxKvReuse,
             "aux_kv_cache_int8": auxKvCacheInt8,
             "kernel_max_context_tokens": kernelMaxContextTokens,
+            "request_wall_clock_seconds": requestWallClockSeconds,
+            "request_max_tool_calls": requestMaxToolCalls,
+            "request_max_cumulative_tokens": requestMaxCumulativeTokens,
+            "request_max_consecutive_failures": requestMaxConsecutiveFailures,
+            "request_max_rag_searches": requestMaxRagSearches,
+            "agent_trace_enabled": agentTraceEnabled,
+            "tool_read_only_mode": toolReadOnlyMode,
+            "tool_deny_list": toolDenyList,
+            "tool_hard_deny_enabled": toolHardDenyEnabled,
+            "session_snapshot_enabled": sessionSnapshotEnabled,
+            "memory_auto_recall_at_fold_boundary": memoryAutoRecallAtFoldBoundary,
+            "context_tokenizer_calibration": contextTokenizerCalibration,
+            "enable_sub_agent_tool": enableSubAgentTool,
             "kernel_raw_turns": kernelRawTurns,
             "kernel_consolidate_every": kernelConsolidateEvery,
             "memory_history_insight_enabled": memoryHistoryInsightEnabled,
@@ -1527,8 +1588,14 @@ public struct AgentConfig: Sendable {
             "local_vlm_backend": localVLMBackend,
             "browser_endpoint": browserEndpoint,
             "always_confirm_code": alwaysConfirmCode,
-            "mcp_servers": mcpServers.map {
-                ["name": $0.name, "command": $0.command, "args": $0.args, "env": $0.env]
+            "mcp_servers": mcpServers.map { server in
+                var entry: [String: Any] = ["name": server.name,
+                                            "command": server.command,
+                                            "args": server.args, "env": server.env]
+                // stdio server 的 url 是 nil：写成 "" 会让一次 save/load 后
+                // url 变成 ""，Equatable 比较不再相等且导出多出冗余键。
+                if let url = server.url { entry["url"] = url }
+                return entry
             },
         ]
     }

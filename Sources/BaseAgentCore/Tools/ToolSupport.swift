@@ -436,9 +436,47 @@ public enum ToolSupport {
     /// 只用于「已经判定失败」的结果：stderr 非空本身**不是**失败信号，
     /// pip / Python / 构建工具常把警告与进度写到 stderr。
     public static func firstErrorLine(_ stderr: String, limit: Int = 200) -> String {
-        guard let first = stderr.split(separator: "\n").first(where: {
-            !$0.trimmingCharacters(in: .whitespaces).isEmpty
-        }) else { return "" }
+        guard !stderr.isEmpty else { return "" }
+        // stderr 最大 4MB：整串 split 会为每一行（含空行）分配一个 Substring，
+        // 并行工具下瞬时内存/耗时放大。这里只切前 200 行（maxSplits 让尾部
+        // 保持整块、不再逐行切）+ 末尾 64KB 里的后 100 行，扫描量恒定。
+        let head = Array(stderr.split(separator: "\n", maxSplits: 200,
+                                      omittingEmptySubsequences: false).prefix(200))
+        let tailSlice = stderr.suffix(64 * 1024)
+        var window: [Substring] = head
+        if tailSlice.startIndex != stderr.startIndex {
+            window.append(contentsOf: Array(
+                tailSlice.split(separator: "\n", omittingEmptySubsequences: false).suffix(100)))
+        }
+        // 单行也可能长达 MB 级：先截到 4KB 再 trim/match，避免整行复制。
+        let lines: [String] = window.map {
+            String($0.prefix(4_096)).trimmingCharacters(in: .whitespaces)
+        }.filter { !$0.isEmpty }
+        guard let first = lines.first else { return "" }
+        // caseInsensitive 直接比对，免掉每行一次 lowercased() 的整行分配。
+        func matches(_ line: String, _ patterns: [String]) -> Bool {
+            patterns.contains { line.range(of: $0, options: .caseInsensitive) != nil }
+        }
+        func hasPrefixIgnoringCase(_ line: String, _ prefix: String) -> Bool {
+            line.range(of: prefix, options: [.caseInsensitive, .anchored]) != nil
+        }
+        let strong = ["system-prompt memory", "refusing", "permissionerror:",
+                      "permission denied", "write guard"]
+        // 强信号（护栏拒绝/权限异常）优先；从后往前取，Python Traceback 的
+        // 异常摘要在末行，靠前的 "raise X(" 只有类型没有原因。
+        if let hit = lines.reversed().first(where: { matches($0, strong) }) {
+            return String(hit.prefix(limit))
+        }
+        let weak = ["error", "exception", "fatal", "not found",
+                    "exit code", "exit status", "non-zero", "exited with"]
+        if let hit = lines.reversed().first(where: { line in
+            guard !hasPrefixIgnoringCase(line, "traceback (most recent call last"),
+                  !hasPrefixIgnoringCase(line, "raise "),
+                  !hasPrefixIgnoringCase(line, "file \"") else { return false }
+            return matches(line, weak)
+        }) {
+            return String(hit.prefix(limit))
+        }
         return String(first.prefix(limit))
     }
 

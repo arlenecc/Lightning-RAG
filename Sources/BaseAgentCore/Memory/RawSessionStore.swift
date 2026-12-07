@@ -10,6 +10,7 @@ import ZIPFoundation
 ///
 /// ```
 /// @@SESSION-BEGIN 1105_0930 | 2026-11-05 09:30:12
+/// @@TRACE <traceId>            （可选：与结构化 trace JSONL 的关联键）
 /// @@SYSTEM
 /// <本轮实际发给模型的 system prompt 全文>
 /// @@USER
@@ -59,11 +60,17 @@ public final class RawSessionStore: @unchecked Sendable {
                               userText: String,
                               turns: [TurnRecord],
                               finalText: String,
+                              traceId: String? = nil,
                               date: Date = Date()) -> String {
         let day = MemoryDirectory.dayString(date)
         let beginId = MemoryDirectory.sessionId(date)
         var out = ""
         out += "@@SESSION-BEGIN \(beginId) | \(MemoryDirectory.timestamp(date))\n"
+        // 与结构化 trace（~/Library/Logs/Lightning-RAG/traces/*.jsonl）共享
+        // 关联键，便于离线把一次请求的日志、耗时与 transcript 对起来。
+        if let traceId, !traceId.isEmpty {
+            out += "@@TRACE \(traceId)\n"
+        }
         // 同一天只写一次完整 SYSTEM 全文，后续 session 用引用行，
         // 避免 5k token 的 L0+L1 每天重复 N 份（归档时 SYSTEM 段本就要剥离）。
         let systemHash = String(format: "%016llx", Self.stableHash(systemText))
@@ -257,6 +264,12 @@ public final class RawSessionStore: @unchecked Sendable {
                 continue
             }
             if s.hasPrefix("@@") {
+                if s.hasPrefix("@@TRACE ") {
+                    // 关联键保留在骨架里，归档后仍能把 trace 与 transcript 对上；
+                    // 不改变 skipping 状态，避免将来移动标记位置时吞掉用户正文。
+                    kept.append(s)
+                    continue
+                }
                 if s.hasPrefix("@@SYSTEM") || s.hasPrefix("@@ASSISTANT-RESPONSE")
                     || s.hasPrefix("@@TOOL ") || s.hasPrefix("@@TURN-PROMPT") {
                     skipping = true

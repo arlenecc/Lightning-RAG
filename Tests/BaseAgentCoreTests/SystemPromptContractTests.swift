@@ -51,10 +51,13 @@ final class SystemPromptContractTests: XCTestCase {
     }
 
     func testBaseKeepsMergedToolNames() {
+        // 工具规则分散在 BASE 与动态注入的 KNOWLEDGE_BASE_HINT 两段里，
+        // 契约应校验「最终会进 system 的合并文本」，而不是只盯 BASE 单常量。
+        let assembled = BASE_SYSTEM_PROMPT + "\n" + KNOWLEDGE_BASE_HINT
         for s in ["file_tools", "rag_tools", "skill_tools", "long_memory",
                   "update_working_checkpoint", "start_long_term_update",
                   "op=\"outline\"", "op=\"patch\"", "op=\"list\""] {
-            XCTAssertTrue(BASE_SYSTEM_PROMPT.contains(s), "BASE 缺少合并后工具名：\(s)")
+            XCTAssertTrue(assembled.contains(s), "合并 system 提示词缺少合并后工具名：\(s)")
         }
     }
 

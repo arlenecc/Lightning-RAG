@@ -208,10 +208,17 @@ final class HFModelDownloaderTests: XCTestCase {
         XCTAssertEqual(dir.standardizedFileURL.path,
                        URL(fileURLWithPath: expected).standardizedFileURL.path)
 
-        // 加载侧回退：把就绪模型放进配置目录 models 后，resolveDirectory
+        // 加载侧回退：把就绪模型放进「应用模型目录」（用环境变量指向临时
+        // 目录，不再污染真实的 ~/.base-agent/models）后，resolveDirectory
         // 对 "models/<name>" 值必须能找到它。
         let name = "test-cfg-model-\(UUID().uuidString)"
-        let cfgModelDir = LocalModelRegistry.configModelsDirectory()
+        let tempModels = NSTemporaryDirectory() + "hf-app-models-\(UUID().uuidString)"
+        setenv("BASE_AGENT_MODELS_DIR", tempModels, 1)
+        defer {
+            unsetenv("BASE_AGENT_MODELS_DIR")
+            try? FileManager.default.removeItem(atPath: tempModels)
+        }
+        let cfgModelDir = URL(fileURLWithPath: tempModels, isDirectory: true)
             .appendingPathComponent(name, isDirectory: true)
         try FileManager.default.createDirectory(at: cfgModelDir, withIntermediateDirectories: true)
         FileManager.default.createFile(

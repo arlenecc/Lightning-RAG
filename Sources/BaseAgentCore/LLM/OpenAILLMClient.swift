@@ -231,6 +231,7 @@ public final class OpenAILLMClient: LLMService, ClosableLLMService {
         var lastToolSlot: Int?
         var sseBuffer: [String] = []
         var streamDone = false
+        var finalFinishReason: LLMStreamEvent.FinishReason?
 
         func processEvent(_ obj: [String: JSONValue]) {
             if let usage = obj["usage"]?.objectValue {
@@ -247,8 +248,12 @@ public final class OpenAILLMClient: LLMService, ClosableLLMService {
                 }
             }
 
-            guard let choice = obj["choices"]?.arrayValue?.first,
-                  let delta = choice["delta"]?.objectValue else {
+            guard let choice = obj["choices"]?.arrayValue?.first else { return }
+            // 结构化终止原因：让内核不再靠尾部字符串猜 max_tokens 截断。
+            if let raw = choice["finish_reason"]?.stringValue {
+                finalFinishReason = LLMStreamEvent.FinishReason(raw: raw)
+            }
+            guard let delta = choice["delta"]?.objectValue else {
                 return
             }
 
@@ -364,8 +369,31 @@ public final class OpenAILLMClient: LLMService, ClosableLLMService {
             return ToolCall(id: slot.id, name: slot.name,
                             arguments: arguments, rawArguments: slot.arguments)
         }
-        continuation.yield(LLMStreamEvent(kind: .done, toolCalls: toolCalls,
-                                          usage: finalUsage, rawContent: ""))
+        let resolved = Self.normalizedDoneToolCalls(
+            toolCalls, finishReason: finalFinishReason)
+        continuation.yield(LLMStreamEvent(kind: .done, toolCalls: resolved.calls,
+                                          usage: finalUsage, rawContent: "",
+                                          truncated: resolved.truncated,
+                                          finishReason: finalFinishReason))
+    }
+
+    /// 完成事件归一化（纯函数，便于单测）。
+    /// 内核只在「没有工具调用」的分支消费 `truncated` 并触发截断重试链；
+    /// 若带着残缺 tool_call 直接进 ACT，参数解析失败只会被当成普通工具错误
+    /// 消耗一次重试额度，截断信号形同虚设。因此：
+    /// - finish_reason=length 且工具调用残缺（名字缺失 / arguments 非 JSON）：
+    ///   丢弃整批调用并置 truncated，复用内核既有的截断重试路径；
+    /// - 纯长文本（无调用）：不置 truncated，绝不把正常答复判成坏输出；
+    /// - 带调用但参数完整：正常下发，避免作废一次有效的大工具调用。
+    static func normalizedDoneToolCalls(
+        _ calls: [ToolCall],
+        finishReason: LLMStreamEvent.FinishReason?
+    ) -> (calls: [ToolCall], truncated: Bool) {
+        let incomplete = calls.contains { tc in
+            tc.name.isEmpty || tc.arguments["__parse_error__"] != nil
+        }
+        let truncated = finishReason == .length && !calls.isEmpty && incomplete
+        return (truncated ? [] : calls, truncated)
     }
 
     /// 释放网络资源。

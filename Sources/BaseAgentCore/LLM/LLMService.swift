@@ -8,6 +8,22 @@ public struct LLMStreamEvent: Sendable {
         case done
     }
 
+    /// 模型端终止原因（OpenAI 兼容 SSE 的 finish_reason）；nil = 后端未提供，
+    /// 内核保持原有的字符串启发式截断识别，行为不变。
+    public enum FinishReason: String, Sendable {
+        case stop
+        case toolCalls = "tool_calls"
+        case length
+        case contentFilter = "content_filter"
+        case error
+        case other
+
+        public init(raw: String?) {
+            guard let raw else { self = .other; return }
+            self = FinishReason(rawValue: raw) ?? .other
+        }
+    }
+
     public var kind: Kind
     public var content: String
     /// 仅在 done 事件携带。
@@ -17,16 +33,19 @@ public struct LLMStreamEvent: Sendable {
     public var rawContent: String
     /// 本轮输出被截断（工具调用未生成完整）：需要重新生成而不是当作最终答复。
     public var truncated: Bool
+    /// 仅在 done 事件携带；结构化终止原因。
+    public var finishReason: FinishReason?
 
     public init(kind: Kind, content: String = "", toolCalls: [ToolCall] = [],
                 usage: [String: Int] = [:], rawContent: String = "",
-                truncated: Bool = false) {
+                truncated: Bool = false, finishReason: FinishReason? = nil) {
         self.kind = kind
         self.content = content
         self.toolCalls = toolCalls
         self.usage = usage
         self.rawContent = rawContent
         self.truncated = truncated
+        self.finishReason = finishReason
     }
 }
 
