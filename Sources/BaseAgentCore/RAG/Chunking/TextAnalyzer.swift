@@ -1,13 +1,14 @@
 import Foundation
 import NaturalLanguage
 
-/// 基于 Apple NaturalLanguage 的统一文本分析器：
-/// - 句子切分（chunking）
-/// - 词/词组切分（FTS5 预分词 + 关键词查询）
+/// 统一的文本分析器：
+/// - 句子切分（chunking）：Apple NaturalLanguage
+/// - 词/词组切分（FTS5 预分词 + 关键词查询）：cppjieba
+///   - 入库：QuerySegment（CutForSearch），长词展开为搜索引擎短词，提升召回
+///   - 查询：MixSegment（Cut），保留短语切分，避免过度 OR 拉低精度
 ///
 /// SQLite FTS5 的 unicode61 分词器对中文只会按连续 CJK 串切分，
-/// 因此这里用 NLTokenizer 先做词级切分，并对 CJK 追加 bigram，
-/// 让关键词召回在中文上仍然可用。
+/// 因此必须在入库前预分词；cppjieba 资源缺失时回退 NLTokenizer + bigram。
 public enum TextAnalyzer {
 
     // MARK: 句子切分
@@ -51,9 +52,27 @@ public enum TextAnalyzer {
 
     // MARK: FTS5 预分词
 
-    /// 写入 FTS 与查询共用的 token 序列。
-    /// CJK 词额外展开 bigram，改善「整词不匹配 → 完全召回不到」的问题。
+    /// 入库 token 序列：jieba QuerySegment（CutForSearch）。
+    /// 它已内建长词→短词展开（如"清华大学"→清华/华大/大学/清华大学），
+    /// 比原来的 NLTokenizer + bigram 词边界更准；资源缺失时回退旧逻辑。
     public static func ftsTokens(_ text: String) -> [String] {
+        if let tokens = JiebaTokenizer.indexTokens(text), !tokens.isEmpty {
+            return tokens
+        }
+        return fallbackTokens(text)
+    }
+
+    /// 查询 token 序列：jieba MixSegment（Cut），保留短语语义。
+    /// 资源缺失时回退入库同款 bigram 逻辑。
+    static func ftsQueryTokens(_ text: String) -> [String] {
+        if let tokens = JiebaTokenizer.queryTokens(text), !tokens.isEmpty {
+            return tokens
+        }
+        return fallbackTokens(text)
+    }
+
+    /// 旧路径：NLTokenizer 词切分 + CJK bigram，作为 jieba 不可用时的兜底。
+    private static func fallbackTokens(_ text: String) -> [String] {
         let base = words(text)
         var output: [String] = []
         output.reserveCapacity(base.count * 2)
@@ -129,9 +148,11 @@ public enum TextAnalyzer {
         guard limit > 0 else { return [] }
         var seen = Set<String>()
         var tokens: [String] = []
-        for token in ftsTokens(text) {
+        for token in ftsQueryTokens(text) {
             guard !stopwords.contains(token) else { continue }
-            if containsCJK(token), token.count > 2 { continue }
+            // 回退路径的入库 bigram 不含长 CJK 整词，查询也跳过它以保持一致；
+            // jieba 路径的 QuerySegment 索引保留整词，MixSegment 查询直接命中。
+            if !JiebaTokenizer.isAvailable, containsCJK(token), token.count > 2 { continue }
             guard seen.insert(token).inserted else { continue }
             tokens.append(token)
         }

@@ -31,6 +31,8 @@ struct SettingsView: View {
     @State private var memoryHierarchyInSystemPrompt = false
     /// 工具调用约束解码（仅本机 MLX / GGUF 后端生效）。
     @State private var guidedToolArguments = true
+    /// 启用 RSI：空闲后台自探测自改进 harness（默认关闭）。
+    @State private var rsiEnabled = false
     @State private var mainPromptBatch = 512
     @State private var mainThinking = true
     @State private var mainKVReuse = true
@@ -490,6 +492,11 @@ struct SettingsView: View {
                 .help(L("开启后本机 MLX / GGUF 主模型按工具 schema 约束生成工具调用：")
                     + L("工具名和必填参数结构正确。关闭可提升生成速度（实测约 3~4 倍），")
                     + L("但工具调用完全依赖模型自觉；远端 API 后端始终不受影响"))
+            Toggle(L("启用RSI"), isOn: $rsiEnabled)
+                .toggleStyle(.checkbox)
+                .help(L("空闲时后台自探测自改进 harness：会话结束且无交互一段时间后，")
+                    + L("自动运行改进周期（探针自测 → 失败模式挖掘 → 有界编辑提案 → 回归验收）。")
+                    + L("全部角色共用当前主模型，不依赖外部模型；改进合入后下一会话生效，可随时关闭"))
             Spacer(minLength: 8)
             Button(L("应用配置")) { applyAPIConfig() }
                 .disabled(model.isSyncing || model.isDeduplicating || model.isBuildingANN
@@ -1741,6 +1748,7 @@ struct SettingsView: View {
         maxIterations = config.maxIterations
         memoryHierarchyInSystemPrompt = config.memoryHierarchyInSystemPrompt
         guidedToolArguments = config.guidedToolArguments
+        rsiEnabled = config.rsiEnabled
         mainPromptBatch = config.promptBatchSize
         mainThinking = config.localLLMEnableThinking
         mainKVReuse = config.llmKVReuse
@@ -2124,6 +2132,7 @@ struct SettingsView: View {
         config.maxIterations = min(max(1, maxIterations), 50)
         config.memoryHierarchyInSystemPrompt = memoryHierarchyInSystemPrompt
         config.guidedToolArguments = guidedToolArguments
+        config.rsiEnabled = rsiEnabled
         config.mlxCacheLimitMB = min(max(256, mlxCacheLimitMB), 2_048)
         config.mlxMemoryLimitMB = max(0, mlxMemoryLimitMB)
         config.promptBatchSize = max(0, mainPromptBatch)

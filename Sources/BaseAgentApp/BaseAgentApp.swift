@@ -33,7 +33,15 @@ final class BaseAgentAppDelegate: NSObject, NSApplicationDelegate {
         }
         isTerminating = true
         Task { @MainActor in
-            await model.prepareForTermination()
+            // 收尾链路上的任一 await（闲时摘要、后台周期、GPU 卸载）卡住时，
+            // 都必须放行退出：否则 App 停在 .terminateLater，窗口消失但进程杀不死。
+            let finishTask = Task { @MainActor in
+                await model.prepareForTermination()
+            }
+            let exited = await Agent.waitForTaskExit(finishTask, timeoutNanos: 10_000_000_000)
+            if !exited {
+                AgentLog.warning("[app] 退出收尾超过 10s 未完成，强制放行退出")
+            }
             AgentLog.info("[app] 收尾完成，退出进程")
             NSApp.reply(toApplicationShouldTerminate: true)
         }

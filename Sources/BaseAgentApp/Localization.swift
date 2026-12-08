@@ -187,6 +187,7 @@ public enum AppLocalization {
         "辅助模型": "Auxiliary Model",
         "输入消息，Enter 发送（Shift+Enter 换行）…": "Type a message; Enter to send, Shift+Enter for a new line…",
         "运行参数": "Runtime Parameters",
+        "启用RSI": "Enable RSI",
         "选择": "Choose",
         "选择…": "Choose…",
         "选择保存目录": "Choose Output Folder",

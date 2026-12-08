@@ -15,7 +15,7 @@ let package = Package(
         // MLX 模型加载（LLM / VLM / Embedding）
         .package(url: "https://github.com/ml-explore/mlx-swift-lm", from: "3.33.0"),
         // ONNX Runtime（embedding / reranker）
-        .package(url: "https://github.com/microsoft/onnxruntime-swift-package-manager", from: "1.24.0"),
+        .package(path: ".build/checkouts/onnxruntime-swift-package-manager"),
         // EPUB / OOXML 解包
         .package(url: "https://github.com/weichsel/ZipFoundation", from: "0.9.19"),
         // EPUB OPF/NCX 解析
@@ -53,6 +53,21 @@ let package = Package(
             name: "CPDFShim",
             path: "Sources/CPDFShim"
         ),
+        // cppjieba C API shim：Objective-C++ 包装 vendor 的 header-only C++
+        // 实现，词典文件作为资源随 BaseAgentCore bundle 分发。
+        .target(
+            name: "CJieba",
+            path: "Sources/CJieba",
+            resources: [.copy("Dict")],
+            publicHeadersPath: "include",
+            cSettings: [
+                .headerSearchPath("../../Vendor/cppjieba/include"),
+            ],
+            cxxSettings: [
+                .headerSearchPath("../../Vendor/cppjieba/include"),
+                .unsafeFlags(["-std=c++17"]),
+            ]
+        ),
         // 检索阅读模式：ColBERT 多向量大分片检索（相对独立组件，接管解析后全流程）
         .target(
             name: "ColBERTReader",
@@ -73,6 +88,7 @@ let package = Package(
             dependencies: [
                 "CSQLiteVec",
                 "CPDFShim",
+                "CJieba",
                 "ColBERTReader",
                 "llama",
                 .product(name: "Jinja", package: "swift-jinja"),

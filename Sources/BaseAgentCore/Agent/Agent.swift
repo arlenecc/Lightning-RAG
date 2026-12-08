@@ -147,12 +147,16 @@ public final class AgentToolDispatcher {
             agent.callbacks.onToolEnd(call.name, result)
         }
 
-        return (0..<calls.count).map { index in
+        let finalResults = (0..<calls.count).map { index in
             if let first = duplicates[index] {
                 return results[first] ?? .fail("工具未执行（harness 内部错误）")
             }
             return results[index] ?? .fail("工具未执行（harness 内部错误）")
         }
+        // RSI 旁路观测：所有工具调用（含参数/完整输出/错误分类）统一落盘，
+        // 供空闲自改进的失败挖掘与探针轨迹复用；写盘失败静默忽略，不影响主循环。
+        ToolCallLog.recordBatch(calls, results: finalResults)
+        return finalResults
     }
 
     /// 批内幂等签名：工具名 + 规范化实参 JSON（jsonString 使用 sortedKeys，
@@ -1113,7 +1117,9 @@ public final class Agent: @unchecked Sendable {
         return await ragEngine.mergedWithKnowledgeGraph(outcome, query: query, source: source)
     }
 
-    public func close() {
+    /// `closeLLM=false` 供 RSI 探针等共享主 LLM 的旁路 Agent 使用：
+    /// 只释放本实例独占资源（工具/MCP/RAG），不卸载与主会话共享的模型。
+    public func close(closeLLM: Bool = true) {
         takeBackgroundTask()?.cancel()
         mcpTaskLock.lock()
         mcpClosed = true
@@ -1130,9 +1136,11 @@ public final class Agent: @unchecked Sendable {
         for engine in zoneEngines.values where engine !== ragEngine { engine.close() }
         GraphMemoryStore.flushShared()
         GraphMemoryStore.releaseShared(workspace: config.workspace)
-        (llm as? ClosableLLMService)?.close()
-        if let auxLLM, auxLLM !== llm {
-            (auxLLM as? ClosableLLMService)?.close()
+        if closeLLM {
+            (llm as? ClosableLLMService)?.close()
+            if let auxLLM, auxLLM !== llm {
+                (auxLLM as? ClosableLLMService)?.close()
+            }
         }
     }
 
@@ -1991,8 +1999,8 @@ public final class Agent: @unchecked Sendable {
     /// 等待后台任务退出，带看门狗。辅助模型的一次生成可能正卡在 GPU 上、
     /// 迟迟不响应取消；无限 `await task.value` 会把新请求（甚至退出流程）卡死。
     /// 用两个非结构化任务赛跑，超时即可返回，返回 false 表示任务仍在跑。
-    static func waitForTaskExit(_ task: Task<Void, Never>,
-                                timeoutNanos: UInt64) async -> Bool {
+    public static func waitForTaskExit(_ task: Task<Void, Never>,
+                                       timeoutNanos: UInt64) async -> Bool {
         await withCheckedContinuation { cont in
             let waiter = ExitWaiter(cont)
             Task.detached {

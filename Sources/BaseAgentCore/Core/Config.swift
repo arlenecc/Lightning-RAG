@@ -276,6 +276,10 @@ public struct AgentConfig: Sendable {
     /// 默认关闭：与其它新护栏一致，未显式开启时零额外磁盘 IO，
     /// 完全保持既有行为与响应速度。
     public var agentTraceEnabled: Bool = false
+    /// 启用 RSI（空闲后台自探测自改进 harness）。由用户在「Agent 模型配置 →
+    /// 运行参数」行点选开启；关闭时零周期开销（工具日志落盘仍常开，
+    /// 作为探针/挖掘的 L1 素材，但不会触发任何改进周期）。
+    public var rsiEnabled: Bool = false
     // 工具硬策略：只读模式 / deny-list 默认关闭；硬拦截默认关闭，因为子串
     // 匹配可能误伤正常命令，需要显式开启并审阅规则后才生效。
     public var toolReadOnlyMode: Bool = false
@@ -854,6 +858,7 @@ public struct AgentConfig: Sendable {
         if let v = int("request_max_consecutive_failures") { requestMaxConsecutiveFailures = v }
         if let v = int("request_max_rag_searches") { requestMaxRagSearches = v }
         if let v = bool("agent_trace_enabled") { agentTraceEnabled = v }
+        if let v = bool("rsi_enabled") { rsiEnabled = v }
         if let v = bool("tool_read_only_mode") { toolReadOnlyMode = v }
         if let v = string("tool_deny_list") { toolDenyList = v }
         if let v = bool("tool_hard_deny_enabled") { toolHardDenyEnabled = v }
@@ -1424,6 +1429,7 @@ public struct AgentConfig: Sendable {
             "request_max_consecutive_failures": requestMaxConsecutiveFailures,
             "request_max_rag_searches": requestMaxRagSearches,
             "agent_trace_enabled": agentTraceEnabled,
+            "rsi_enabled": rsiEnabled,
             "tool_read_only_mode": toolReadOnlyMode,
             "tool_deny_list": toolDenyList,
             "tool_hard_deny_enabled": toolHardDenyEnabled,

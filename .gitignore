@@ -18,3 +18,11 @@ __pycache__/
 
 # 本地临时测试产物
 .test-work/
+
+# 本地工具构建产物与 IDE 配置（约 970MB，非 App 依赖）
+tools/*/.build/
+.trae/
+debug-app-startup-hang.md
+
+# vendor 库的 git 元数据（只保留源码与词典）
+Vendor/*/.git

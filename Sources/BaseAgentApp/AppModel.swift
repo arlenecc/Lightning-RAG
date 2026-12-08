@@ -357,6 +357,8 @@ final class AppViewModel: ObservableObject {
     /// 编辑文件后重启（或重新应用配置）生效。
     private var baseSystemPrompt = BASE_SYSTEM_PROMPT
     private(set) var agent: Agent?
+    /// RSI 空闲自改进协调器（启用 RSI 后驱动后台自探测周期）。
+    private var rsiCoordinator: RSIAppCoordinator?
     private var streamingID: UUID?
     private var pendingToolIndices: [String: [Int]] = [:]
     private var runTask: Task<Void, Never>?
@@ -801,10 +803,35 @@ final class AppViewModel: ObservableObject {
         kgMainFallbackAlertShown = false
         agent = newAgent
         bindScheduler()
+        syncRSICoordinator()
         refreshRAGStatus()
         refreshKnowledgeGraphStatus()
         Task { [weak newAgent] in
             await newAgent?.connectMCP()
+        }
+    }
+
+    /// 按当前配置启用/停用 RSI 空闲自改进（Agent 重建后调用）。
+    private func syncRSICoordinator() {
+        guard let agent else {
+            rsiCoordinator?.stop()
+            rsiCoordinator = nil
+            return
+        }
+        if config.rsiEnabled {
+            if rsiCoordinator == nil {
+                rsiCoordinator = RSIAppCoordinator(
+                    llm: agent.llm, config: config, baseSystemPrompt: baseSystemPrompt,
+                    isBusy: { [weak self] in self?.isRunning ?? false },
+                    mainModelReady: { [weak self] in self?.mainModelLoaded ?? false },
+                    log: { [weak self] line in
+                        Task { @MainActor [weak self] in self?.appendLog(line) }
+                    })
+            }
+            rsiCoordinator?.sync(config: config, baseSystemPrompt: baseSystemPrompt)
+        } else {
+            rsiCoordinator?.stop()
+            rsiCoordinator = nil
         }
     }
 
@@ -1367,6 +1394,10 @@ final class AppViewModel: ObservableObject {
 
     func send(_ input: String, images: [Data] = []) {
         let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        // 用户交互即抢占：RSI 后台周期在最近探针边界中断续跑。
+        if !text.isEmpty || !images.isEmpty {
+            rsiCoordinator?.noteUserInteraction()
+        }
         // 模型加载/预热期间不再丢弃用户输入：请求排队，MLXLLMService.chatStream
         // 等预热结束后直接复用刚建好的 system+tools 前缀。
         guard !text.isEmpty || !images.isEmpty, !isRunning, let agent else { return }
@@ -1435,6 +1466,8 @@ final class AppViewModel: ObservableObject {
                 self.isRunning = false
                 self.statusText = L("就绪")
                 self.cancelFlag.set(false)
+                // 本轮对话结束：空闲计时从此刻起算（RSI 周期候选窗口）。
+                self.rsiCoordinator?.noteUserInteraction()
                 self.refreshRAGStatus()
                 self.scheduleIdleUnload()
             }
@@ -1445,8 +1478,15 @@ final class AppViewModel: ObservableObject {
     /// 不做这步直接退出，MLX 的 asyncEval 会与进程退出并发而崩溃。
     func prepareForTermination() async {
         cancelIdleUnload()
+        // RSI 后台周期可能正在跑探针（含 LLM 生成）；停止后等它退出，
+        // 否则它会在模型卸载/退出时继续占用 GPU。带超时兜底。
+        if let rsi = rsiCoordinator {
+            await rsi.stopAndWait()
+            rsiCoordinator = nil
+        }
         // 等待闲时摘要会话退出并卸载临时辅助模型，避免和退出流程并发。
-        await stopSummaryIdleSession()
+        // 带 3s 超时：会话卡在 GPU 上时不能把退出流程一起拖死。
+        await stopSummaryIdleSession(timeout: 3)
         cancelFlag.set(true)
         runGeneration += 1
         let running = runTask
