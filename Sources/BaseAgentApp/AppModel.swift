@@ -771,6 +771,15 @@ final class AppViewModel: ObservableObject {
         let callbacks = UICallbacks(model: self, cancel: cancelFlag, unattended: unattendedFlag)
         let newAgent = Agent(llm: llm, config: config, callbacks: callbacks,
                              baseSystemPrompt: baseSystemPrompt)
+        // 主模型失败降级：按开关预生成备用配置（真正构造模型延迟到首次失败，
+        // 避免启动时同时加载两份本地模型）。
+        if config.llmFallbackEnabled,
+           let fallbackConfig = Self.fallbackConfig(for: config) {
+            newAgent.fallbackLLMProvider = {
+                LocalModelFactory.shared.makeLLM(config: fallbackConfig)
+            }
+            appendLog("[llm] 已启用主模型失败降级（备用：\(fallbackConfig.llmProvider)）")
+        }
         // 未启用时保持 auxLLM 为 nil：RAG 精简会直接跳过，后台任务回退主模型，
         // 也不会被同步前后的恢复逻辑误加载。
         newAgent.auxLLM = config.auxEnabled
@@ -809,6 +818,21 @@ final class AppViewModel: ObservableObject {
         Task { [weak newAgent] in
             await newAgent?.connectMCP()
         }
+    }
+
+    /// 备用提供方配置：local ↔ api 互换；api 未配置凭据时返回 nil（不启用降级）。
+    private static func fallbackConfig(for config: AgentConfig) -> AgentConfig? {
+        var cfg = config
+        if config.llmProvider.lowercased() == "api" {
+            cfg.llmProvider = "local"
+        } else {
+            let base = config.baseURL.trimmingCharacters(in: .whitespaces)
+            let key = config.apiKey.trimmingCharacters(in: .whitespaces)
+            guard !base.isEmpty, !key.isEmpty else { return nil }
+            cfg.llmProvider = "api"
+        }
+        cfg.llmFallbackEnabled = false
+        return cfg
     }
 
     /// 按当前配置启用/停用 RSI 空闲自改进（Agent 重建后调用）。

@@ -182,8 +182,115 @@ final class AgentHarnessSmokeTests: XCTestCase {
                        "system prompt 已变更：请审阅改动对 KV 前缀/模型行为的影响后更新 golden")
     }
 
-    // MARK: trace 隔离（TaskLocal，不写盘即可验证绑定关系）
+    // MARK: 预算自适应 / token 校准 / 工具自动重试 / 子代理白名单
 
+    func testKernelContextBudgetFollowsModelWindow() {
+        var config = AgentConfig()
+        XCTAssertEqual(config.kernelMaxContextTokens, 0, "默认应为自动模式")
+        let window = config.effectiveMainContextTokens
+        XCTAssertEqual(config.effectiveKernelContextTokens,
+                       max(8_192, Int(Double(window) * 0.9)),
+                       "自动模式应取模型窗口的 90%")
+        config.kernelMaxContextTokens = 20_000
+        XCTAssertEqual(config.effectiveKernelContextTokens, min(20_000, window))
+        config.kernelMaxContextTokens = 1_000_000
+        XCTAssertEqual(config.effectiveKernelContextTokens, window,
+                       "显式值不得超过模型实际窗口")
+    }
+
+    func testTokenCalibrationOnlyScalesUpWithEWMA() {
+        let budget = ContextBudget(total: 30_000)
+        XCTAssertEqual(budget.calibrationFactor, 1.0, accuracy: 1e-9)
+        for _ in 0..<10 { budget.observeTokenRatio(2.0) }
+        XCTAssertGreaterThan(budget.calibrationFactor, 1.5)
+        XCTAssertLessThanOrEqual(budget.calibrationFactor, 2.5)
+        XCTAssertGreaterThan(budget.calibrated(1_000), 1_000)
+        for _ in 0..<20 { budget.observeTokenRatio(0.2) }
+        XCTAssertGreaterThanOrEqual(budget.calibrationFactor, 1.0,
+                                    "校准只放大不缩小，避免低估越界")
+    }
+
+    func testRunWithRetryRetryableReadOnlyOnly() async {
+        let call = ToolCall(id: "c1", name: "flaky", arguments: [:])
+        // 前两次 retryable 失败 → 自动重试后成功。
+        let flaky = FlakyTool(failures: 2, kind: .retryable)
+        let result = await AgentToolDispatcher.runWithRetry(
+            flaky, call, allowRetry: true, isCancelled: { false })
+        XCTAssertTrue(result.success)
+        XCTAssertEqual(flaky.attempts, 3)
+
+        // 非只读（allowRetry=false）不自动重试。
+        let noRetry = FlakyTool(failures: 2, kind: .retryable)
+        let r2 = await AgentToolDispatcher.runWithRetry(
+            noRetry, call, allowRetry: false, isCancelled: { false })
+        XCTAssertFalse(r2.success)
+        XCTAssertEqual(noRetry.attempts, 1)
+
+        // permanent 错误不重试。
+        let permanent = FlakyTool(failures: 2, kind: .permanent)
+        _ = await AgentToolDispatcher.runWithRetry(
+            permanent, call, allowRetry: true, isCancelled: { false })
+        XCTAssertEqual(permanent.attempts, 1)
+    }
+
+    func testSubAgentWhitelistBlocksWritesAndUnknownTools() async {
+        let writeTool = StubTool(name: "file_tools", output: "should-not-run")
+        let readTool = StubTool(name: "web_search", output: "ok")
+        let writeCall = ToolCall(id: "1", name: "file_tools",
+                                 arguments: ["op": .string("write")])
+        let unknownCall = ToolCall(id: "2", name: "shell_run", arguments: [:])
+        let readCall = ToolCall(id: "3", name: "web_search",
+                                arguments: ["query": .string("x")])
+
+        var text = await DelegateTaskTool.execute(writeCall, tools: [writeTool],
+                                                  isCancelled: { false })
+        XCTAssertTrue(text.hasPrefix("ERROR"), "子代理不得执行写操作")
+        XCTAssertEqual(writeTool.runs, 0)
+
+        text = await DelegateTaskTool.execute(unknownCall, tools: [],
+                                              isCancelled: { false })
+        XCTAssertTrue(text.hasPrefix("ERROR"), "子代理不得调用未授权工具")
+
+        text = await DelegateTaskTool.execute(readCall, tools: [readTool],
+                                              isCancelled: { false })
+        XCTAssertEqual(text, "ok")
+        XCTAssertEqual(readTool.runs, 1)
+    }
+
+    func testRecallHistoryFindsArchivedSnippetAndHandlesMiss() async throws {
+        let root = NSTemporaryDirectory() + "recall-history-\(UUID().uuidString.prefix(6))"
+        try FileManager.default.createDirectory(atPath: root,
+                                                withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: root) }
+        let directory = MemoryDirectory(workspace: root)
+        directory.ensureLayout()
+        let day = MemoryDirectory.dayString(Date())
+        let archived = """
+        @@SESSION-BEGIN s1 | 2026-12-09T00:00:00Z
+        @@USER
+        我们项目的部署端口是 18080
+        @@AGENT
+        收到，端口 18080 已记录
+        @@SESSION-END s1 | 2026-12-09T00:01:00Z
+
+        """
+        try archived.write(toFile: directory.rawFile(day: day),
+                           atomically: true, encoding: .utf8)
+
+        var config = AgentConfig()
+        config.workspace = root
+        let tool = RecallHistoryTool(config: config)
+
+        let hit = try await tool.run(["query": .string("18080")])
+        XCTAssertTrue(hit.success)
+        XCTAssertTrue(hit.output.contains("18080"), "应命中归档原文：\(hit.output)")
+
+        let miss = try await tool.run(["query": .string("不存在的词条")])
+        XCTAssertTrue(miss.success)
+        XCTAssertTrue(miss.output.contains("没有命中"))
+    }
+
+    // MARK: trace 隔离（TaskLocal，不写盘即可验证绑定关系）
     func testTraceTaskLocalIsolation() async {
         XCTAssertNil(AgentTrace.current)
         await AgentTrace.withNewTrace(id: "smoke-trace-id", enabled: false) {
@@ -209,6 +316,11 @@ final class AgentHarnessSmokeTests: XCTestCase {
         XCTAssertFalse(config.enableSubAgentTool)
         XCTAssertFalse(config.toolHardDenyEnabled)
         XCTAssertFalse(config.contextTokenizerCalibration)
+        XCTAssertFalse(config.llmFallbackEnabled, "主模型降级默认关闭")
+        XCTAssertFalse(config.shellSandboxEnabled, "shell 沙箱默认关闭")
+        XCTAssertEqual(config.autoContinueSegments, 2)
+        XCTAssertEqual(config.subAgentMaxTurns, 6)
+        XCTAssertEqual(config.subAgentMaxToolCalls, 12)
         XCTAssertNotEqual(ExitReason.budgetExceeded, ExitReason.interrupt,
                           "预算耗尽与工具中断必须是两条不同的终止边")
     }
@@ -274,5 +386,50 @@ final class AgentHarnessSmokeTests: XCTestCase {
         XCTAssertTrue(ToolSupport.firstErrorLine(stderr).contains("system-prompt memory"))
         XCTAssertTrue(ToolSupport.firstErrorLine("Process exited with code 127\n")
             .contains("exited with"))
+    }
+}
+
+// MARK: - 测试桩
+
+/// 前 `failures` 次调用返回指定错误分类，之后成功。
+private final class FlakyTool: AgentTool {
+    let name = "flaky"
+    let description = ""
+    var parameters: JSONValue {
+        .object(["type": .string("object"), "properties": .object([:])])
+    }
+    private let failures: Int
+    private let kind: ToolErrorKind
+    private(set) var attempts = 0
+
+    init(failures: Int, kind: ToolErrorKind) {
+        self.failures = failures
+        self.kind = kind
+    }
+
+    func run(_ args: [String: JSONValue]) async throws -> ToolResult {
+        attempts += 1
+        return attempts <= failures ? .fail("temporary", kind: kind) : .ok("done")
+    }
+}
+
+/// 固定输出的只读桩工具。
+private final class StubTool: AgentTool {
+    let name: String
+    let description = ""
+    var parameters: JSONValue {
+        .object(["type": .string("object"), "properties": .object([:])])
+    }
+    private let output: String
+    private(set) var runs = 0
+
+    init(name: String, output: String) {
+        self.name = name
+        self.output = output
+    }
+
+    func run(_ args: [String: JSONValue]) async throws -> ToolResult {
+        runs += 1
+        return .ok(output)
     }
 }

@@ -319,6 +319,27 @@ final class RSIFoundationTests: XCTestCase {
         XCTAssertTrue(decoded.passed)
     }
 
+    func testTrajectoryLogBoundedCopyTruncatesHugeFields() {
+        let huge = String(repeating: "x", count: 10_000)
+        let record = ToolCallRecord(ts: "2026-12-08T00:00:00Z", name: "shell_run",
+                                    arguments: huge, success: false, output: huge,
+                                    error: huge)
+        let trajectory = Trajectory(
+            probeId: "fp-a1", harnessVersion: "v1", rep: 1,
+            toolCalls: [record], deliverables: ["out.txt": huge],
+            terminalState: TerminalState(steps: 1, elapsedSec: 1, exit: "completed"),
+            check: CheckResult(passed: false, score: 0))
+        let bounded = TrajectoryLog.boundedCopy(trajectory)
+        XCTAssertEqual(bounded.toolCalls.count, 1)
+        XCTAssertLessThanOrEqual(bounded.toolCalls[0].output.count, 2_000)
+        XCTAssertTrue(bounded.toolCalls[0].truncated)
+        XCTAssertLessThanOrEqual(bounded.toolCalls[0].error.count, 2_000)
+        XCTAssertLessThanOrEqual(bounded.toolCalls[0].arguments.count, 2_000)
+        XCTAssertLessThanOrEqual(bounded.deliverables["out.txt"]!.count, 4_000)
+        // 原轨迹不被修改。
+        XCTAssertEqual(trajectory.toolCalls[0].output.count, 10_000)
+    }
+
     // MARK: 探针沙盒
 
     func testSandboxCopiesFixtureAndDiscards() throws {

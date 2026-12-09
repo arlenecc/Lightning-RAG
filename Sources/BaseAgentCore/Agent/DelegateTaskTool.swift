@@ -1,15 +1,21 @@
 import Foundation
 
-/// 子任务委派：把独立子任务交给一次 **isolated** 的单次模型请求。
+/// 子任务委派：把独立子任务交给一个**受限工具循环**的隔离子代理。
 ///
-/// 默认不注册（config.enableSubAgentTool=false）：新增工具会改变 tools
-/// schema，使会话起始的前缀 KV 需要重建一次。开启后优先使用 auxLLM，
-/// 避免 isolated 请求清理主对话的共享 KV（llama.cpp 后端尤其明显）。
+/// - 默认不注册（config.enableSubAgentTool=false）：新增工具会改变 tools
+///   schema，使会话起始的前缀 KV 需要重建一次；
+/// - 开启后优先使用 auxLLM，避免 isolated 请求清理主对话的共享 KV；
+/// - 子代理只能使用**只读工具**（文件读/检索、RAG 检索、技能检索、记忆检索、
+///   联网搜索），在独立上下文里最多执行 `subAgentMaxTurns` 轮 / 
+///   `subAgentMaxToolCalls` 次工具调用，最后把结论文本回传给主代理。
+///   不能写文件、不能执行命令、不能再委派（防递归与副作用扩大）。
 public final class DelegateTaskTool: AgentTool {
     public let name = "delegate_task"
     public let description = """
-    把一个独立、无副作用的子任务交给隔离子代理处理（只读分析/总结/抽取）。
-    子代理不共享主对话历史与 KV，不执行任何工具。适合把长材料先压缩成结论。
+    把一个独立、只读的子任务交给隔离子代理处理（分析/检索/总结/抽取）。
+    子代理拥有受限工具集（文件读、知识库检索、技能检索、记忆检索、联网搜索），
+    在独立上下文里最多执行若干轮后返回结论文本；不能写文件或执行命令。
+    适合把需要多步检索或长材料分析的工作外包出去，避免占用主对话上下文。
     """
 
     public var parameters: JSONValue {
@@ -32,6 +38,21 @@ public final class DelegateTaskTool: AgentTool {
     /// 弱引用：switchLLM 后仍取当前 llm/auxLLM，不会打到已关闭的旧实例。
     public weak var owner: Agent?
 
+    /// 子代理允许的工具及其 op 白名单（nil = 该工具所有 op 均可）。
+    private static let allowedTools: [(name: String, ops: Set<String>?)] = [
+        ("file_tools", ["read", "list", "search"]),
+        ("rag_tools", ["search", "outline", "status"]),
+        ("skill_tools", ["search", "semantic_search", "list"]),
+        ("long_memory", ["search"]),
+        ("web_search", nil),
+        ("recall_history", nil),
+    ]
+
+    /// 单条工具结果进入子代理上下文的上限。
+    private static let maxToolResultChars = 4_000
+    /// 回传主代理的结论上限。
+    private static let maxOutputChars = 8_000
+
     public init() {}
 
     public func run(_ args: [String: JSONValue]) async throws -> ToolResult {
@@ -39,36 +60,135 @@ public final class DelegateTaskTool: AgentTool {
         guard !task.isEmpty else {
             return .fail("delegate_task 缺少 task 参数", kind: .permanent)
         }
-        // auxLLM 优先：与主对话的 KV 完全隔离。
-        guard let llm = owner?.auxLLM ?? owner?.llm else {
-            return .fail("子代理模型不可用", kind: .retryable)
+        guard let owner else {
+            return .fail("子代理宿主不可用", kind: .retryable)
         }
+        // auxLLM 优先：与主对话的 KV 完全隔离。
+        let llm: LLMService = owner.auxLLM ?? owner.llm
         var prompt = task
         let context = args["context"]?.stringValue ?? ""
         if !context.isEmpty {
             prompt += "\n\n背景材料：\n" + String(context.prefix(12_000))
         }
-        let messages = [
-            ChatMessage(role: .system,
-                        content: "你是子任务执行器。只基于给定材料完成任务，"
-                            + "输出简洁结论，不调用工具、不询问用户。"),
+
+        // 受限工具集装配（只读白名单；缺失的工具静默跳过）。
+        var tools: [AgentTool] = []
+        var schemas: [JSONValue] = []
+        for entry in Self.allowedTools {
+            guard let tool = owner.tools.get(entry.name) else { continue }
+            tools.append(tool)
+            schemas.append(tool.schema)
+        }
+
+        let maxTurns = max(1, owner.config.subAgentMaxTurns == 0
+            ? 6 : owner.config.subAgentMaxTurns)
+        let maxCalls = max(1, owner.config.subAgentMaxToolCalls == 0
+            ? 12 : owner.config.subAgentMaxToolCalls)
+
+        var messages: [ChatMessage] = [
+            ChatMessage(role: .system, content: """
+            你是子任务执行器。只基于给定材料与工具结果完成任务，输出简洁结论。
+            你可以调用只读工具检索信息；禁止编造，禁止询问用户，禁止尝试写文件或执行命令。
+            信息足够时立即给出结论，不要为了用工具而用工具。
+            """),
             ChatMessage(role: .user, content: prompt),
         ]
+        var callsUsed = 0
+        var lastContent = ""
+
         do {
-            let stream = llm.chatStream(
-                messages: messages, tools: [], temperature: 0.2,
-                options: LLMRequestOptions(isolated: true))
-            var out = ""
+            for _ in 0..<maxTurns {
+                try Task.checkCancellation()
+                let stream = llm.chatStream(
+                    messages: messages, tools: schemas, temperature: 0.2,
+                    options: LLMRequestOptions(isolated: true))
+                var content = ""
+                var calls: [ToolCall] = []
+                for try await event in stream {
+                    try Task.checkCancellation()
+                    switch event.kind {
+                    case .content:
+                        content += event.content
+                    case .done:
+                        calls = event.toolCalls
+                    case .reasoning:
+                        break
+                    }
+                }
+                lastContent = content
+                guard !calls.isEmpty else {
+                    // 无工具调用 = 子代理已给出结论。
+                    return .ok(Self.clip(content))
+                }
+                guard callsUsed + calls.count <= maxCalls else {
+                    // 工具预算耗尽：把已有结论回传（若有），否则明确失败原因。
+                    if !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        return .ok(Self.clip(content))
+                    }
+                    return .ok("（子代理达到工具调用上限 \(maxCalls) 次，未给出结论）")
+                }
+                callsUsed += calls.count
+                messages.append(ChatMessage(role: .assistant, content: content,
+                                            toolCalls: calls))
+                for call in calls {
+                    let text = await Self.execute(call, tools: tools,
+                                                  isCancelled: { Task.isCancelled })
+                    messages.append(ChatMessage(role: .tool, content: text,
+                                                name: call.name,
+                                                toolCallID: call.id))
+                }
+            }
+            // 轮次预算耗尽：不带工具再要一次结论（避免"Asking for more tools"死循环）。
+            messages.append(ChatMessage(role: .user, content:
+                "[System] 工具轮次已用完。请立即基于已获得的结果给出最终结论，不要再请求工具。"))
+            let stream = llm.chatStream(messages: messages, tools: [],
+                                        temperature: 0.2,
+                                        options: LLMRequestOptions(isolated: true))
+            var final = ""
             for try await event in stream where event.kind == .content {
                 try Task.checkCancellation()
-                out += event.content
+                final += event.content
             }
-            return .ok(out.isEmpty ? "（子任务未产生输出）" : String(out.prefix(8_000)))
+            if final.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                final = lastContent
+            }
+            return .ok(Self.clip(final.isEmpty ? "（子任务未产生输出）" : final))
         } catch {
             // 取消必须透传到 AgentToolDispatcher.run（classify → .needsUser），
             // 否则用户点「停止」后子任务被包装成普通可重试失败，内核继续推进。
             if error is CancellationError || Task.isCancelled { throw error }
             return .fail("子任务执行失败：\(error.localizedDescription)", kind: .retryable)
         }
+    }
+
+    /// 执行一个子代理工具调用：只读白名单校验后直接运行（无确认弹窗）。
+    static func execute(
+        _ call: ToolCall, tools: [AgentTool],
+        isCancelled: @escaping @Sendable () -> Bool
+    ) async -> String {
+        guard let entry = allowedTools.first(where: { $0.name == call.name }),
+              let tool = tools.first(where: { $0.name == call.name }) else {
+            return "ERROR: 子代理不允许调用工具 \(call.name)"
+        }
+        if let ops = entry.ops {
+            let op = call.arguments["op"]?.stringValue ?? ""
+            guard ops.contains(op) else {
+                return "ERROR: 子代理不允许 \(call.name)(op=\(op))，仅支持 \(ops.sorted().joined(separator: "/"))"
+            }
+        }
+        if isCancelled() || Task.isCancelled {
+            return "ERROR: 子任务已取消"
+        }
+        do {
+            let result = try await tool.run(call.arguments)
+            let text = result.success ? result.output : "ERROR: \(result.error)"
+            return clip(text, limit: maxToolResultChars)
+        } catch {
+            return "ERROR: \(error.localizedDescription)"
+        }
+    }
+
+    private static func clip(_ text: String, limit: Int = maxOutputChars) -> String {
+        text.count <= limit ? text : String(text.prefix(limit)) + "\n… [已截断]"
     }
 }

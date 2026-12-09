@@ -85,7 +85,9 @@ public final class UpdatePlanTool: AgentTool {
                     "一句话目标（create 时必填，≤300 字符）"),
                 "steps": ToolSupport.arrayProperty(
                     "create/append 的步骤列表。每项可以是字符串，或 "
-                    + "{title, status?, note?}；status ∈ pending/doing/done/blocked/skipped",
+                    + "{title, status?, note?, depends_on?}；"
+                    + "status ∈ pending/doing/done/blocked/skipped；"
+                    + "depends_on 为前置步骤 id 数组（表达串行/并行结构）",
                     items: .object(["type": .string("object")])),
                 "step_id": ToolSupport.stringProperty(
                     "patch 的目标步骤 id（不填则更新第一个 status 不匹配的步骤）"),

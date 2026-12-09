@@ -26,6 +26,9 @@ public func renderPlanDict(_ plan: Plan?) -> String {
     for step in plan.steps {
         let mark = planMarks[step.status] ?? " "
         var line = "- [\(mark)] \(step.id). \(step.title)"
+        if let deps = step.dependsOn, !deps.isEmpty {
+            line += " ← \(deps.joined(separator: ","))"
+        }
         if !step.note.isEmpty {
             line += "  # \(step.note)"
         }
@@ -67,6 +70,7 @@ public func normalizePlan(_ data: JSONValue) -> Plan? {
         let status: String
         let note: String
         let id: String
+        var dependsOn: [String]? = nil
         switch item {
         case .object(let obj):
             title = String((obj["title"]?.stringValue ?? "")
@@ -76,6 +80,20 @@ public func normalizePlan(_ data: JSONValue) -> Plan? {
             note = String((obj["note"]?.stringValue ?? "")
                 .trimmingCharacters(in: .whitespacesAndNewlines).prefix(maxStepNote))
             id = obj["id"]?.stringValue ?? defaultID
+            // 依赖（可选）：数组或逗号分隔字符串；只保留非空 id。
+            let raw = obj["depends_on"] ?? obj["dependsOn"]
+            let deps: [String]
+            if let list = raw?.arrayValue {
+                deps = list.compactMap(\.stringValue)
+            } else if let text = raw?.stringValue {
+                deps = text.split(separator: ",").map {
+                    $0.trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+            } else {
+                deps = []
+            }
+            let cleaned = deps.filter { !$0.isEmpty && $0 != id }
+            dependsOn = cleaned.isEmpty ? nil : cleaned
         case .string(let s):
             title = String(s.trimmingCharacters(in: .whitespacesAndNewlines).prefix(maxStepTitle))
             status = ""
@@ -89,7 +107,8 @@ public func normalizePlan(_ data: JSONValue) -> Plan? {
             id: id,
             title: title,
             status: planStatuses.contains(status) ? status : "pending",
-            note: note
+            note: note,
+            dependsOn: dependsOn
         ))
     }
     guard !steps.isEmpty else { return nil }
@@ -645,7 +664,7 @@ public final class Session: @unchecked Sendable {
         let rawCeiling = max(0, budget.total - budget.quota.reserve - nonRaw)
         while keep > 0 {
             let slice = Array(completed.suffix(keep)) + [current]
-            if TokenEstimator.estimate(Self.renderRaw(slice)) <= rawCeiling {
+            if budget.calibrated(TokenEstimator.estimate(Self.renderRaw(slice))) <= rawCeiling {
                 break
             }
             keep -= 1
@@ -664,12 +683,13 @@ public final class Session: @unchecked Sendable {
     public func rawWouldExceedCeiling(systemTokens: Int) -> Bool {
         guard let current = turns.last else { return false }
         let completed = Array(turns.dropLast())
-        let earlierTokens = TokenEstimator.estimate(
-            l3Fold(extraDigest, maxLines: maxDigestLines))
-        let nonRaw = systemTokens + earlierTokens + budget.used("tools")
+        let earlierTokens = budget.calibrated(TokenEstimator.estimate(
+            l3Fold(extraDigest, maxLines: maxDigestLines)))
+        // 入参 systemTokens 是原始估算值；此处与其它区一致按校准系数放大。
+        let nonRaw = budget.calibrated(systemTokens) + earlierTokens + budget.used("tools")
         let ceiling = max(0, budget.total - budget.quota.reserve - nonRaw)
-        return TokenEstimator.estimate(
-            Self.renderRaw(completed + [current])) > ceiling
+        return budget.calibrated(TokenEstimator.estimate(
+            Self.renderRaw(completed + [current]))) > ceiling
     }
 
     /// 估算原文区大小。必须与实际发出的消息同源：
@@ -742,9 +762,9 @@ public final class Session: @unchecked Sendable {
         // ② CONSOLIDATE 后 extraDigest 从 0 跳到 N 行，该轮 earlier 仍是旧值。
         // 这里先按「固定的 extraDigest」记一版下限（渲染层 old 部分随后由
         // windows() 自己用 renderRaw 估算卡顶，不会因此超支）。
-        budget.setUsed("system", tokens: TokenEstimator.estimate(systemPrompt))
-        budget.setUsed("earlier", tokens: TokenEstimator.estimate(
-            l3Fold(extraDigest, maxLines: maxDigestLines)))
+        budget.setUsed("system", tokens: budget.calibrated(TokenEstimator.estimate(systemPrompt)))
+        budget.setUsed("earlier", tokens: budget.calibrated(TokenEstimator.estimate(
+            l3Fold(extraDigest, maxLines: maxDigestLines))))
         let (old, raw) = windows()
         foldedCount = extraDigest.count + old.count
 
@@ -793,10 +813,10 @@ public final class Session: @unchecked Sendable {
         }
 
         // 记账（system 已在 windows() 前设置，避免首轮 rawCeiling 高估）
-        budget.setUsed("earlier", tokens: TokenEstimator.estimate(earlierText))
-        budget.setUsed("raw", tokens: TokenEstimator.estimate(
+        budget.setUsed("earlier", tokens: budget.calibrated(TokenEstimator.estimate(earlierText)))
+        budget.setUsed("raw", tokens: budget.calibrated(TokenEstimator.estimate(
             Self.renderRaw(raw) + (extraUser ? userText : "")
-        ))
+        )))
         return messages
     }
 

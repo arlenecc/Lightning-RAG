@@ -119,6 +119,7 @@ final class JinaV5SupportTests: XCTestCase {
     }
 
     func testMLXProviderUsesConfiguredDimensionAndNoElementConstraint() throws {
+        try skipUnlessRealModelsEnabled()
         let directory = try makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
 
@@ -133,6 +134,7 @@ final class JinaV5SupportTests: XCTestCase {
     }
 
     func testMLXProviderDefaultsTo128Dimensions() throws {
+        try skipUnlessRealModelsEnabled()
         let directory = try makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
 

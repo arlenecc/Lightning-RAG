@@ -137,6 +137,9 @@ def layer2(root):
               f"（差 {gap:+.2f}）")
         if gap > 0.3:
             print("  ⚠ 疑似背探针：seen 明显高于 holdout —— 改进可能过拟合考卷。")
+        elif gap < -0.3:
+            print("  ⚠ 反向差异：holdout 明显高于 seen —— 定向探针偏难或已失效，"
+                  "检查定向探针质量。")
         else:
             print("  ✓ holdout 与 seen 表现接近，未见明显过拟合。")
     constant = [pid for pid, (n, p, _) in per_probe.items() if n >= 3 and p in (0, n)]

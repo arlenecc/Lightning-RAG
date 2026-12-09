@@ -296,7 +296,7 @@ public final class KernelLoop {
         self.hooks = hooks ?? NoopKernelHooks()
 
         let resolved = session ?? Session(
-            budget: ContextBudget(total: config.kernelMaxContextTokens),
+            budget: ContextBudget(total: config.effectiveKernelContextTokens),
             rawTurns: config.kernelRawTurns == 0 ? 20 : config.kernelRawTurns,
             maxDigestLines: config.kernelMaxDigestLines == 0 ? 20 : config.kernelMaxDigestLines
         )
@@ -593,6 +593,16 @@ public final class KernelLoop {
             let turnUsage = resp.usage
             ledger?.noteTurn(tokensIn: turnUsage["prompt_tokens"] ?? 0,
                              tokensOut: turnUsage["completion_tokens"] ?? 0)
+            // Token 估算校准闭环：用真实 prompt_tokens / 本地估算得到比值，
+            // EWMA 更新预算系数。此前校准值只写 trace、从不参与判定，
+            // 估算偏低时真实占用会悄悄越界（小模型分词差异尤其明显）。
+            if let promptTokens = turnUsage["prompt_tokens"], promptTokens > 0 {
+                let est = Self.estimatePromptTokens(messages: messages,
+                                                    toolSchemas: toolSchemas)
+                if est > 0 {
+                    budget.observeTokenRatio(Double(promptTokens) / Double(est))
+                }
+            }
             AgentTrace.record(turn: turnsUsed, phase: "turn",
                               durationSeconds: Date().timeIntervalSince(llmStarted),
                               stopReason: resp.finishReason?.rawValue,
@@ -1887,11 +1897,17 @@ public final class KernelLoop {
                 }
                 if gotAny || attempt >= maxLLMRetries { throw error }
                 let msg = describe(error)
-                if isContextError(msg) || KernelRegex.search("HTTP 4\\d\\d", msg) {
-                    throw error
+                if isContextError(msg) { throw error }
+                if KernelRegex.search("HTTP 4\\d\\d", msg) {
+                    // 4xx 默认视为永久错误（参数/鉴权问题重试无意义）；
+                    // 但 408 请求超时、429 限流是瞬时错误，必须给退避重试机会，
+                    // 否则 API 提供方高峰期限流会直接让整轮 exitReason=.error。
+                    guard Self.isTransientHTTPStatus(msg) else { throw error }
                 }
                 attempt += 1
-                let delay = llmRetryBaseDelay * pow(2.0, Double(attempt - 1))
+                let base = Self.isRateLimitedHTTP(msg)
+                    ? llmRetryBaseDelay * 2 : llmRetryBaseDelay
+                let delay = base * pow(2.0, Double(attempt - 1))
                 log("[kernel] LLM 首字节前失败，\(String(format: "%.1f", delay))s 后重试 (\(attempt)): \(msg)")
                 if self.cancelled() { return nil }
                 // 分段休眠并轮询取消，避免用户点了取消还要干等。
@@ -2881,6 +2897,26 @@ public final class KernelLoop {
         return best
     }
 
+    /// 一次请求实际发出去的 prompt 的本地估算（消息正文 + 工具调用参数 + schema）。
+    /// 只用于 token 校准比值，不参与渲染与预算硬判定。
+    private static func estimatePromptTokens(messages: [ChatMessage],
+                                             toolSchemas: [JSONValue]) -> Int {
+        var total = 0
+        for message in messages {
+            total += TokenEstimator.estimate(message.content)
+            if let calls = message.toolCalls {
+                for call in calls {
+                    total += TokenEstimator.estimate(
+                        JSONValue.object(call.arguments).jsonString())
+                }
+            }
+        }
+        if !toolSchemas.isEmpty {
+            total += TokenEstimator.estimate(JSONValue.array(toolSchemas).jsonString())
+        }
+        return total
+    }
+
     private func noToolEvent(_ resp: LLMResponse) -> String {
         let content = resp.content.trimmingCharacters(in: .whitespacesAndNewlines)
         // 模型把每轮注入的锚点提示（### [WORKING MEMORY] / ### [PLAN] + dynamic
@@ -2963,6 +2999,16 @@ public final class KernelLoop {
 
     private func log(_ message: String) {
         runtime.log(message)
+    }
+
+    /// 瞬时 HTTP 状态（408 超时 / 429 限流）：允许退避重试。
+    private static func isTransientHTTPStatus(_ message: String) -> Bool {
+        KernelRegex.search("HTTP (408|429)\\b", message)
+    }
+
+    /// 限流错误：退避时间再加倍，避免连续撞限流窗口。
+    private static func isRateLimitedHTTP(_ message: String) -> Bool {
+        KernelRegex.search("HTTP 429\\b", message)
     }
 
     private func describe(_ error: Error) -> String {

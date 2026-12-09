@@ -17,15 +17,15 @@ BINARY="$PRODUCTS/Lightning-RAG"
 DIST="$ROOT/dist"
 APP="$DIST/Lightning-RAG.app"
 
-if [[ ! -x "$BINARY" ]]; then
-  echo "未找到可执行文件：$BINARY（先运行 swift build -c $CONFIG --disable-sandbox）" >&2
-  exit 1
-fi
-
 # 打包前强制重建，确保产物反映当前源码（避免复用 stale 的 Release 二进制
 # 导致新功能未进包）。
 echo "构建 $CONFIG 产物…"
 swift build -c "$CONFIG" --disable-sandbox
+
+if [[ ! -x "$BINARY" ]]; then
+  echo "未找到可执行文件：${BINARY}（构建失败或产物路径不符）" >&2
+  exit 1
+fi
 
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$APP/Contents/Frameworks"

@@ -182,4 +182,35 @@ final class PlanCreationRobustnessTests: XCTestCase {
         XCTAssertTrue(source.contains("call0 ::= \"update_plan\" ws \">\" ws param0*"),
                       "无必填项时保持旧的可选参数结构: \(source)")
     }
+
+    // MARK: - 计划依赖（depends_on）
+
+    func testPlanDependsOnIsParsedRenderedAndToleratesOldPlans() async throws {
+        let config = makeConfig(temporaryWorkspace())
+        let tool = UpdatePlanTool(config: config, callbacks: nil)
+        let args: [String: JSONValue] = [
+            "op": .string("create"),
+            "goal": .string("并行+串行混合任务"),
+            "steps": .array([
+                .object(["id": .string("1"), "title": .string("收集数据")]),
+                .object(["id": .string("2"), "title": .string("清洗数据"),
+                         "depends_on": .array([.string("1")])]),
+                .object(["id": .string("3"), "title": .string("写报告"),
+                         "depends_on": .string("1,2")]),
+            ]),
+        ]
+        let result = try await tool.run(args)
+        XCTAssertTrue(result.success, result.error)
+        let plan = try XCTUnwrap(PlanStore.load(config))
+        XCTAssertEqual(plan.steps[1].dependsOn, ["1"])
+        XCTAssertEqual(plan.steps[2].dependsOn, ["1", "2"])
+        // 依赖必须出现在回注文本里（模型每轮据此判断先后顺序）。
+        XCTAssertTrue(renderPlanDict(plan).contains("← 1,2"),
+                      "依赖关系必须回注计划文本")
+
+        // 旧版无 depends_on 的计划 JSON 必须能解码（向后兼容）。
+        let legacy = #"{"goal":"旧计划","steps":[{"id":"1","title":"步骤","status":"pending","note":""}],"createdAt":0,"updatedAt":0}"#
+        let decoded = try JSONDecoder().decode(Plan.self, from: Data(legacy.utf8))
+        XCTAssertNil(decoded.steps[0].dependsOn)
+    }
 }

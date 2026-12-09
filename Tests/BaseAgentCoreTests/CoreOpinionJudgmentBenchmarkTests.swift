@@ -6,6 +6,13 @@ import XCTest
 final class CoreOpinionJudgmentBenchmarkTests: XCTestCase {
     private let modelDir = "/Users/arlenecc/codebase/agent-app/models/PKU-KCL-Meteor-0.8B-mlx-int4"
 
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        // 真机基准会加载 MLX 决策模型，CPU/GPU 高负载时极易长时间无输出；
+        // 默认跳过，需显式设置 RUN_REAL_MODEL_TESTS=1。
+        try skipUnlessRealModelsEnabled()
+    }
+
     private func requireModel() throws -> MeteorDecisionScorer {
         guard FileManager.default.fileExists(atPath: modelDir + "/readout.safetensors") else {
             throw XCTSkip("本机无决策模型，跳过真机基准")

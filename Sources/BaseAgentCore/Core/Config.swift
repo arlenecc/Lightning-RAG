@@ -184,6 +184,9 @@ public struct AgentConfig: Sendable {
     /// 内耗尽，触发自动续跑（每段重跑 prefill，实测放大到 29 次 LLM 调用）。
     /// 超长任务仍受上下文预算与自动续跑 2 段的双重约束，不会无限跑。
     public var maxIterations: Int = 50
+    /// 达到轮次上限后的自动续跑段数（0 = 默认 2）。续跑会追加系统提示、
+    /// 复用 KV 前缀继续推进计划，避免用户手动输入"继续"。
+    public var autoContinueSegments: Int = 2
     /// 是否把 L0 META-SOP 与 L1 索引常驻 system prompt。默认关闭以节省上下文；
     /// 关闭时 Agent 不加载这两段，但 memory 文件仍保留、记忆工具仍可用。
     public var memoryHierarchyInSystemPrompt: Bool = false
@@ -259,8 +262,21 @@ public struct AgentConfig: Sendable {
         return max(4_096, min(auxMaxContextTokens, cap))
     }
 
+    /// 实际生效的内核上下文预算：
+    /// - 显式正值：夹到模型窗口以内（不可超过 KV 硬上限）；
+    /// - 0（默认）：自动取模型窗口的 90%，为估算偏差与输出预留留出余量。
+    public var effectiveKernelContextTokens: Int {
+        let window = effectiveMainContextTokens
+        if kernelMaxContextTokens > 0 {
+            return min(kernelMaxContextTokens, window)
+        }
+        return max(8_192, Int(Double(window) * 0.9))
+    }
+
     // 内核：三态自动机 + 五级压缩
-    public var kernelMaxContextTokens: Int = 30_000
+    /// 内核上下文预算（token）。0 = 自动：跟随模型实际生效窗口的 90%；
+    /// 显式正值会被夹取到模型窗口以内，防止预算超过 KV 硬上限。
+    public var kernelMaxContextTokens: Int = 0
     // 请求级预算护栏（0 = 禁用该维度）。轮数上限按旧版「3 段 × 50 轮」
     // 等价设置，其余维度默认禁用；只做「是否停止」判定，不参与消息渲染，
     // 不会触发 KV 重建。
@@ -286,6 +302,9 @@ public struct AgentConfig: Sendable {
     /// 逗号分隔的禁用工具名。
     public var toolDenyList: String = ""
     public var toolHardDenyEnabled: Bool = false
+    /// shell_run 可选沙箱（默认关闭）：开启且系统提供 /usr/bin/sandbox-exec 时，
+    /// 以「工作区/临时目录可写、其余只读、网络放行」的 profile 执行命令。
+    public var shellSandboxEnabled: Bool = false
     /// 会话快照保存/恢复（默认不自动恢复，避免启动时改变消息前缀）。
     public var sessionSnapshotEnabled: Bool = false
     /// 折叠边界自动召回 L1 长期记忆（默认关闭；只在已失效 KV 的边界注入，
@@ -293,9 +312,17 @@ public struct AgentConfig: Sendable {
     public var memoryAutoRecallAtFoldBoundary: Bool = false
     /// trace 里同时记录启发式/词边界校准两种 token 估算（默认关闭；不驱动预算）。
     public var contextTokenizerCalibration: Bool = false
+    /// 主模型连续失败时自动切换备用提供方（local ↔ api）。
+    /// 默认关闭：备用 api 需要已配置 base_url/api_key；备用 local 需要本机模型。
+    /// 降级只在本请求内发生一次，失败后沿用备用服务继续会话（主模型资源不释放）。
+    public var llmFallbackEnabled: Bool = false
     /// 注册可选的 delegate_task 子代理工具（默认关闭：避免工具 schema 变化
     /// 导致 KV 前缀失效；开启后仅影响新会话）。
     public var enableSubAgentTool: Bool = false
+    /// 子智能体单次委派的最大工具轮次（0 = 默认 6）。
+    public var subAgentMaxTurns: Int = 6
+    /// 子智能体单次委派的最大工具调用次数（0 = 默认 12）。
+    public var subAgentMaxToolCalls: Int = 12
     /// 稳定 raw 窗口：段内（两次 CONSOLIDATE 之间）保留最近 `kernelRawTurns` 个
     /// 已完成轮作为原文；溢出的旧轮**直接丢弃**，不再折成摘要回注上下文。
     /// 默认 20 = 折叠周期 18 + 折叠时保留的 2 轮：段内最多正好 20 轮，
@@ -834,6 +861,7 @@ public struct AgentConfig: Sendable {
         }
         if let v = double("request_timeout") { requestTimeout = v }
         if let v = int("max_iterations") { maxIterations = v }
+        if let v = int("auto_continue_segments") { autoContinueSegments = v }
         if let v = bool("memory_hierarchy_in_system_prompt") { memoryHierarchyInSystemPrompt = v }
         if let v = int("max_history") { maxHistory = v }
         if let v = int("max_context_tokens") { maxContextTokens = v }
@@ -862,10 +890,14 @@ public struct AgentConfig: Sendable {
         if let v = bool("tool_read_only_mode") { toolReadOnlyMode = v }
         if let v = string("tool_deny_list") { toolDenyList = v }
         if let v = bool("tool_hard_deny_enabled") { toolHardDenyEnabled = v }
+        if let v = bool("shell_sandbox_enabled") { shellSandboxEnabled = v }
         if let v = bool("session_snapshot_enabled") { sessionSnapshotEnabled = v }
         if let v = bool("memory_auto_recall_at_fold_boundary") { memoryAutoRecallAtFoldBoundary = v }
         if let v = bool("context_tokenizer_calibration") { contextTokenizerCalibration = v }
         if let v = bool("enable_sub_agent_tool") { enableSubAgentTool = v }
+        if let v = bool("llm_fallback_enabled") { llmFallbackEnabled = v }
+        if let v = int("sub_agent_max_turns") { subAgentMaxTurns = v }
+        if let v = int("sub_agent_max_tool_calls") { subAgentMaxToolCalls = v }
         if let v = int("kernel_raw_turns") { kernelRawTurns = v }
         if let v = int("kernel_consolidate_every") { kernelConsolidateEvery = v }
         if let v = bool("memory_history_insight_enabled") { memoryHistoryInsightEnabled = v }
@@ -1127,6 +1159,14 @@ public struct AgentConfig: Sendable {
                 return MCPServerConfig(name: name, command: command, args: args,
                                        env: env, url: url)
             }
+        }
+
+        // API 提供方默认给请求级累计 token 上限，防止云端账单失控。
+        // 仅当配置文件**未显式设置**该项时生效（显式 0 = 用户主动禁用）。
+        if d["request_max_cumulative_tokens"] == nil,
+           llmProvider != "local", !llmProvider.isEmpty,
+           requestMaxCumulativeTokens == 0 {
+            requestMaxCumulativeTokens = 200_000
         }
     }
 
@@ -1409,6 +1449,7 @@ public struct AgentConfig: Sendable {
                  "enabled": zone.enabled, "is_default": zone.isDefault]
             },
             "request_timeout": requestTimeout, "max_iterations": maxIterations,
+            "auto_continue_segments": autoContinueSegments,
             "memory_hierarchy_in_system_prompt": memoryHierarchyInSystemPrompt,
             "max_history": maxHistory, "max_context_tokens": maxContextTokens,
             "context_shrink_ratio": contextShrinkRatio,
@@ -1433,10 +1474,14 @@ public struct AgentConfig: Sendable {
             "tool_read_only_mode": toolReadOnlyMode,
             "tool_deny_list": toolDenyList,
             "tool_hard_deny_enabled": toolHardDenyEnabled,
+            "shell_sandbox_enabled": shellSandboxEnabled,
             "session_snapshot_enabled": sessionSnapshotEnabled,
             "memory_auto_recall_at_fold_boundary": memoryAutoRecallAtFoldBoundary,
             "context_tokenizer_calibration": contextTokenizerCalibration,
             "enable_sub_agent_tool": enableSubAgentTool,
+            "llm_fallback_enabled": llmFallbackEnabled,
+            "sub_agent_max_turns": subAgentMaxTurns,
+            "sub_agent_max_tool_calls": subAgentMaxToolCalls,
             "kernel_raw_turns": kernelRawTurns,
             "kernel_consolidate_every": kernelConsolidateEvery,
             "memory_history_insight_enabled": memoryHistoryInsightEnabled,

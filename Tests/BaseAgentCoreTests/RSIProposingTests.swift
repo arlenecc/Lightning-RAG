@@ -69,6 +69,29 @@ final class RSISessionTests: XCTestCase {
         let raw = try await session.run(template: template, context: context)
         XCTAssertTrue(SessionOutput.isKeepBase(raw))
     }
+
+    /// 不变式：各角色模板中的占位符必须全部落在其隔离白名单内。
+    /// 防止模板新增占位符而白名单未同步 → enforce 过滤后严格渲染报错。
+    func testRoleTemplatesPlaceholdersCoveredByIsolationWhitelist() {
+        let templates: [(SessionRole, String)] = [
+            (.probeDesigner, RolePrompts.probeDesigner),
+            (.checkerWriter, RolePrompts.checkerWriter),
+            (.miner, RolePrompts.miner),
+            (.proposer, RolePrompts.proposerBase),
+            (.reflector, RolePrompts.reflector),
+        ]
+        for (role, template) in templates {
+            let names = Set(StrictTemplate.unresolvedPlaceholders(in: template))
+            // DIMENSION 由提案者在会话前替换，不参与白名单。
+            let placeholders = names.subtracting(["DIMENSION"])
+            guard let policy = IsolationPolicy.defaults[role] else {
+                return XCTFail("缺少角色 \(role.rawValue) 的隔离策略")
+            }
+            let missing = placeholders.subtracting(policy.visible)
+            XCTAssertTrue(missing.isEmpty,
+                          "角色 \(role.rawValue) 模板占位符未纳入白名单：\(missing.sorted())")
+        }
+    }
 }
 
 // MARK: - 挖掘者

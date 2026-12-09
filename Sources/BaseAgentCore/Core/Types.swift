@@ -240,9 +240,9 @@ public struct ToolCall: Codable, Sendable, Equatable, Identifiable {
     }
 }
 
-/// 工具错误的结构化分类：目前**只用于日志与 trace 的离线统计**，不参与
-/// 内核重试/去重/退出决策（注入模型的错误文本与恢复提示保持既有行为）。
-/// 四个取值描述错误性质，供后续按需接入策略层。
+/// 工具错误的结构化分类：用于日志/trace 统计，并驱动分发层的自动重试策略
+/// （只读工具 + `.retryable` 会指数退避重试，其余一律不自动重试）。
+/// 四个取值描述错误性质，供后续按需接入更多策略层。
 public enum ToolErrorKind: String, Sendable {
     case retryable        // 瞬时错误（网络抖动、busy、429）
     case permanent        // 参数/路径/权限/语法等，重试无意义
@@ -521,13 +521,17 @@ public struct PlanStep: Codable, Sendable, Equatable, Identifiable {
     public var title: String
     public var status: String   // pending / doing / done / blocked / skipped
     public var note: String
+    /// 依赖的前置步骤 id（可选；用于表达并行/串行结构，渲染回注给模型）。
+    public var dependsOn: [String]?
 
     public init(id: String = UUID().uuidString.prefix(8).description,
-                title: String, status: String = "pending", note: String = "") {
+                title: String, status: String = "pending", note: String = "",
+                dependsOn: [String]? = nil) {
         self.id = id
         self.title = title
         self.status = status
         self.note = note
+        self.dependsOn = dependsOn
     }
 }
 
@@ -556,7 +560,9 @@ public struct Plan: Codable, Sendable, Equatable {
         for s in steps {
             let icon = icons[s.status] ?? "○"
             let note = s.note.isEmpty ? "" : " — \(s.note)"
-            lines.append("  \(icon) \(s.id) \(s.title)\(note)")
+            let deps = (s.dependsOn?.isEmpty == false)
+                ? " ← \(s.dependsOn!.joined(separator: ","))" : ""
+            lines.append("  \(icon) \(s.id) \(s.title)\(note)\(deps)")
         }
         return lines.joined(separator: "\n")
     }

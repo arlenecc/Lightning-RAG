@@ -109,9 +109,20 @@ public final class ShellRunTool: AgentTool {
             let startedAt = Date()
             let log = ShellOutputLog(workspace: config.workspace,
                                      tool: "shell_run", command: command, date: startedAt)
+            // 可选 OS 级沙箱：默认关闭。开启且系统提供 sandbox-exec 时，
+            // 以「工作区可写 + 系统只读 + 网络放行」的 profile 执行，
+            // 降低误删工作区外文件的风险；sandbox-exec 不可用则回退直连执行。
+            var runExecutable = executable
+            var runArguments = ["-c", command]
+            if config.shellSandboxEnabled,
+               FileManager.default.isExecutableFile(atPath: "/usr/bin/sandbox-exec") {
+                runExecutable = "/usr/bin/sandbox-exec"
+                runArguments = ["-p", Self.sandboxProfile(workspace: workspace),
+                                executable, "-c", command]
+            }
             let outcome = await ToolProcessRunner.run(
-                executable: executable,
-                arguments: ["-c", command],
+                executable: runExecutable,
+                arguments: runArguments,
                 currentDirectory: workdir,
                 // 合并到净化环境之上：不能用裸 extraEnv 替换（会丢 PATH/UTF-8 设置）。
                 environment: extraEnv.isEmpty
@@ -159,5 +170,22 @@ public final class ShellRunTool: AgentTool {
         } catch {
             return ToolSupport.failure(error)
         }
+    }
+
+    /// sandbox-exec 的 SBPL 配置：默认放行（保持命令可用性），只收紧文件写入——
+    /// 仅允许工作区、临时目录与常见设备节点写入。网络/进程/读取均沿用默认允许，
+    /// 避免 profile 过严导致正常命令莫名失败。
+    private static func sandboxProfile(workspace: String) -> String {
+        func escape(_ path: String) -> String {
+            path.replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "\"", with: "\\\"")
+        }
+        let ws = escape(workspace)
+        return """
+        (version 1)
+        (allow default)
+        (deny file-write*)
+        (allow file-write* (subpath "/tmp") (subpath "/private/tmp") (subpath "/var/folders") (subpath "\(ws)") (literal "/dev/null") (literal "/dev/stdout") (literal "/dev/stderr") (literal "/dev/tty"))
+        """
     }
 }

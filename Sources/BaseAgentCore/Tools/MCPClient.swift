@@ -365,6 +365,9 @@ public final class MCPClient: @unchecked Sendable {
                 throw MCPClientError("MCP 服务 '\(self.name)' 已关闭")
             }
             try await start()
+            // 重连成功后刷新工具清单（服务端可能已升级）；失败不影响本次调用。
+            try? await refreshTools()
+            AgentLog.info("MCP[\(self.name)]: 服务已自动重连")
         }
         guard let client = currentSDKClient() else {
             throw MCPClientError("MCP 服务 '\(name)' 未启动")

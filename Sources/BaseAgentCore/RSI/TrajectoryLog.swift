@@ -17,10 +17,20 @@ public final class TrajectoryLog: @unchecked Sendable {
 
     /// 测试隔离用：覆盖日志根目录（默认 nil = RSI 根下的 ledger/trajectories）。
     /// 仅测试代码设置；生产路径始终走 RSIWorkspace。
-    public static var directoryOverride: URL?
+    public static var directoryOverride: URL? {
+        get { lock.lock(); defer { lock.unlock() }; return _directoryOverride }
+        set { lock.lock(); defer { lock.unlock() }; _directoryOverride = newValue }
+    }
+    private static var _directoryOverride: URL?
+    private static let lock = NSLock()
 
     private static let queue = DispatchQueue(label: "base-agent.rsi.trajlog")
     private static let encoder = JSONEncoder()
+    /// 单条工具输出的持久化上限：完整数据已在 toolcalls 日志（1MB 封顶），
+    /// 轨迹副本只保留复盘所需摘要，避免双份全量数据放大磁盘占用。
+    private static let maxToolFieldChars = 2_000
+    /// 单个交付物内容的持久化上限。
+    private static let maxDeliverableChars = 4_000
     private static let dayFormatter: DateFormatter = {
         let f = DateFormatter()
         f.dateFormat = "yyyy-MM-dd"
@@ -28,14 +38,16 @@ public final class TrajectoryLog: @unchecked Sendable {
     }()
 
     private static var logDirectory: URL {
-        directoryOverride ?? RSIWorkspace.ledger
+        lock.lock(); defer { lock.unlock() }
+        return _directoryOverride ?? RSIWorkspace.ledger
     }
 
     /// 追加一条探针轨迹（旁路观测；失败静默）。
     public static func append(_ trajectory: Trajectory) {
+        let bounded = boundedCopy(trajectory)
         queue.async {
             let day = dayFormatter.string(from: Date())
-            guard let data = try? encoder.encode(trajectory) else { return }
+            guard let data = try? encoder.encode(bounded) else { return }
             var line = Data(data)
             line.append(0x0A)
             let file = logDirectory.appendingPathComponent("trajectories/\(day).jsonl")
@@ -60,6 +72,31 @@ public final class TrajectoryLog: @unchecked Sendable {
     /// 等待所有已提交写入落盘（串行队列屏障）。
     public static func flush() {
         queue.sync {}
+    }
+
+    /// 有界副本：工具参数/输出/错误与交付物按上限截断后落盘。
+    /// 截断只影响轨迹日志；完整记录仍在 toolcalls 日志中可查。
+    static func boundedCopy(_ trajectory: Trajectory) -> Trajectory {
+        var copy = trajectory
+        copy.toolCalls = trajectory.toolCalls.map { call in
+            var c = call
+            if c.output.count > maxToolFieldChars {
+                c.output = String(c.output.prefix(maxToolFieldChars))
+                c.truncated = true
+            }
+            if c.error.count > maxToolFieldChars {
+                c.error = String(c.error.prefix(maxToolFieldChars))
+            }
+            if c.arguments.count > maxToolFieldChars {
+                c.arguments = String(c.arguments.prefix(maxToolFieldChars))
+            }
+            return c
+        }
+        copy.deliverables = trajectory.deliverables.mapValues {
+            $0.count > maxDeliverableChars
+                ? String($0.prefix(maxDeliverableChars)) : $0
+        }
+        return copy
     }
 
     /// 新文件首次写入时清理超期日志（只删 `yyyy-MM-dd.jsonl` 格式且超期的文件）。

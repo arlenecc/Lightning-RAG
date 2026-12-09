@@ -83,6 +83,24 @@ public final class ContextBudget: @unchecked Sendable {
         return used.values.reduce(0, +)
     }
 
+    /// 估算校准系数（EWMA）：实际 prompt_tokens / 估算值，钳制在 1.0…2.5。
+    /// 只放大不缩小：估算偏低会导致真实占用越界，而高估几 token 无害。
+    /// 由内核在每轮拿到真实 usage 后更新；Session 记账时统一乘以该系数。
+    public private(set) var calibrationFactor: Double = 1.0
+
+    /// 用真实 usage 提交一次校准观测（ratio = 实际 / 估算）。
+    public func observeTokenRatio(_ ratio: Double) {
+        guard ratio.isFinite, ratio > 0 else { return }
+        let clamped = min(2.5, max(0.8, ratio))
+        let next = calibrationFactor * 0.7 + clamped * 0.3
+        calibrationFactor = min(2.5, max(1.0, next))
+    }
+
+    /// 把估算值换算为保守记账值。
+    public func calibrated(_ tokens: Int) -> Int {
+        Int(Double(tokens) * calibrationFactor)
+    }
+
     public func over(_ section: String) -> Bool {
         guard let value = used[section] else { return false }
         let limit: Int

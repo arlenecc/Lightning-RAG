@@ -64,7 +64,8 @@ public struct IsolationPolicy: Sendable, Equatable {
     public static let defaults: [SessionRole: IsolationPolicy] = [
         .probeDesigner: IsolationPolicy(
             role: .probeDesigner,
-            visible: ["domain_brief", "weakness_summaries", "existing_probe_names",
+            visible: ["domain_brief", "history_themes", "weakness_summaries",
+                      "existing_probe_names",
                       "max_turns", "max_seconds", "max_tool_calls",
                       "n_targeted", "n_novel"],
             forbidden: ["harness", "harness_version", "checker_source",
