@@ -36,6 +36,9 @@ final class RagOutlineToolTests: XCTestCase {
         config.ragRerankEnabled = false
         config.ragChunkSize = 60
         config.ragChunkOverlap = 10
+        // 本组用例断言「后台逐章摘要尚未完成」的 outline 状态；
+        // 默认 coreSentences 会在入库时直接补齐摘要，必须走 auxModel 保留原流程。
+        config.bookSummaryMode = .auxModel
         self.config = config
     }
 

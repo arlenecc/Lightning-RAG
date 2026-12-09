@@ -176,6 +176,19 @@ final class RAGPerformanceTests: XCTestCase {
 
     // MARK: - 超时降级
 
+    /// ingest 只做文本先写入，向量由后台回填；比较 RRF 顺序前必须等回填完成，
+    /// 否则基线检索拿到的候选集不完整（v1.4.0 起的异步向量化行为）。
+    private func waitForBackfill(_ engine: RAGEngine,
+                                 timeout: TimeInterval = 30) async {
+        engine.kickBackfill()
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if engine.vectorCompleteness().complete { return }
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTFail("向量回填超时：\(engine.vectorCompleteness())")
+    }
+
     /// reranker 超过 5s（测试里用 0.2s）时必须立即返回 RRF 排序，
     /// 不能把整个检索拖到几十秒。
     func testRerankTimeoutFallsBackToRRF() async throws {
@@ -186,6 +199,7 @@ final class RAGPerformanceTests: XCTestCase {
         let baseline = RAGEngine(config: config, knowledgeBase: knowledgeBase.path,
                                  embedding: PerformanceFakeEmbedding(), reranker: nil)
         _ = await baseline.ingest()
+        await waitForBackfill(baseline)
         let rrfHits = try await baseline.search(query: "片段", topK: 3)
         baseline.close()
 
@@ -216,6 +230,7 @@ final class RAGPerformanceTests: XCTestCase {
         let baseline = RAGEngine(config: config, knowledgeBase: knowledgeBase.path,
                                  embedding: PerformanceFakeEmbedding(), reranker: nil)
         _ = await baseline.ingest()
+        await waitForBackfill(baseline)
         let rrfHits = try await baseline.search(query: "片段", topK: 3)
         baseline.close()
 

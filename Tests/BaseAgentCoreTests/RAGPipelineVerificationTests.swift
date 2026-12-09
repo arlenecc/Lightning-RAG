@@ -16,6 +16,9 @@ final class RAGPipelineVerificationTests: XCTestCase {
     private var kb: URL!
 
     override func setUpWithError() throws {
+        // 依赖内置 Jina V5 / reranker 真模型与 GPU 性能，按真模型测试分层：
+        // 默认回归跳过，设置 RUN_REAL_MODEL_TESTS=1 显式运行。
+        try skipUnlessRealModelsEnabled()
         EmbeddingBenchmarkTests.configureMetallib()
         unsetenv("BASE_AGENT_MODELS_DIR")
         LocalModelFactory.shared.clearCaches()
