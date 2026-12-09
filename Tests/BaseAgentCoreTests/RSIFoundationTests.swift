@@ -235,12 +235,41 @@ final class RSIFoundationTests: XCTestCase {
         var config = SPARConfig.default
         config.proposals.k = 6
         config.idle.triggerIdleMinutes = 9
+        config.canaryStage = 2
+        config.mergeEnabled = true
+        config.promotionEnabled = false
         let url = root.appendingPathComponent("config.json")
         try config.save(to: url)
         let loaded = try SPARConfig.load(from: url)
         XCTAssertEqual(loaded, config)
         XCTAssertEqual(loaded.proposals.k, 6)
         XCTAssertEqual(loaded.idle.triggerIdleMinutes, 9)
+        XCTAssertEqual(loaded.canaryStage, 2)
+        XCTAssertTrue(loaded.mergeEnabled)
+        XCTAssertFalse(loaded.promotionEnabled)
+    }
+
+    /// 旧版 config.json（无灰度阶段字段）必须可解码，并回落到安全默认：
+    /// stage 0（仅观察）、merge/promotion 允许（由阶段折算层覆盖为禁用）。
+    func testSPARConfigLegacyJSONDefaultsCanaryStageZero() throws {
+        let legacy = """
+        {"roleTemperatures":{"probeDesigner":0.7,"checkerWriter":0.2,"miner":0.3,
+          "proposer":0.7,"reflector":0.3},
+         "idle":{"triggerIdleMinutes":5,"minCycleIntervalMinutes":60,
+          "maxProbeRunsPerCycle":60,"maxTokensPerCycle":0,"parallelProbeRuns":4},
+         "probes":{"targetedPerCycle":8,"novelPerCycle":4,
+          "novelHoldoutRatio":0.5,"saturationCycles":3},
+         "proposals":{"k":4,"reps":2},
+         "acceptance":{"minDelta":0.0,"pThreshold":0.05},
+         "library":{"gcUnusedDays":30,"promoteToBaseThreshold":0.02},
+         "rollbackEnabled":true,"dryRun":false,
+         "defaultProbeBudget":{"maxTurns":15,"maxSeconds":120,"maxToolCalls":30}}
+        """
+        let url = root.appendingPathComponent("legacy_config.json")
+        try Data(legacy.utf8).write(to: url)
+        let config = try SPARConfig.load(from: url)
+        XCTAssertEqual(config.canaryStage, 0)
+        XCTAssertTrue(config.mergeEnabled)
     }
 
     // MARK: 全量工具日志
