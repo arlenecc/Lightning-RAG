@@ -19,8 +19,20 @@ APP="$DIST/Lightning-RAG.app"
 
 # 打包前强制重建，确保产物反映当前源码（避免复用 stale 的 Release 二进制
 # 导致新功能未进包）。
+# Release 构建启用体积/性能联合优化：-Osize 优先压小二进制，-gnone 去掉调试
+# 符号，-cross-module-optimization 打通模块边界，-lto=llvm-thin 做 ThinLTO。
+# Debug 构建保持原样，避免拖慢日常开发。
+BUILD_FLAGS=()
+if [[ "$CONFIG" == "release" ]]; then
+  BUILD_FLAGS=(
+    -Xswiftc -Osize
+    -Xswiftc -gnone
+    -Xswiftc -cross-module-optimization
+    -Xswiftc -lto=llvm-thin
+  )
+fi
 echo "构建 $CONFIG 产物…"
-swift build -c "$CONFIG" --disable-sandbox
+swift build -c "$CONFIG" "${BUILD_FLAGS[@]}" --disable-sandbox
 
 if [[ ! -x "$BINARY" ]]; then
   echo "未找到可执行文件：${BINARY}（构建失败或产物路径不符）" >&2
