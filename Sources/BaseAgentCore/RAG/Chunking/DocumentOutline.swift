@@ -102,9 +102,15 @@ public enum DocumentOutline {
     static let explicitHeadingPatterns = Array(headingPatterns.prefix(3))
 
     /// 这些格式的解析器会把真实标题输出成 Markdown `#`，正文编号不应再当标题。
+    /// 与 `DocumentProfile.defaultProfile` 的结构化格式集合保持一致，并补上
+    /// MOBI/AZW3/PRC（其目录来自 NCX，正文编号不应再被正则当章节）。
+    /// 过去两套集合错位，导致 `.md`/`.rst`/`.tex` 的有序列表、
+    /// 「一、xxx」「（1）xxx」被当成 level 1 章节。
     private static let explicitHeadingExtensions: Set<String> = [
         "doc", "docx", "xls", "xlsx", "ppt", "pptx",
         "html", "htm", "xhtml", "epub",
+        "csv", "tsv", "json", "jsonl", "md", "markdown", "rst", "tex", "latex",
+        "mobi", "azw3", "prc",
     ]
 
     static func usesExplicitHeadings(_ source: String) -> Bool {
@@ -135,7 +141,8 @@ public enum DocumentOutline {
         // 代码围栏内的 `#` / 编号不是标题，必须跳过。
         let fencedRanges = codeFenceRanges(text)
 
-        let patterns = usesExplicitHeadings(source) ? explicitHeadingPatterns : headingPatterns
+        let explicit = usesExplicitHeadings(source)
+        let patterns = explicit ? explicitHeadingPatterns : headingPatterns
         for (pattern, options, handler) in patterns {
             guard let regex = RegexCache.shared.regex(pattern, options: options) else { continue }
             regex.enumerateMatches(in: text, options: [], range: NSRange(location: 0, length: length)) { match, _, _ in
@@ -143,6 +150,9 @@ public enum DocumentOutline {
                 if fencedRanges.contains(where: { NSLocationInRange(match.range.location, $0) }) {
                     return
                 }
+                // 结构化格式（EPUB/Office）的标题来自样式/NCX，不做 OCR 噪声过滤；
+                // PDF/TXT 的正则候选先剔掉参考文献/URL/译注等伪标题。
+                if !explicit, Self.isNoiseTitle(parsed.1) { return }
                 // 行内去重：同一位置只保留第一个命中的规则。
                 if candidates.contains(where: { $0.location == match.range.location }) { return }
                 candidates.append((match.range.location, parsed.0, parsed.1))
@@ -211,6 +221,55 @@ public enum DocumentOutline {
         title.contains("。") || title.contains("！") || title.contains("？")
             || title.contains("；")
     }
+
+    /// 只把「陈述句」标点视为正文；目录标题常是问句或以冒号收尾
+    /// （「序言：为什么街道地址很重要？」「第一章 大自然的…：」），不能一刀切。
+    static func hasProsePunctuation(_ text: String) -> Bool {
+        text.contains("。") || text.contains("；")
+    }
+
+    /// OCR/文本层里被弱标题启发式误提的噪声行。真实语料统计（16 本扫描书、
+    /// 1168 个章节节点）中约 36% 属于这些类型：参考文献、URL 碎片、译注、
+    /// 版权页、图表说明、目录点线残留。
+    public static func isNoiseTitle(_ title: String) -> Bool {
+        let text = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, text.count <= 120 else { return true }
+        if hasProsePunctuation(text) { return true }
+        if text.contains("http://") || text.contains("https://") { return true }
+        // 目录点线残留：「第一章 …… 12」「第一章 ………………」
+        if dotLeaderNoiseRegex.firstMatch(
+            in: text, range: NSRange(text.startIndex..<text.endIndex, in: text)) != nil {
+            return true
+        }
+        // 参考文献/脚注：Ibid.、p. 23、(1967): 611–22、［13］、et al.
+        if citationNoiseRegex.firstMatch(
+            in: text, range: NSRange(text.startIndex..<text.endIndex, in: text)) != nil {
+            return true
+        }
+        // 译注、版权页、图表说明（真实目录不会以这些开头）。
+        if annotationNoiseRegex.firstMatch(
+            in: text, range: NSRange(text.startIndex..<text.endIndex, in: text)) != nil {
+            return true
+        }
+        // 纯拉丁的 URL 路径碎片：clan-andwoodie-guthrie/.、a.pdf.
+        if latinFragmentRegex.firstMatch(
+            in: text, range: NSRange(text.startIndex..<text.endIndex, in: text)) != nil {
+            return true
+        }
+        // 悬空冒号标题（「第一章 大自然的不法分子：」）无信息量。
+        if text.hasSuffix("：") || text.hasSuffix(":") { return true }
+        return false
+    }
+
+    private static let dotLeaderNoiseRegex = try! NSRegularExpression(
+        pattern: #"[.．·…‥⋯]{3,}[ \t]*\d{0,4}[ \t]*$"#)
+    private static let citationNoiseRegex = try! NSRegularExpression(
+        pattern: #"(?i)(ibid|et al|p{1,2}\.\s*\d|\(\d{4}\)\s*[:：]|\d{4}\)\s*[:：]|\[\d+\]|［\d+］|\d+\s*\(\d{4}\)\s*[:：]|^\s*\d{1,3}\s*\(\d{4}\)|^\s*\d{1,3}[–—-]\d{1,3}\.)"#)
+    private static let annotationNoiseRegex = try! NSRegularExpression(
+        pattern: #"(译注|译者注|校注|编者注|all rights reserved|版权所有|版权信息|书名：|isbn|出版社|^图\s*\d|^表\s*\d|^插图|^fig\.?\s*\d)"#,
+        options: [.caseInsensitive])
+    private static let latinFragmentRegex = try! NSRegularExpression(
+        pattern: #"^[a-z0-9][a-z0-9\-_./ ]{1,79}[/.]$"#, options: [.caseInsensitive])
 
     /// 「第X章/Chapter/（一）」行的整体可读性校验。
     /// 含逗号的标题（「第一章 引言，背景」）保留，但只允许短行，

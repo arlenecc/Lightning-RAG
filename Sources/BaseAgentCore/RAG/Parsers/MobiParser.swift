@@ -232,9 +232,13 @@ public final class MobiParser: DocumentParser, VLMBackedParser {
             let text = pages.recognizedPages == 0 ? Self.htmlToText(html) : pages.text
             metadata["ocr_fallback"] = pages.recognizedPages == 0 ? "1" : "0"
             metadata["ocr_pages_recognized"] = String(pages.recognizedPages)
-            let doc = ParsedDocument(text: text, source: url.lastPathComponent,
-                                     outline: Self.outline(from: text, toc: toc),
-                                     metadata: metadata, pageCount: pages.imageCount)
+            let resolved = Self.resolveOutline(text: text, toc: toc)
+            let doc = ParsedDocument(text: resolved.text,
+                                     source: url.lastPathComponent,
+                                     outline: resolved.outline,
+                                     metadata: metadata,
+                                     pageCount: pages.imageCount,
+                                     tocEntries: resolved.entries)
             return finish(doc, options: options, profile: .ocr)
         }
 
@@ -259,8 +263,12 @@ public final class MobiParser: DocumentParser, VLMBackedParser {
         guard DocumentCleaner.effectiveCharacterCount(text) > 0 else {
             throw AgentError.parse("MOBI 未解析出正文：\(url.lastPathComponent)")
         }
-        let doc = ParsedDocument(text: text, source: url.lastPathComponent,
-                                 outline: Self.outline(from: text, toc: toc), metadata: metadata)
+        let resolved = Self.resolveOutline(text: text, toc: toc)
+        let doc = ParsedDocument(text: resolved.text,
+                                 source: url.lastPathComponent,
+                                 outline: resolved.outline,
+                                 metadata: metadata,
+                                 tocEntries: resolved.entries)
         return finish(doc, options: options, profile: .structured)
     }
 
@@ -824,16 +832,30 @@ public final class MobiParser: DocumentParser, VLMBackedParser {
         }
     }
 
-    private static func outline(from text: String, toc: [MobiTOCItem] = []) -> String {
+    /// 目录统一走「2 空格缩进 + TOCEntry」契约：
+    /// 旧实现输出 `#` 前缀，`OutlineResolver.flatten` 只认空格缩进，
+    /// 会把 NCX 层级全压成 level 1，还把 `### 标题` 字面量写进 chapters。
+    /// 无 NCX 时不再把正文前 60 行（含 `<!-- page N -->` 页标记）当目录，
+    /// 改为解析 OCR 文本里的印刷目录页；仍无目录就返回空大纲。
+    static func resolveOutline(
+        text: String, toc: [MobiTOCItem]
+    ) -> (text: String, outline: String, entries: [TOCEntry]) {
         if !toc.isEmpty {
-            return toc.map { item in
-                String(repeating: "#", count: max(1, min(6, item.level))) + " " + item.title
-            }.joined(separator: "\n")
+            let levels = toc.map { (level: max(1, min(6, $0.level)), title: $0.title) }
+            let entries = levels.enumerated().map { index, item in
+                TOCEntry(title: item.title, level: item.level, printedPage: nil,
+                         pdfPage: nil, lineIndex: index, indent: 0)
+            }
+            return (text, TableOfContents.outlineText(levels), entries)
         }
-        let candidates = text.components(separatedBy: .newlines)
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { $0.count >= 2 && $0.count <= 80 }
-        return Array(candidates.prefix(60)).joined(separator: "\n")
+        let parsed = TableOfContents.parse(text)
+        guard !parsed.entries.isEmpty else { return (text, "", []) }
+        var lines = text.components(separatedBy: "\n")
+        for index in parsed.tocLineIndices where index < lines.count {
+            lines[index] = ""
+        }
+        return (lines.joined(separator: "\n"),
+                TableOfContents.outlineText(parsed.entries), parsed.entries)
     }
 }
 

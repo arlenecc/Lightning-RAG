@@ -8,17 +8,23 @@ public struct ParsedDocument: Sendable {
     public var source: String
     /// 章节/标题大纲（供 rag_outline 使用），例如 "第一章 ...\n  1.1 ..."。
     public var outline: String
+    /// 目录结构条目：PDF 目录页带印刷页码，结构化格式（NCX/nav、Office
+    /// 样式标题、HTML h 标签、Markdown/RST/LaTeX 标题）带排版层级。
+    /// 各解析器统一填充，最终由 `OutlineResolver` 的 toc 候选择优。
+    public var tocEntries: [TOCEntry]
     /// 解析器用于日志/诊断的元信息。
     public var metadata: [String: String]
     public var pageCount: Int
 
     public init(text: String, source: String, outline: String = "",
-                metadata: [String: String] = [:], pageCount: Int = 0) {
+                metadata: [String: String] = [:], pageCount: Int = 0,
+                tocEntries: [TOCEntry] = []) {
         self.text = text
         self.source = source
         self.outline = outline
         self.metadata = metadata
         self.pageCount = pageCount
+        self.tocEntries = tocEntries
     }
 }
 
@@ -138,16 +144,22 @@ public struct DocumentRecord: Sendable, Equatable {
     public var mdPath: String
     /// 入库时的正文哈希；空字符串表示旧库记录。
     public var contentHash: String
+    /// 大纲来源（toc / parser / regex / none）与质量分，旧库为空串与 0。
+    public var outlineSource: String
+    public var outlineQuality: Double
 
     public init(docID: String, docName: String, digest: String,
                 chapters: String = "", mdPath: String = "",
-                contentHash: String = "") {
+                contentHash: String = "", outlineSource: String = "",
+                outlineQuality: Double = 0) {
         self.docID = docID
         self.docName = docName
         self.digest = digest
         self.chapters = chapters
         self.mdPath = mdPath
         self.contentHash = contentHash
+        self.outlineSource = outlineSource
+        self.outlineQuality = outlineQuality
     }
 }
 

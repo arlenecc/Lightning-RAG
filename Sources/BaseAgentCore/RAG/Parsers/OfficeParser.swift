@@ -62,10 +62,12 @@ public final class OfficeParser: DocumentParser, VLMBackedParser {
             }
             metadata["engine"] = extensionName
 
-            var parsed = ParsedDocument(text: result.text,
-                                        source: url.lastPathComponent,
-                                        outline: MarkdownOutline.build(result.outline),
-                                        metadata: metadata)
+            var parsed = ParsedDocument(
+                text: result.text,
+                source: url.lastPathComponent,
+                outline: MarkdownOutline.build(result.outline),
+                metadata: metadata,
+                tocEntries: TableOfContents.entries(from: result.outline))
             parsed = finish(parsed, options: options, profile: .structured)
             return parsed
         } catch let error as AgentError {

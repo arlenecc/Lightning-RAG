@@ -276,10 +276,11 @@ final class MiniCPM5MoEDecoderLayer: Module {
         if config.routedExperts > 0, layerIndex >= config.firstKDenseReplace {
             self.mlp = MiniCPM5MoEBlock(config: config)
         } else {
+            // HF 的 MiniCPM5MoeMLP 三个投影都是 bias=False（与 attention_bias 无关）。
             self.mlp = MiniCPM5MoEMLP(
                 dimensions: config.hiddenSize,
                 hiddenDimensions: config.intermediateSize,
-                bias: config.attentionBias)
+                bias: false)
         }
     }
 

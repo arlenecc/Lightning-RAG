@@ -434,10 +434,12 @@ public final class HTMLParser: DocumentParser {
             metadata["embedded_source"] = embedded
         }
 
-        var parsed = ParsedDocument(text: markdown,
-                                    source: url.lastPathComponent,
-                                    outline: MarkdownOutline.build(rendered.headings),
-                                    metadata: metadata)
+        var parsed = ParsedDocument(
+            text: markdown,
+            source: url.lastPathComponent,
+            outline: MarkdownOutline.build(rendered.headings),
+            metadata: metadata,
+            tocEntries: TableOfContents.entries(from: rendered.headings))
         parsed = finish(parsed, options: options, profile: .structured)
         return parsed
     }

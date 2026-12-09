@@ -38,13 +38,21 @@ public final class ImageParser: DocumentParser {
         }
 
         // OCR 输出是无结构纯文本：还原目录/标题结构并转 markdown。
+        // 还原出的标题必须同步进 outline/tocEntries，否则目录只能靠
+        // .ocr 清洗后的正则反推（编号行/短句会被误当成章节）。
         var text = raw
+        var outlineEntries: [OutlineEntry] = []
         if !PlainTextStructure.isMarkdownLike(text),
            let restored = PlainTextStructure.restore(text) {
             text = restored.markdown
+            outlineEntries = restored.entries
         }
 
-        var document = ParsedDocument(text: text, source: url.lastPathComponent)
+        var document = ParsedDocument(
+            text: text, source: url.lastPathComponent,
+            outline: TableOfContents.outlineText(
+                outlineEntries.map { (level: $0.level, title: $0.title) }),
+            tocEntries: TableOfContents.entries(from: outlineEntries))
         document.metadata["ocr_engine"] = "apple-vision"
         document.metadata["structure_restored"] = "1"
         document.metadata["width"] = String(cgImage.width)

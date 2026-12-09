@@ -188,20 +188,24 @@ public struct BookSection: Sendable, Equatable {
 public struct ResolvedBookOutline: Sendable, Equatable {
     public var nodes: [OutlineNode]
     public var sections: [BookSection]
-    /// `parser` / `regex` / `none`
+    /// `toc` / `parser` / `regex` / `none`
     public var source: String
     public var digest: String
     public var chaptersJSON: String
     public var hadRepairs: Bool
+    /// 0~1 的大纲质量分：按来源可信度与噪声比例估算，供日志/库表观测。
+    public var quality: Double
 
     public init(nodes: [OutlineNode], sections: [BookSection], source: String,
-                digest: String, chaptersJSON: String, hadRepairs: Bool) {
+                digest: String, chaptersJSON: String, hadRepairs: Bool,
+                quality: Double = 0) {
         self.nodes = nodes
         self.sections = sections
         self.source = source
         self.digest = digest
         self.chaptersJSON = chaptersJSON
         self.hadRepairs = hadRepairs
+        self.quality = quality
     }
 }
 

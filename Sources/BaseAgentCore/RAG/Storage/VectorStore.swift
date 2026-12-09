@@ -324,6 +324,8 @@ public final class VectorStore: @unchecked Sendable {
             chapters TEXT NOT NULL DEFAULT '',
             md_path TEXT NOT NULL DEFAULT '',
             content_hash TEXT NOT NULL DEFAULT '',
+            outline_source TEXT NOT NULL DEFAULT '',
+            outline_quality REAL NOT NULL DEFAULT 0,
             updated_at REAL NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_documents_name ON documents(doc_name);
@@ -394,6 +396,11 @@ public final class VectorStore: @unchecked Sendable {
         // 旧库没有 content_hash：补列后才能判断正文是否变化。
         try ensureColumn(table: Self.documentsTable, column: "content_hash",
                          definition: "TEXT NOT NULL DEFAULT ''")
+        // 大纲来源/质量分：旧库按默认值补齐，可在不重解析正文的情况下观测。
+        try ensureColumn(table: Self.documentsTable, column: "outline_source",
+                         definition: "TEXT NOT NULL DEFAULT ''")
+        try ensureColumn(table: Self.documentsTable, column: "outline_quality",
+                         definition: "REAL NOT NULL DEFAULT 0")
 
         let stored = try db.scalar(
             "SELECT value FROM meta WHERE key = ?", [.text(Self.dimensionKey)]).stringValue
@@ -1953,7 +1960,9 @@ public final class VectorStore: @unchecked Sendable {
     // MARK: - Documents
 
     public func upsertDocument(docName: String, digest: String, chapters: String = "",
-                               mdPath: String = "", contentHash: String = "") throws {
+                               mdPath: String = "", contentHash: String = "",
+                               outlineSource: String = "",
+                               outlineQuality: Double = 0) throws {
         let docID = Self.hashSource(mdPath.isEmpty ? docName : mdPath)
         let now = Date().timeIntervalSince1970
         try db.transaction {
@@ -1986,19 +1995,27 @@ public final class VectorStore: @unchecked Sendable {
                                [.text(docName), .text(mdPath)])
             }
             try db.execute("""
-            INSERT INTO \(Self.documentsTable)(doc_id, doc_name, digest, chapters, md_path, content_hash, updated_at)
-            VALUES(?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO \(Self.documentsTable)(doc_id, doc_name, digest, chapters, md_path,
+                                               content_hash, outline_source, outline_quality, updated_at)
+            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, [.text(docID), .text(docName), .text(digest), .text(chapters),
-                  .text(mdPath), .text(contentHash), .double(now)])
+                  .text(mdPath), .text(contentHash), .text(outlineSource),
+                  .double(outlineQuality), .double(now)])
         }
     }
 
-    /// 目录修复专用：只更新 digest/chapters，不改变 content_hash，也不失效摘要。
-    public func updateDocumentOutline(docID: String, digest: String, chapters: String) throws {
+    /// 目录修复专用：只更新 digest/chapters 与大纲质量，
+    /// 不改变 content_hash，也不失效摘要。
+    public func updateDocumentOutline(docID: String, digest: String, chapters: String,
+                                      outlineSource: String = "",
+                                      outlineQuality: Double = 0) throws {
         guard !docID.isEmpty else { return }
         try db.execute("""
-        UPDATE \(Self.documentsTable) SET digest = ?, chapters = ? WHERE doc_id = ?
-        """, [.text(digest), .text(chapters), .text(docID)])
+        UPDATE \(Self.documentsTable)
+        SET digest = ?, chapters = ?, outline_source = ?, outline_quality = ?
+        WHERE doc_id = ?
+        """, [.text(digest), .text(chapters), .text(outlineSource),
+              .double(outlineQuality), .text(docID)])
     }
 
     public func getDocumentDigest(docName: String) -> DocumentRecord? {
@@ -2026,7 +2043,8 @@ public final class VectorStore: @unchecked Sendable {
 
     public func allDocumentRows() -> [DocumentRecord] {
         guard let rows = try? db.query("""
-        SELECT doc_id, doc_name, digest, chapters, md_path, content_hash
+        SELECT doc_id, doc_name, digest, chapters, md_path, content_hash,
+               outline_source, outline_quality
         FROM \(Self.documentsTable)
         WHERE doc_name != '' ORDER BY doc_name
         """) else { return [] }
@@ -2056,7 +2074,8 @@ public final class VectorStore: @unchecked Sendable {
         guard !mdPath.isEmpty else { return nil }
         let target = (mdPath as NSString).standardizingPath
         guard let rows = try? db.query("""
-        SELECT doc_id, doc_name, digest, chapters, md_path, content_hash
+        SELECT doc_id, doc_name, digest, chapters, md_path, content_hash,
+               outline_source, outline_quality
         FROM \(Self.documentsTable) WHERE md_path = ? LIMIT 1
         """, [.text(target)]) else { return nil }
         return rows.first.map(Self.documentRecord(from:))
@@ -2065,7 +2084,8 @@ public final class VectorStore: @unchecked Sendable {
     public func document(docID: String) throws -> DocumentRecord? {
         guard !docID.isEmpty else { return nil }
         let rows = try db.query("""
-        SELECT doc_id, doc_name, digest, chapters, md_path, content_hash
+        SELECT doc_id, doc_name, digest, chapters, md_path, content_hash,
+               outline_source, outline_quality
         FROM \(Self.documentsTable) WHERE doc_id = ? LIMIT 1
         """, [.text(docID)])
         return rows.first.map(Self.documentRecord(from:))
@@ -2078,7 +2098,8 @@ public final class VectorStore: @unchecked Sendable {
         guard !raw.isEmpty, limit > 0 else { return [] }
         let standardized = (raw as NSString).standardizingPath
         let rows = try db.query("""
-        SELECT doc_id, doc_name, digest, chapters, md_path, content_hash
+        SELECT doc_id, doc_name, digest, chapters, md_path, content_hash,
+               outline_source, outline_quality
         FROM \(Self.documentsTable)
         WHERE doc_name != '' AND (
             doc_name = ? COLLATE NOCASE
@@ -2321,7 +2342,8 @@ public final class VectorStore: @unchecked Sendable {
     public func summaryCandidates(limit: Int) throws -> [DocumentRecord] {
         guard limit > 0 else { return [] }
         let rows = try db.query("""
-        SELECT d.doc_id, d.doc_name, d.digest, d.chapters, d.md_path, d.content_hash
+        SELECT d.doc_id, d.doc_name, d.digest, d.chapters, d.md_path, d.content_hash,
+               d.outline_source, d.outline_quality
         FROM \(Self.documentsTable) d
         LEFT JOIN \(Self.summaryJobTable) j ON j.doc_id = d.doc_id
         LEFT JOIN \(Self.bookSummariesTable) b ON b.doc_id = d.doc_id
@@ -2399,7 +2421,9 @@ public final class VectorStore: @unchecked Sendable {
             digest: row["digest"]?.stringValue ?? "",
             chapters: row["chapters"]?.stringValue ?? "",
             mdPath: row["md_path"]?.stringValue ?? "",
-            contentHash: row["content_hash"]?.stringValue ?? "")
+            contentHash: row["content_hash"]?.stringValue ?? "",
+            outlineSource: row["outline_source"]?.stringValue ?? "",
+            outlineQuality: row["outline_quality"]?.doubleValue ?? 0)
     }
 
     private static func chapterSummaryRecord(from row: [String: SQLValue]) -> ChapterSummaryRecord {

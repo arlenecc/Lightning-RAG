@@ -178,6 +178,9 @@ public final class VisionPDFParser: DocumentParser {
         }
 
         var plain = sections.joined(separator: "\n\n")
+        // 目录页必须在 OCR 清洗之前解析：joinHardWrappedLines 会把「标题 …… 页码」
+        // 这类无句末标点的行一路黏成一大行，之后再也拆不出章节。
+        let toc = TableOfContents.parse(plain)
         var outlineEntries = bookmarkEntries
         var metadata: [String: String] = ["engine": "vision",
                                           "ocr_pages": String(pagesNeedingOCR.count),
@@ -186,19 +189,37 @@ public final class VisionPDFParser: DocumentParser {
                                           "timing_text": String(format: "%.2f", textSeconds),
                                           "timing_render": String(format: "%.2f", renderSeconds),
                                           "timing_ocr": String(format: "%.2f", ocrSeconds)]
+        if !toc.entries.isEmpty {
+            // 目录页正文整段剔除：章节结构已在 tocEntries 里，留着只会让
+            // 目录条目被当成正文标题/检索片段，并与正文标题重复。
+            var lines = plain.components(separatedBy: "\n")
+            for index in toc.tocLineIndices where index < lines.count {
+                lines[index] = ""
+            }
+            plain = lines.joined(separator: "\n")
+            // 有真实目录页时它以层级/页码为权威，不再混进弱标题噪声。
+            outlineEntries = toc.entries.map {
+                OutlineEntry(level: $0.level, title: $0.title)
+            }
+            metadata["toc_source"] = "dot-leader"
+            metadata["toc_entries"] = String(toc.entries.count)
+        }
         // OCR 输出是无标记纯文本：用启发式还原标题结构（目录块/编号/格式对比），
         // 转成 Markdown 后标题才能进入大纲与切片 heading path。
         if !PlainTextStructure.isMarkdownLike(plain),
            let restored = PlainTextStructure.restore(plain) {
             plain = restored.markdown
-            outlineEntries.append(contentsOf: restored.entries)
+            if toc.entries.isEmpty {
+                outlineEntries.append(contentsOf: restored.entries)
+            }
             metadata["structure_restored"] = "true"
         }
         var parsed = ParsedDocument(text: plain,
                                     source: url.lastPathComponent,
                                     outline: MarkdownOutline.build(outlineEntries),
                                     metadata: metadata,
-                                    pageCount: pageLimit)
+                                    pageCount: pageLimit,
+                                    tocEntries: toc.entries)
         parsed = finish(parsed, options: options, profile: .ocr)
         return parsed
     }

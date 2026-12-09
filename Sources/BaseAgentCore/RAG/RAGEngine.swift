@@ -3142,7 +3142,14 @@ public final class RAGEngine {
                                      digest: digestInfo.digest,
                                      chapters: digestInfo.chapters,
                                      mdPath: mdPath,
-                                     contentHash: Self.contentHash(text))
+                                     contentHash: Self.contentHash(text),
+                                     outlineSource: digestInfo.source,
+                                     outlineQuality: digestInfo.quality)
+            let nodeCount = OutlineResolver.outlineText(fromChaptersJSON: digestInfo.chapters)?
+                .components(separatedBy: "\n").count ?? 0
+            log("[outline] \(file.relativePath) source=\(digestInfo.source) "
+                + "nodes=\(nodeCount) quality=\(String(format: "%.2f", digestInfo.quality)) "
+                + "toc=\(parsed.tocEntries.count)")
             let cacheSeconds = Date().timeIntervalSince(cacheStarted)
             // 有页面解析/OCR 失败时仍保留已成功的内容，但标记为未完整完成：
             // 下次增量同步会重试，而不是因为 manifest 命中而永久跳过。
@@ -3257,31 +3264,85 @@ public final class RAGEngine {
     /// 入库与摘要共用 `OutlineResolver` 的择优结果，避免 `digest` 用解析器大纲、
     /// `chapters` 却用正则大纲的两套章节树。
     private static func buildDigest(parsed: ParsedDocument, docName: String,
-                                    markdown: String) -> (digest: String, chapters: String) {
+                                    markdown: String) -> (digest: String, chapters: String,
+                                                          source: String, quality: Double) {
         let resolved = OutlineResolver.resolve(
             markdown: markdown,
             parsedOutline: parsed.outline,
             docName: docName,
             preferParser: OutlineResolver.prefersParserOutline(for: docName),
-            includeSections: false)
-        return (resolved.digest, resolved.chaptersJSON)
+            includeSections: false,
+            tocEntries: parsed.tocEntries)
+        return (resolved.digest, resolved.chaptersJSON, resolved.source, resolved.quality)
     }
 
     public func buildAndStoreDigest(docName: String, markdown: String,
-                                    mdPath: String = "") throws -> String {
+                                    mdPath: String = "",
+                                    tocEntries: [TOCEntry] = []) throws -> String {
         let resolved = OutlineResolver.resolve(
             markdown: markdown,
             parsedOutline: "",
             docName: docName,
             preferParser: OutlineResolver.prefersParserOutline(for: docName),
-            includeSections: false)
+            includeSections: false,
+            tocEntries: tocEntries)
         _ = try withStore { store in
             try store.upsertDocument(docName: docName, digest: resolved.digest,
                                      chapters: resolved.chaptersJSON,
                                      mdPath: mdPath,
-                                     contentHash: Self.contentHash(markdown))
+                                     contentHash: Self.contentHash(markdown),
+                                     outlineSource: resolved.source,
+                                     outlineQuality: resolved.quality)
         }
         return resolved.digest
+    }
+
+    /// 重建时选目录条目：PDF 优先用缓存 Markdown 里残留的印刷目录页
+    /// （旧版清洗把点线压成 `……` 但页码还在），补得回旧库缺失的章节；
+    /// 其它格式沿用库里的 chapters（NCX/样式标题，本身带层级）。
+    static func entriesForRebuild(chaptersJSON: String, markdown: String,
+                                  docName: String) -> [TOCEntry] {
+        if (docName as NSString).pathExtension.lowercased() == "pdf" {
+            let recovered = TableOfContents.parseMerged(markdown)
+            if !recovered.isEmpty { return recovered }
+        }
+        return OutlineResolver.tocEntries(fromChaptersJSON: chaptersJSON)
+    }
+
+    /// 只重建一份文档的大纲：复用已缓存的规范化 Markdown，重新跑目录页还原、
+    /// 择优/去噪/去重逻辑，不动正文切片、不重跑 OCR、不失效摘要。
+    /// 既修旧库的噪声目录，也能把「只识别出 2 条」的文档补全到真实印刷目录。
+    /// - Returns: 找不到文档或缓存正文时返回 nil；否则返回重建摘要。
+    public func rebuildDocumentOutline(docName: String) throws -> String? {
+        // withStoreSafe 的泛型返回值本身是可选，需要把双层可选拍平。
+        guard let record = (withStoreSafe({ store in
+            store.getDocumentDigest(docName: docName)
+        }) ?? nil) else { return nil }
+        guard !record.mdPath.isEmpty,
+              let markdown = try? String(contentsOfFile: record.mdPath,
+                                         encoding: .utf8) else { return nil }
+        let entries = Self.entriesForRebuild(chaptersJSON: record.chapters,
+                                             markdown: markdown,
+                                             docName: record.docName)
+        let resolved = OutlineResolver.resolve(
+            markdown: markdown,
+            parsedOutline: OutlineResolver.outlineText(
+                fromChaptersJSON: record.chapters) ?? "",
+            docName: record.docName,
+            preferParser: true,
+            includeSections: false,
+            tocEntries: entries)
+        try withStore { store in
+            try store.updateDocumentOutline(
+                docID: record.docID, digest: resolved.digest,
+                chapters: resolved.chaptersJSON,
+                outlineSource: resolved.source, outlineQuality: resolved.quality)
+        }
+        let summary = "[outline] \(record.docName) source=\(resolved.source) "
+            + "nodes=\(resolved.nodes.count) "
+            + "quality=\(String(format: "%.2f", resolved.quality))"
+        AgentLog.info("RAG: \(summary)")
+        return summary
     }
 
     // MARK: 向量去重

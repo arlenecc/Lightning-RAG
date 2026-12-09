@@ -136,7 +136,9 @@ public enum AgentToolFactory {
                 + "indexed documents ('what documents are in the KB', 'list all docs', 'what does "
                 + "partition X contain'). Returns every partition's document-name list plus index "
                 + "status. Never use op=\"search\" or op=\"outline\" for document lists.\n"
-                + "- op=\"ingest\": build/update the index (force).",
+                + "- op=\"ingest\": build/update the index (force).\n"
+                + "- op=\"rebuild_outline\": rebuild ONE document's chapter outline "
+                + "from cached markdown (book_name); does not re-OCR or re-chunk.",
             subcommands: [
                 ("search", RagSearchTool(config: config, callbacks: callbacks, registry: registry,
                                          engine: ragEngine, searchHandler: multiZoneSearch)),
@@ -147,6 +149,9 @@ public enum AgentToolFactory {
                                          zoneSummaryProvider: zoneSummaryProvider)),
                 ("ingest", RagIngestTool(config: config, callbacks: callbacks, registry: registry,
                                          engine: ragEngine)),
+                ("rebuild_outline", RagRebuildOutlineTool(
+                    config: config, callbacks: callbacks, registry: registry,
+                    engine: ragEngine)),
             ],
             // 模型偶尔漏传 op：带 query 时按检索处理，避免直接报 unknown op。
             queryDefaultOp: "search"))

@@ -62,12 +62,15 @@ public struct OutlineNode: Sendable, Equatable {
     public var title: String
     public var start: Int
     public var end: Int
+    /// 目录页给出的印刷页码；从正文正则识别的标题为 nil。
+    public var page: Int?
 
-    public init(level: Int, title: String, start: Int, end: Int) {
+    public init(level: Int, title: String, start: Int, end: Int, page: Int? = nil) {
         self.level = level
         self.title = title
         self.start = start
         self.end = end
+        self.page = page
     }
 
     public func render(indent: Int = 0) -> String {

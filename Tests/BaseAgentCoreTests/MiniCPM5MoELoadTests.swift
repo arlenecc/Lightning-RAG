@@ -101,7 +101,7 @@ final class MiniCPM5MoELoadTests: XCTestCase {
             from: dir, using: LocalTokenizerLoader())
 
         let output: String = try await container.perform { (context: ModelContext) -> String in
-            let prompt = try context.tokenizer.encode(text: "1+1=")
+            let prompt = context.tokenizer.encode(text: "1+1=")
             let params = GenerateParameters(maxTokens: 8, temperature: 0)
             let iterator = try TokenIterator(
                 input: LMInput(tokens: MLXArray(prompt)),

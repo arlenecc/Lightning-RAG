@@ -454,19 +454,38 @@ public final class OvisPDFParser: DocumentParser, VLMBackedParser {
         // hybrid 表格页的 Markdown 表格、Ovis 引擎输出的标题不受影响。
         var structureEntries: [OutlineEntry] = []
         var finalText = markdown
-        if !PlainTextStructure.isMarkdownLike(markdown),
-           let restored = PlainTextStructure.restore(markdown) {
+        // 与 VisionPDFParser 一致：目录页必须在 OCR 清洗之前解析，
+        // 否则无句末标点的目录行会被 joinHardWrappedLines 黏成一行。
+        let toc = TableOfContents.parse(markdown)
+        var tocEntries: [TOCEntry] = []
+        if !toc.entries.isEmpty {
+            var lines = markdown.components(separatedBy: "\n")
+            for index in toc.tocLineIndices where index < lines.count {
+                lines[index] = ""
+            }
+            finalText = lines.joined(separator: "\n")
+            tocEntries = toc.entries
+            metadata["toc_source"] = "dot-leader"
+            metadata["toc_entries"] = String(toc.entries.count)
+        } else if !PlainTextStructure.isMarkdownLike(markdown),
+                  let restored = PlainTextStructure.restore(markdown) {
             finalText = restored.markdown
             structureEntries = restored.entries
             metadata["structure_restored"] = "true"
         }
         var outlineEntries = bookmarkEntries
         outlineEntries.append(contentsOf: structureEntries)
+        if !tocEntries.isEmpty {
+            outlineEntries = tocEntries.map {
+                OutlineEntry(level: $0.level, title: $0.title)
+            }
+        }
         var parsed = ParsedDocument(text: finalText,
                                     source: url.lastPathComponent,
                                     outline: MarkdownOutline.build(outlineEntries),
                                     metadata: metadata,
-                                    pageCount: pageLimit)
+                                    pageCount: pageLimit,
+                                    tocEntries: tocEntries)
         parsed = finish(parsed, options: options, profile: .ocr)
         return parsed
     }

@@ -103,14 +103,8 @@ public enum PlainTextStructure {
 
     // MARK: - 目录块识别
 
-    /// 目录行：标题 + 点线/连续空白 + 页码。
-    private static let tocPatterns: [(String, NSRegularExpression.Options)] = [
-        // 「第一章 …… …… 12」：点线或空白 ≥2 后跟页码收尾。
-        ("^(\\S.{0,78}?)[ \\t\\u00A0\\u3000.．·…‥⋯_—\\-]{2,}(\\d{1,4})[ \\t]*$",
-         [.anchorsMatchLines]),
-        // 「1.2 标题    33」：正文与页码之间 ≥3 个连续空白。
-        ("^(\\S.{0,78}?)\\t?[ \\t]{3,}(\\d{1,4})[ \\t]*$", [.anchorsMatchLines]),
-    ]
+    /// 目录行的正则统一由 `TableOfContents.parseLine` 提供（点线填充长度不限，
+    /// 只限制标题长度），这里只保留目录块判定阈值。
 
     /// 连续 ≥3 行目录行才视为目录块，避免把「……详见 42 页」类偶发行判进去。
     private static let minTocBlockLines = 3
@@ -121,22 +115,13 @@ public enum PlainTextStructure {
                                               hits: inout [Int: String]) {
         var found = [Int: (title: String, page: String)]()
         for line in lines where !line.isEmpty {
-            guard line.displayLength <= 90,
-                  !hasTrailingSentencePunctuation(line.trimmed) else { continue }
-            let s = line.trimmed as NSString
-            for (pattern, options) in tocPatterns {
-                guard let regex = try? NSRegularExpression(pattern: pattern, options: options),
-                      let match = regex.firstMatch(
-                        in: line.trimmed, options: [],
-                        range: NSRange(location: 0, length: s.length)),
-                      match.numberOfRanges >= 3 else { continue }
-                let title = s.substring(with: match.range(at: 1))
-                    .trimmingCharacters(in: CharacterSet(
-                        charactersIn: " \t\u{00A0}\u{3000}.．·…‥⋯_-—"))
-                guard title.count >= 2, !title.allSatisfy({ $0.isNumber }) else { continue }
-                found[line.index] = (title, s.substring(with: match.range(at: 2)))
-                break
-            }
+            // 目录行的点线填充可能长达上百字符（实测 105 条里 93 条 >90 字），
+            // 因此按「标题长度」而不是整行长度判定；解析统一走
+            // TableOfContents.parseLine，避免两处正则漂移。
+            // 目录标题可以是问句或以冒号收尾，只排除陈述句/分号结尾的正文。
+            guard !DocumentOutline.hasProsePunctuation(line.trimmed),
+                  let hit = TableOfContents.parseLine(line.trimmed) else { continue }
+            found[line.index] = (hit.title, String(hit.page))
         }
         guard found.count >= minTocBlockLines else { return }
 
@@ -170,8 +155,7 @@ public enum PlainTextStructure {
 
     /// 目录条目层级：优先编号模式，其次缩进深度。
     private static func tocLevel(_ line: Line, title: String) -> Int {
-        if let classified = DocumentOutline.classify(title) { return classified.level }
-        return max(1, min(4, line.indent / 2 + 1))
+        TableOfContents.level(for: title, indent: line.indent)
     }
 
     // MARK: - 正文标题识别
@@ -183,6 +167,11 @@ public enum PlainTextStructure {
         var weakCandidates = [Int: Int]() // 行号 -> 建议层级（不含强模式）
 
         for line in lines where !line.isEmpty && !tocMarks[line.index] {
+            // 目录页条目已转成 `- 标题` 列表项（VisionPDFParser），
+            // 不能被弱标题启发式再提回标题，否则又是一堆重复章节。
+            if line.trimmed.hasPrefix("- ") { continue }
+            // 参考文献/URL 碎片/译注/版权页不是标题。
+            if DocumentOutline.isNoiseTitle(line.trimmed) { continue }
             // PDF 分页标记（<!-- page N -->）不是文档结构，保持原样。
             if DocumentCleaner.isPageMarker(line.trimmed) { continue }
             // 页码/页眉（`2 / 164`、`第 2 页`）既不是强标题也不是弱标题。
@@ -198,11 +187,18 @@ public enum PlainTextStructure {
             }
         }
 
-        // 弱模式靠格式对比，天然易误判：占比超过 max(3, 8%) 时整体放弃，
-        // 宁可漏掉也不要把正文切得支离破碎。
+        // 弱模式靠格式对比，天然易误判：实测扫描书的参考文献区能凑出上百条
+        // 短行，8% 上限太松。收紧到 2%，宁可漏掉也不要把正文切得支离破碎。
         let contentLines = lines.filter { !$0.isEmpty && !tocMarks[$0.index] }.count
-        let weakLimit = max(3, Int(Double(contentLines) * 0.08))
+        let weakLimit = max(3, Int(Double(contentLines) * 0.02))
         guard contentLines > 0, weakCandidates.count <= weakLimit else {
+            return
+        }
+        // 短文档里的 1~2 个「短行」几乎总是折行残留（实测 LICENSE.txt
+        // 产出「materials outside the Se」「materials」两个伪章节）。
+        // 既没有目录块、也没有强标题时，弱标题至少要有 3 条才成纲。
+        let hasTOCBlock = tocMarks.contains(true)
+        if !hasTOCBlock, headings.isEmpty, weakCandidates.count < 3 {
             return
         }
 
@@ -292,8 +288,9 @@ public enum PlainTextStructure {
         if !bracketed, !longBothSides, !longNeighbor, !(prevFree && nextFree) { return nil }
 
         if bracketed { return 2 }
-        // 有编号残留提示时靠近上级；否则默认次级标题。
-        return 2
+        // 编号体系能推出层级（1.1→2、（一）→3）；无编号的短行默认次级标题。
+        let inferred = TableOfContents.level(for: text, indent: line.indent)
+        return inferred == 1 ? 2 : inferred
     }
 
     private static func neighbor(_ lines: [Line], index: Int, offset: Int) -> Line? {
@@ -317,8 +314,4 @@ public enum PlainTextStructure {
             || text.contains("；") || text.contains("…")
     }
 
-    private static func hasTrailingSentencePunctuation(_ text: String) -> Bool {
-        guard let last = text.last else { return false }
-        return "。！？；，,.!?；".contains(last)
-    }
 }

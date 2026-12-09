@@ -778,6 +778,9 @@ public enum DocumentCleaner {
 
     private static func isStructuralLine(_ line: String) -> Bool {
         if line.hasPrefix(codePlaceholderPrefix) { return true }
+        // 目录页条目（「标题 ......... 页码」）结尾不是句末标点，
+        // 不保护的话会被 joinHardWrappedLines 和下一行目录黏成一大行。
+        if TableOfContents.isTOCLine(line) { return true }
         return structuralLineRegex.firstMatch(in: line,
                                               range: NSRange(line.startIndex..<line.endIndex, in: line)) != nil
     }
@@ -1454,9 +1457,12 @@ public enum MarkdownOutline {
     public static func build(_ entries: [OutlineEntry]) -> String {
         let cleaned = entries.filter { !$0.title.trimmingCharacters(in: .whitespaces).isEmpty }
         guard !cleaned.isEmpty else { return "" }
-        let baseLevel = cleaned.map(\.level).min() ?? 1
+        // 保留绝对层级：旧实现减去 baseLevel，全是 level 2 的
+        // Sheet/Slide 目录会变成零缩进，被 OutlineResolver.flatten
+        // 重算成 level 1，层级信息永久丢失。
         return cleaned.map { entry in
-            let indent = String(repeating: "  ", count: max(0, entry.level - baseLevel))
+            let indent = String(repeating: "  ",
+                                count: max(0, min(5, max(1, entry.level) - 1)))
             return indent + entry.title.trimmingCharacters(in: .whitespaces)
         }.joined(separator: "\n")
     }

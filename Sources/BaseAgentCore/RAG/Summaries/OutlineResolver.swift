@@ -36,13 +36,18 @@ public enum OutlineResolver {
     public static func resolve(markdown: String, parsedOutline: String,
                                docName: String,
                                preferParser: Bool = false,
-                               includeSections: Bool = true) -> ResolvedBookOutline {
+                               includeSections: Bool = true,
+                               tocEntries: [TOCEntry] = []) -> ResolvedBookOutline {
         let regexNodes = DocumentOutline.extract(markdown, source: docName)
         let regexCandidate = makeCandidate(nodes: regexNodes,
                                            totalEntries: regexNodes.count,
                                            anchoredEntries: regexNodes.count,
                                            source: "regex", markdown: markdown)
         let parserCandidate = makeParserCandidate(parsedOutline, markdown: markdown)
+        // 目录页/结构化目录（NCX、样式标题、h 标签）自带层级与页码，
+        // 比「OCR 弱标题 + 正则」可靠；但仍需校验它不是一条都锚不上、
+        // 也不是质量远低于其它候选的残缺目录。
+        let tocCandidate = makeTOCCandidate(tocEntries, markdown: markdown)
 
         let parserIsMajority = parserCandidate.anchoredEntries > 0
             && parserCandidate.anchoredEntries * 2 > parserCandidate.totalEntries
@@ -50,8 +55,21 @@ public enum OutlineResolver {
             && ((preferParser && parserIsMajority)
                 || parserCandidate.score >= regexCandidate.score)
 
+        let bestOtherScore = max(regexCandidate.score, parserCandidate.score)
+        let tocAnchored = tocCandidate.anchoredEntries > 0
+        let parserHasMoreAnchors =
+            parserCandidate.anchoredEntries > tocCandidate.anchoredEntries
+        let useTOC = !tocCandidate.nodes.isEmpty
+            && tocCandidate.score > 0
+            // 完全锚不上、而解析器目录能锚上时，不用插值出来的伪章节边界。
+            && (tocAnchored || !parserHasMoreAnchors)
+            // 质量明显更差（噪声/重复过多）时让位给其它候选。
+            && tocCandidate.score >= bestOtherScore * 0.5
+
         let chosen: Candidate
-        if useParser {
+        if useTOC {
+            chosen = tocCandidate
+        } else if useParser {
             chosen = parserCandidate
         } else if !regexCandidate.nodes.isEmpty {
             chosen = regexCandidate
@@ -63,19 +81,33 @@ public enum OutlineResolver {
         }
 
         let repaired = repairTitles(chosen.nodes, markdown: markdown)
+        // 择优之后再统一去噪/去重：噪声条目不该靠「换个下一行」修好，
+        // 直接剔除，避免目录页条目与正文标题重复出现。
+        let cleaned = deduplicate(repaired.nodes.filter {
+            !DocumentOutline.isNoiseTitle($0.title)
+        })
         let sections = includeSections
-            ? makeSections(repaired.nodes, markdown: markdown)
+            ? makeSections(cleaned, markdown: markdown)
             : []
         let lastPath = (docName as NSString).lastPathComponent
-        let digest = repaired.nodes.isEmpty
+        // digest 是给模型看的目录摘要：只放 1~2 级骨架，避免深层小节
+        // 把 4000 字符预算吃光；完整树始终保留在 chapters。
+        let digestNodes = cleaned.filter { $0.level <= 2 }
+        let digest = digestNodes.isEmpty
             ? "# 目录\n\n\(lastPath)"
-            : "# 目录\n\n\(DocumentOutline.render(repaired.nodes))"
-        let chaptersJSON = encodeChapters(repaired.nodes)
+            : "# 目录\n\n\(DocumentOutline.render(digestNodes))"
+        let chaptersJSON = encodeChapters(cleaned)
+        let precision = cleaned.isEmpty ? 0
+            : max(0, 1 - min(1, Double(chosen.noiseEntries)
+                             / Double(max(1, chosen.totalEntries))))
+        let confidence: Double = chosen.source == "toc" ? 1.0
+            : (chosen.source == "parser" ? 0.8 : 0.6)
         return ResolvedBookOutline(
-            nodes: repaired.nodes, sections: sections,
-            source: chosen.nodes.isEmpty ? "none" : chosen.source,
+            nodes: cleaned, sections: sections,
+            source: cleaned.isEmpty ? "none" : chosen.source,
             digest: digest, chaptersJSON: chaptersJSON,
-            hadRepairs: repaired.repaired)
+            hadRepairs: repaired.repaired || cleaned.count != repaired.nodes.count,
+            quality: max(0, min(1, precision * confidence)))
     }
 
     /// 结构化格式的解析器大纲通常来自真实标题样式/目录结构，优先于正则。
@@ -105,6 +137,26 @@ public enum OutlineResolver {
         return lines.isEmpty ? nil : lines.joined(separator: "\n")
     }
 
+    /// 从持久化 `chapters` JSON 还原成目录页条目，供「只重建目录」复用：
+    /// 页码与层级都在库里，不必重新 OCR 全文。
+    public static func tocEntries(fromChaptersJSON json: String) -> [TOCEntry] {
+        guard let data = json.data(using: .utf8),
+              let array = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
+            return []
+        }
+        return array.compactMap { item in
+            guard let title = item["title"] as? String,
+                  !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return nil
+            }
+            let level = (item["level"] as? NSNumber)?.intValue ?? 1
+            let page = (item["page"] as? NSNumber)?.intValue
+            return TOCEntry(title: title, level: max(1, min(6, level)),
+                            printedPage: page, pdfPage: nil,
+                            lineIndex: 0, indent: 0)
+        }
+    }
+
     // MARK: - 质量评分
 
     public static func qualityScore(nodes: [OutlineNode], totalEntries: Int,
@@ -119,22 +171,40 @@ public enum OutlineResolver {
         guard !valid.isEmpty else { return 0 }
         let anchor = min(1.0, Double(anchoredEntries) / Double(totalEntries))
         let noise = min(1.0, Double(noiseEntries) / Double(totalEntries))
-        let depth = Double(valid.map(\.level).max() ?? 1)
+        let depth = Double(min(4, valid.map(\.level).max() ?? 1))
         let span = valid.reduce(0) { $0 + max(0, $1.end - $1.start) }
         let coverage = textLength > 0
             ? min(1.0, Double(span) / Double(textLength))
             : 0
-        return Double(valid.count)
+        // 旧公式线性奖励节点数，噪声大纲（120+ 条参考文献伪标题）必然胜出。
+        // 改成饱和的数量收益 + 加重的噪声惩罚，让「干净但短」有机会赢。
+        let countBenefit = sqrt(Double(min(valid.count, 80)))
+        return countBenefit
             * (1 + anchor)
-            * (1 + 0.1 * depth)
-            * max(0.05, 1 - noise)
+            * (1 + 0.15 * depth)
+            * max(0.05, 1 - 1.5 * noise)
             * (0.6 + 0.4 * coverage)
+    }
+
+    /// 归一化标题后多出来的重复条目数（目录页 + 正文标题各一份是最常见于
+    /// 扫描书的重复来源）。重复越多，候选质量越差。
+    private static func duplicateCount(_ nodes: [OutlineNode]) -> Int {
+        var seen = Set<String>()
+        var duplicates = 0
+        for node in nodes {
+            let key = normalize(node.title)
+            guard !key.isEmpty else { continue }
+            if seen.contains(key) { duplicates += 1 } else { seen.insert(key) }
+        }
+        return duplicates
     }
 
     private static func makeCandidate(nodes: [OutlineNode], totalEntries: Int,
                                       anchoredEntries: Int, source: String,
                                       markdown: String) -> Candidate {
-        let noise = nodes.filter { isBadTitle($0.title) }.count
+        let noise = nodes.filter {
+            isBadTitle($0.title) || DocumentOutline.isNoiseTitle($0.title)
+        }.count + duplicateCount(nodes)
         let score = qualityScore(nodes: nodes, totalEntries: totalEntries,
                                  anchoredEntries: anchoredEntries,
                                  noiseEntries: noise,
@@ -200,13 +270,91 @@ public enum OutlineResolver {
             nodes.append(OutlineNode(level: max(1, min(6, anchor.level)),
                                      title: anchor.title, start: start, end: end))
         }
-        let noise = entries.filter { isBadTitle($0.title) }.count
+        let noise = entries.filter {
+            isBadTitle($0.title) || DocumentOutline.isNoiseTitle($0.title)
+        }.count + duplicateCount(nodes)
         let score = qualityScore(nodes: nodes, totalEntries: entries.count,
                                  anchoredEntries: anchors.count,
                                  noiseEntries: noise, textLength: textLength)
         return Candidate(nodes: nodes, totalEntries: entries.count,
                          anchoredEntries: anchors.count, noiseEntries: noise,
                          source: "parser", score: score)
+    }
+
+    // MARK: - 目录页候选
+
+    /// 目录页条目按顺序锚定到 Markdown；找不到正文标题时按前后锚点插值，
+    /// 保证每个节点都有合法区间（章节切分需要 start < end）。
+    private static func makeTOCCandidate(_ entries: [TOCEntry],
+                                         markdown: String) -> Candidate {
+        guard entries.count >= 3 else {
+            return Candidate(nodes: [], totalEntries: 0, anchoredEntries: 0,
+                             noiseEntries: 0, source: "toc", score: 0)
+        }
+        let lines = lineIndex(markdown)
+        let textLength = (markdown as NSString).length
+        var anchors: [Int?] = []
+        var searchStart = 0
+        for entry in entries {
+            let target = normalize(entry.title)
+            var found: Int?
+            if searchStart < lines.count {
+                for index in searchStart..<lines.count {
+                    let candidate = normalize(lines[index].text)
+                    if candidate == target
+                        || (target.count >= 4 && candidate.hasPrefix(target)) {
+                        found = index
+                        break
+                    }
+                }
+            }
+            if let index = found { searchStart = index + 1 }
+            anchors.append(found)
+        }
+
+        var locations: [Int] = []
+        for index in entries.indices {
+            if let anchor = anchors[index] {
+                locations.append(lines[anchor].location)
+                continue
+            }
+            let previous = (0..<index).reversed().compactMap { anchors[$0] }.first
+                .map { lines[$0].location } ?? 0
+            let next = ((index + 1)..<entries.count).compactMap { anchors[$0] }.first
+                .map { lines[$0].location } ?? textLength
+            let step = max(1, (next - previous) / max(1, entries.count - index))
+            locations.append(min(max(0, textLength - 1), previous + step))
+        }
+        for index in 1..<locations.count where locations[index] <= locations[index - 1] {
+            locations[index] = min(max(0, textLength - 1), locations[index - 1] + 1)
+        }
+
+        // 目录条目数可能远多于可用正文（例如 OCR/VLM 不可用时只剩数百字，
+        // 但印刷目录有上百条）。此时插值会挤成零长度区间，qualityScore
+        // 判 0 分把整份目录丢掉；这里保证每个节点至少 1 字符区间，
+        // 目录树本身仍然有效，章节正文缺失由后续摘要阶段兜底。
+        let nodes: [OutlineNode] = entries.enumerated().map { index, entry in
+            let start = locations[index]
+            let next = index + 1 < locations.count ? locations[index + 1] : textLength
+            return OutlineNode(level: max(1, min(6, entry.level)),
+                               title: entry.title,
+                               start: start,
+                               end: max(start + 1, next),
+                               page: entry.printedPage)
+        }
+        let noise = entries.filter {
+            isBadTitle($0.title) || DocumentOutline.isNoiseTitle($0.title)
+        }.count + duplicateCount(nodes)
+        let anchored = anchors.compactMap { $0 }.count
+        // 印刷目录/NCX 本身是有序的权威结构：正文 OCR 失败时一条都锚不上，
+        // 也不该被判 0 分而整份丢弃。给评分一个最低锚定记分，但
+        // Candidate.anchoredEntries 仍保留真实值，供 resolve 的让位判定使用。
+        let score = qualityScore(nodes: nodes, totalEntries: entries.count,
+                                 anchoredEntries: max(1, anchored),
+                                 noiseEntries: noise, textLength: textLength)
+        return Candidate(nodes: nodes, totalEntries: entries.count,
+                         anchoredEntries: anchored, noiseEntries: noise,
+                         source: "toc", score: score)
     }
 
     private static func flatten(_ outline: String) -> [(level: Int, title: String)] {
@@ -239,6 +387,9 @@ public enum OutlineResolver {
         let target = normalize(parserTitle)
         guard !target.isEmpty else { return false }
         if line.normalized == target { return true }
+        // OCR/文本层常把章节标题与首段正文黏成一行（「前言时代的变化…」）：
+        // 目录标题 ≥4 字时允许行首前缀匹配，让目录条目能锚定到真实正文位置。
+        if target.count >= 4, line.normalized.hasPrefix(target) { return true }
         // 解析器目录可能只保留「引言」，Markdown 标题是「第一章 引言」；
         // 只对可识别为标题的行做包含匹配，避免命中正文句子。
         guard let heading = line.headingTitle else { return false }
@@ -251,6 +402,8 @@ public enum OutlineResolver {
     private static func normalize(_ line: String) -> String {
         var text = line.trimmingCharacters(in: .whitespacesAndNewlines)
         if let range = text.range(of: #"^#{1,6}\s+"#, options: .regularExpression) {
+            text.removeSubrange(range)
+        } else if let range = text.range(of: #"^[-*•]\s+"#, options: .regularExpression) {
             text.removeSubrange(range)
         }
         text = text
@@ -278,10 +431,22 @@ public enum OutlineResolver {
 
     // MARK: - 保守修复
 
+    /// 按归一化标题保留首次出现（正文位置更早、更适合做章节边界）。
+    private static func deduplicate(_ nodes: [OutlineNode]) -> [OutlineNode] {
+        var seen = Set<String>()
+        return nodes.filter { node in
+            let key = normalize(node.title)
+            guard !key.isEmpty else { return false }
+            return seen.insert(key).inserted
+        }
+    }
+
     private static func repairTitles(_ nodes: [OutlineNode],
                                      markdown: String) -> (nodes: [OutlineNode], repaired: Bool) {
         var repaired = false
         let result = nodes.map { node -> OutlineNode in
+            // 噪声条目直接交给上层剔除，不用下一行正文替换成新的伪标题。
+            guard !DocumentOutline.isNoiseTitle(node.title) else { return node }
             guard isBadTitle(node.title) else { return node }
             let derived = firstPlausibleLine(after: node, markdown: markdown)
             var title = node.title.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -297,7 +462,7 @@ public enum OutlineResolver {
             if title.count > 80 { title = String(title.prefix(80)) }
             if title != node.title { repaired = true }
             return OutlineNode(level: node.level, title: title,
-                               start: node.start, end: node.end)
+                               start: node.start, end: node.end, page: node.page)
         }
         return (result, repaired)
     }
@@ -321,7 +486,7 @@ public enum OutlineResolver {
             }
             guard !line.isEmpty, line.count >= 2, line.count <= 60,
                   !line.contains("|"), !line.hasPrefix("http"),
-                  !isBadTitle(line) else { continue }
+                  !isBadTitle(line), !DocumentOutline.isNoiseTitle(line) else { continue }
             return line
         }
         return ""
@@ -333,7 +498,9 @@ public enum OutlineResolver {
         if DocumentOutline.isPageHeaderLine(trimmed) { return true }
         if DocumentOutline.isBareNumberTitle(trimmed) { return true }
         if DocumentOutline.looksLikeDateProse(trimmed) { return true }
-        if DocumentOutline.hasSentencePunctuation(trimmed) { return true }
+        // 目录标题常是问句（「序言：为什么街道地址很重要？」），
+        // 只把陈述句/分号视为正文，避免把合法目录条目算成噪声或强行改写。
+        if DocumentOutline.hasProsePunctuation(trimmed) { return true }
         return isDanglingMarker(trimmed)
     }
 
@@ -386,7 +553,11 @@ public enum OutlineResolver {
     }
 
     private static func encodeChapters(_ nodes: [OutlineNode]) -> String {
-        let array = nodes.map { ["level": $0.level, "title": $0.title] }
+        let array: [[String: Any]] = nodes.map { node in
+            var item: [String: Any] = ["level": node.level, "title": node.title]
+            if let page = node.page { item["page"] = page }
+            return item
+        }
         guard let data = try? JSONSerialization.data(withJSONObject: array, options: []),
               let text = String(data: data, encoding: .utf8) else { return "[]" }
         return text

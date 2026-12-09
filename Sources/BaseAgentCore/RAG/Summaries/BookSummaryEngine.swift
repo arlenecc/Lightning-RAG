@@ -243,11 +243,14 @@ public final class BookSummaryEngine: @unchecked Sendable {
     public func resolve(_ document: DocumentRecord, markdown: String) -> ResolvedBookOutline {
         let parsedOutline = OutlineResolver.outlineText(fromChaptersJSON: document.chapters)
             ?? Self.outlineFromDigest(document.digest)
+        // 入库时 chapters 已带层级/页码；摘要阶段必须把同一份目录树传下去，
+        // 否则会从解析后的 Markdown 重新择优，得到与入库不同的章节切分。
         let resolved = OutlineResolver.resolve(
             markdown: markdown,
             parsedOutline: parsedOutline,
             docName: document.docName,
-            preferParser: OutlineResolver.prefersParserOutline(for: document.docName))
+            preferParser: OutlineResolver.prefersParserOutline(for: document.docName),
+            tocEntries: OutlineResolver.tocEntries(fromChaptersJSON: document.chapters))
         // 无标题纯正文（旧版 Word 未识别到任何标题样式）本来没有章节可用，
         // 但正文仍是完整可摘要的内容：合成一个「全文」章节，让逐章与全书
         // 摘要流程都能继续，而不是直接标记完成并跳过全书摘要。
@@ -261,7 +264,7 @@ public final class BookSummaryEngine: @unchecked Sendable {
         return ResolvedBookOutline(
             nodes: resolved.nodes, sections: [section], source: resolved.source,
             digest: resolved.digest, chaptersJSON: resolved.chaptersJSON,
-            hadRepairs: resolved.hadRepairs)
+            hadRepairs: resolved.hadRepairs, quality: resolved.quality)
     }
 
     /// `documents.digest` 首行固定为「# 目录」，其余是入库时择优的目录。

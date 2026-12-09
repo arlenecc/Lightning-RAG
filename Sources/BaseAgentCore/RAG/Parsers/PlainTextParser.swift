@@ -135,38 +135,132 @@ public final class PlainTextParser: DocumentParser {
             let body = raw.trimmingCharacters(in: .newlines)
             text = "```json\n\(body)\n```"
         } else if ext != "md" && ext != "markdown" {
+            // RST / LaTeX 有明确的标题语法，先按语法还原，避免落到
+            // 「正文短行启发式」把条款行当成章节。
+            if let structured = Self.structuredHeadings(raw, ext: ext) {
+                text = structured.text
+                var parsed = ParsedDocument(
+                    text: text, source: url.lastPathComponent,
+                    outline: MarkdownOutline.build(structured.entries),
+                    metadata: ["engine": "text", "format": ext,
+                               "structure_restored": "syntax"],
+                    tocEntries: TableOfContents.entries(from: structured.entries))
+                parsed = finish(parsed, options: options,
+                                profile: DocumentProfile.defaultProfile(for: url))
+                return parsed
+            }
             // 非Markdown 纯文本：尝试启发式还原标题结构（目录块、编号、
             // 格式对比），转换成 Markdown。无把握时保持原文。
             if let restored = PlainTextStructure.restore(raw) {
                 text = restored.markdown
                 let outline = MarkdownOutline.build(restored.entries)
-                var parsed = ParsedDocument(text: text,
-                                            source: url.lastPathComponent,
-                                            outline: outline,
-                                            metadata: ["engine": "text", "format": ext,
-                                                       "structure_restored": "true",
-                                                       "toc_lines_removed":
-                                                        String(restored.tocLinesRemoved)])
+                var parsed = ParsedDocument(
+                    text: text,
+                    source: url.lastPathComponent,
+                    outline: outline,
+                    metadata: ["engine": "text", "format": ext,
+                               "structure_restored": "true",
+                               "toc_lines_removed":
+                                String(restored.tocLinesRemoved)],
+                    tocEntries: TableOfContents.entries(from: restored.entries))
                 parsed = finish(parsed, options: options,
                                 profile: DocumentProfile.defaultProfile(for: url))
                 return parsed
             }
         }
 
-        let outline = (ext == "md" || ext == "markdown")
-            ? MarkdownOutline.build(MarkdownOutline.scan(raw))
-            : ""
+        let scanEntries = (ext == "md" || ext == "markdown")
+            ? MarkdownOutline.scan(raw) : []
+        let outline = MarkdownOutline.build(scanEntries)
 
-        var parsed = ParsedDocument(text: text,
-                                    source: url.lastPathComponent,
-                                    outline: outline,
-                                    metadata: ["engine": "text", "format": ext])
+        var parsed = ParsedDocument(
+            text: text,
+            source: url.lastPathComponent,
+            outline: outline,
+            metadata: ["engine": "text", "format": ext],
+            tocEntries: TableOfContents.entries(from: scanEntries))
         // JSON 保留原始结构，避免清洗破坏字符串内容。
         if ext != "json" && ext != "jsonl" {
             parsed = finish(parsed, options: options,
                             profile: DocumentProfile.defaultProfile(for: url))
         }
         return parsed
+    }
+
+    // MARK: - 结构化纯文本标题语法
+
+    /// RST 的「标题 + 下划线」与 LaTeX 的 `\section{...}`，转成 Markdown `#`
+    /// 并产出目录条目；识别不到就返回 nil，交回启发式还原。
+    static func structuredHeadings(_ raw: String, ext: String)
+        -> (text: String, entries: [OutlineEntry])? {
+        switch ext {
+        case "rst": return rstHeadings(raw)
+        case "tex", "latex": return latexHeadings(raw)
+        default: return nil
+        }
+    }
+
+    private static func rstHeadings(_ raw: String)
+        -> (text: String, entries: [OutlineEntry])? {
+        let levelByChar: [Character: Int] = [
+            "=": 1, "-": 2, "~": 3, "^": 4, "\"": 5, "'": 6,
+        ]
+        let lines = raw.components(separatedBy: "\n")
+        var output: [String] = []
+        var entries: [OutlineEntry] = []
+        var index = 0
+        while index < lines.count {
+            let line = lines[index].trimmingCharacters(in: .whitespacesAndNewlines)
+            if !line.isEmpty, index + 1 < lines.count {
+                let underline = lines[index + 1]
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if underline.count >= 3, let char = underline.first,
+                   underline.allSatisfy({ $0 == char }),
+                   let level = levelByChar[char] {
+                    output.append(String(repeating: "#", count: level) + " " + line)
+                    entries.append(OutlineEntry(level: level, title: line))
+                    index += 2
+                    continue
+                }
+            }
+            output.append(lines[index])
+            index += 1
+        }
+        return entries.isEmpty ? nil : (output.joined(separator: "\n"), entries)
+    }
+
+    private static func latexHeadings(_ raw: String)
+        -> (text: String, entries: [OutlineEntry])? {
+        guard let regex = try? NSRegularExpression(
+            pattern: #"^[ \t]*\\(part|chapter|section|subsection|subsubsection|paragraph)\*?\{([^}]*)\}[ \t]*$"#,
+            options: [.anchorsMatchLines, .caseInsensitive]) else { return nil }
+        let levels: [String: Int] = [
+            "part": 1, "chapter": 1, "section": 2,
+            "subsection": 3, "subsubsection": 4, "paragraph": 5,
+        ]
+        var output: [String] = []
+        var entries: [OutlineEntry] = []
+        for rawLine in raw.components(separatedBy: "\n") {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            let ns = rawLine as NSString
+            if !trimmed.hasPrefix("%"),
+               let match = regex.firstMatch(
+                in: rawLine, options: [],
+                range: NSRange(location: 0, length: ns.length)),
+               match.numberOfRanges >= 3 {
+                let kind = ns.substring(with: match.range(at: 1)).lowercased()
+                let title = ns.substring(with: match.range(at: 2))
+                    .trimmingCharacters(in: .whitespaces)
+                let level = levels[kind] ?? 2
+                if !title.isEmpty {
+                    output.append(String(repeating: "#", count: level) + " " + title)
+                    entries.append(OutlineEntry(level: level, title: title))
+                    continue
+                }
+            }
+            output.append(rawLine)
+        }
+        return entries.isEmpty ? nil : (output.joined(separator: "\n"), entries)
     }
 }
 

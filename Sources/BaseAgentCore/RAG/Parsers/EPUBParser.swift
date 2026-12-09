@@ -258,7 +258,7 @@ public final class EPUBParser: DocumentParser {
         }
     }
 
-    private struct NavigationEntry {
+    struct NavigationEntry {
         let title: String
         let path: String
         let level: Int
@@ -266,6 +266,19 @@ public final class EPUBParser: DocumentParser {
 
     /// 单个 spine 条目的解析结果。OCR 延后到第二阶段执行，
     /// 这里保留文字层、图片列表与预分配的起始页号。
+    /// NCX/nav 是否应压过正文 headings：条目更多，或带真实层级且数量不过于悬殊。
+    /// 抽成纯函数便于对「正文标题更多但层级丢失」的场景做回归。
+    static func prefersNavigationOutline(headingsCount: Int,
+                                         navigation: [NavigationEntry]) -> Bool {
+        guard !navigation.isEmpty else { return false }
+        if headingsCount < navigation.count { return true }
+        // NCX/nav 是书籍自带目录，带真实层级时就是权威目录；正文 h 标签
+        // 常混进封面/版权/目录页等排版标题（实测 21 条 NCX vs 64 条正文
+        // headings），不能再按数量比把它覆盖掉。
+        let hasHierarchy = Set(navigation.map(\.level)).count >= 2
+        return hasHierarchy && navigation.count >= 3
+    }
+
     private struct ChapterPlan {
         let index: Int
         let path: String
@@ -556,11 +569,34 @@ public final class EPUBParser: DocumentParser {
 
         // 大纲取条目多的一方：正文 headings 反映实际排版结构（含伪标题识别），
         // 但很多书只有 NCX/nav 目录才完整；反之纯排版书 headings 更细。
-        var outline = MarkdownOutline.build(headings)
-        if headings.count < navigation.count {
-            outline = MarkdownOutline.build(navigation.map {
+        // 例外：NCX/nav 带真实层级时优先保留层级——否则「正文 h 标签更多」
+        // 会把 1/2/3 级的目录压平成清一色 level 2（实测 6 本 EPUB 里
+        // 2 本正文 h 标题数 > NCX 条目数）。层级优势需要条目数不过于悬殊。
+        var outlineEntries = headings
+        if Self.prefersNavigationOutline(
+            headingsCount: headings.count, navigation: navigation) {
+            outlineEntries = navigation.map {
                 OutlineEntry(level: $0.level, title: $0.title)
-            })
+            }
+        }
+        var outline = MarkdownOutline.build(outlineEntries)
+        var tocEntries = TableOfContents.entries(from: outlineEntries)
+        var bodyText = chapters.joined(separator: "\n\n")
+        var printedTOCCount = 0
+        // 扫描版且没有 NCX/nav 时，正文没有可用标题；从 OCR 文本里
+        // 解析印刷目录页（带 <!-- page N --> 标记），否则整书目录为空。
+        if navigation.isEmpty, scannedChapters > 0 {
+            let printedTOC = TableOfContents.parse(bodyText)
+            if !printedTOC.entries.isEmpty {
+                var lines = bodyText.components(separatedBy: "\n")
+                for index in printedTOC.tocLineIndices where index < lines.count {
+                    lines[index] = ""
+                }
+                bodyText = lines.joined(separator: "\n")
+                tocEntries = printedTOC.entries
+                outline = TableOfContents.outlineText(printedTOC.entries)
+                printedTOCCount = printedTOC.entries.count
+            }
         }
 
         var metadata: [String: String] = [
@@ -578,11 +614,16 @@ public final class EPUBParser: DocumentParser {
             metadata["recovered_chapters"] = String(spine.recovered)
         }
         if !title.isEmpty { metadata["title"] = title }
+        if printedTOCCount > 0 {
+            metadata["toc_source"] = "ocr-toc-page"
+            metadata["toc_entries"] = String(printedTOCCount)
+        }
 
-        var parsed = ParsedDocument(text: chapters.joined(separator: "\n\n"),
+        var parsed = ParsedDocument(text: bodyText,
                                     source: url.lastPathComponent,
                                     outline: outline,
-                                    metadata: metadata)
+                                    metadata: metadata,
+                                    tocEntries: tocEntries)
         parsed = finish(parsed, options: options, profile: .structured)
         return parsed
     }

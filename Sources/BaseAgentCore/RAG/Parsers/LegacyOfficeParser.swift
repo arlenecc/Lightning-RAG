@@ -87,10 +87,12 @@ public final class LegacyOfficeParser: DocumentParser, VLMBackedParser {
         if !imageText.isEmpty {
             text += "\n\n## 嵌入图片内容\n\n" + imageText.joined(separator: "\n\n")
         }
-        var parsed = ParsedDocument(text: text,
-                                    source: url.lastPathComponent,
-                                    outline: MarkdownOutline.build(result.outline),
-                                    metadata: metadata)
+        var parsed = ParsedDocument(
+            text: text,
+            source: url.lastPathComponent,
+            outline: MarkdownOutline.build(result.outline),
+            metadata: metadata,
+            tocEntries: TableOfContents.entries(from: result.outline))
         parsed = finish(parsed, options: options, profile: .structured)
         if Task.isCancelled { throw AgentError.cancelled }
         progress?(.message("旧版 \(formatName(ext)) 文档解析完成"))

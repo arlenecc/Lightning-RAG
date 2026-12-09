@@ -529,3 +529,46 @@ public final class RagIngestTool: AgentTool {
         return .ok(lines.joined(separator: "\n"))
     }
 }
+
+// MARK: - rag_rebuild_outline
+
+/// 只重建一份文档的章节目录：不重解析/OCR 正文，不重建切片与向量。
+public final class RagRebuildOutlineTool: AgentTool {
+    public let name = "rag_rebuild_outline"
+    public let description = "重建指定文档的章节目录（book_name）。只改 digest/chapters，不动正文、切片与摘要。"
+    public let capabilities = ToolCapabilities(
+        sideEffects: [.workspaceWrite], idempotent: true, sharesModel: false)
+    public let parameters: JSONValue = .object([
+        "type": .string("object"),
+        "properties": .object([
+            "book_name": .object([
+                "type": .string("string"),
+                "description": .string("文档名（可用 rag_tools(op=\"status\") 查看）"),
+            ]),
+        ]),
+        "required": .array([.string("book_name")]),
+    ])
+
+    private let engine: RAGEngine
+
+    public init(config: AgentConfig, callbacks: AgentCallbacks? = nil,
+                registry: ToolRegistry? = nil, engine: RAGEngine) {
+        self.engine = engine
+    }
+
+    public func run(_ args: [String: JSONValue]) async throws -> ToolResult {
+        let name = args["book_name"]?.stringValue
+            ?? args["source"]?.stringValue ?? ""
+        guard !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return .fail("缺少 book_name", kind: .permanent)
+        }
+        do {
+            guard let summary = try engine.rebuildDocumentOutline(docName: name) else {
+                return .fail("未找到文档或缓存正文：\(name)", kind: .permanent)
+            }
+            return .ok(summary)
+        } catch {
+            return .fail("目录重建失败：\(error.localizedDescription)", kind: .retryable)
+        }
+    }
+}

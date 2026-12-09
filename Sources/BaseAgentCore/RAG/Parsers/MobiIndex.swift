@@ -384,10 +384,19 @@ public enum MobiIndexParser {
                                          encoding: index.encoding),
                   !title.isEmpty else { continue }
             let position = Int(entry.tags[1]?.first ?? 0)
-            let level = Int(entry.tags[4]?.first ?? 1)
+            let level = normalizedLevel(entry.tags[4]?.first)
             items.append(MobiTOCItem(title: title, level: level, position: position))
         }
         return items
+    }
+
+    /// libmobi 的 `INDX_TAG_NCX_LEVEL`（tag 4）是 **0-based**：顶层 = 0，
+    /// 子层 = 1、2…（`opf.c` 的 `mobi_write_ncx_level(writer, ncx, 0, …)`
+    /// 从 0 开始递归）。项目里 `OutlineEntry` / `TOCEntry` 统一 1-based，
+    /// 且 `OutlineResolver.flatten` 以「2 空格 = 1 级」还原层级，
+    /// 因此在这里统一 +1；缺 tag 时按顶层处理。
+    static func normalizedLevel(_ raw: UInt32?) -> Int {
+        max(1, min(6, Int(raw ?? 0) + 1))
     }
 
     /// orth 词条 + infl 变形规则（V2）；返回「词: 形式1,形式2」字符串。
