@@ -280,9 +280,12 @@ final class MemoryLayeringTests: XCTestCase {
         let full = agent.systemPrompt()
         let chars = full.count
         let tokens = TokenEstimator.estimate(full)
+        // kernelMaxContextTokens 默认 0 = 自动跟随模型窗口；
+        // 断言必须针对实际生效预算，而不是原始配置值。
+        let budget = config.effectiveKernelContextTokens
         print("[memory-layering] system chars=\(chars) estimatedTokens=\(tokens) "
-            + "budget=\(config.kernelMaxContextTokens) "
-            + "reserve=\(ContextBudget(total: config.kernelMaxContextTokens).quota.reserve)")
+            + "budget=\(budget) "
+            + "reserve=\(ContextBudget(total: budget).quota.reserve)")
         // 分段量化，便于评估精简收益。
         for (name, text) in [("BASE", BASE_SYSTEM_PROMPT),
                              ("L0-SOP", MEMORY_MANAGEMENT_SOP),
@@ -296,7 +299,7 @@ final class MemoryLayeringTests: XCTestCase {
             agent.dispatcher.schemas().map { $0.jsonString() }.joined(separator: "\n"))
         print("[memory-layering]   TOOLS-SCHEMA: tokens=\(schemaTokens) "
             + "warmupPrefix≈\(tokens + schemaTokens)")
-        XCTAssertLessThan(tokens, config.kernelMaxContextTokens,
+        XCTAssertLessThan(tokens, budget,
                           "常驻 SOP+L1 已超过整个上下文预算，必须缩短或调大预算")
     }
 

@@ -20,9 +20,9 @@ final class KnowledgeAnswerRoutingTests: XCTestCase {
             .deletingLastPathComponent()
         let source = try String(contentsOf: root
             .appendingPathComponent("Sources/BaseAgentCore/Agent/SystemPrompt.swift"), encoding: .utf8)
-        XCTAssertTrue(source.contains("分区清单"), "应有清单问句规则")
-        XCTAssertTrue(source.contains("拿分区与文档清单"), "应明确 status 拿清单")
-        XCTAssertTrue(source.contains("不要对这种清单问题用 `op=\"search\"`"), "应禁止清单用 search")
+        XCTAssertTrue(source.contains("罗列/清点已索引文档"), "应有清单问句规则")
+        XCTAssertTrue(source.contains("返回每个分区的名字和全部文档名"), "应明确 status 拿清单")
+        XCTAssertTrue(source.contains("绝不能用 `op=\"search\"`"), "应禁止清单用 search")
         XCTAssertTrue(source.contains("问具体书/文档的内容"), "应区分内容问句")
     }
 

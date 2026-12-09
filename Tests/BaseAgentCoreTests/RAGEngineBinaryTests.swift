@@ -84,11 +84,25 @@ final class RAGEngineBinaryTests: XCTestCase {
                   embedding: embedding, reranker: nil)
     }
 
+    /// ingest 现在只同步写文本，向量与二值签名由后台回填服务补齐（v1.4.0 起）。
+    /// 断言签名覆盖前必须 kick 并等待回填完成，否则只能看到部分行。
+    private func waitForBackfill(_ engine: RAGEngine,
+                                 timeout: TimeInterval = 30) async {
+        engine.kickBackfill()
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if engine.vectorCompleteness().complete { return }
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTFail("向量回填超时：\(engine.vectorCompleteness())")
+    }
+
     func testIngestWritesBinarySignaturesAndStatusReady() async throws {
         try writeDocs(2)
         let engine = makeEngine(makeConfig(), embedding: SigningEmbedding())
         let stats = await engine.ingest()
         XCTAssertGreaterThan(stats.chunks, 0)
+        await waitForBackfill(engine)
 
         let status = engine.status(sourceLimit: 0, maxAge: 0)
         XCTAssertEqual(status["binary_coarse"]?.stringValue, "ready")
@@ -112,6 +126,7 @@ final class RAGEngineBinaryTests: XCTestCase {
         try writeDocs(2)
         let engine = makeEngine(makeConfig(), embedding: SigningEmbedding())
         _ = await engine.ingest()
+        await waitForBackfill(engine)
         let hits = try await engine.search(query: "apple fruit turbine", topK: 3)
         XCTAssertFalse(hits.isEmpty)
         XCTAssertTrue(hits.contains { $0.binaryScore != nil },
@@ -125,6 +140,7 @@ final class RAGEngineBinaryTests: XCTestCase {
         let config = makeConfig { $0.ragBinaryCoarseEnabled = false }
         let engine = makeEngine(config, embedding: SigningEmbedding())
         _ = await engine.ingest()
+        await waitForBackfill(engine)
 
         let status = engine.status(sourceLimit: 0, maxAge: 0)
         XCTAssertEqual(status["binary_coarse"]?.stringValue, "off")
@@ -160,6 +176,7 @@ final class RAGEngineBinaryTests: XCTestCase {
         let config = makeConfig { $0.ragVectorElementType = .bin }
         let engine = makeEngine(config, embedding: SigningEmbedding())
         _ = await engine.ingest()
+        await waitForBackfill(engine)
 
         let status = engine.status(sourceLimit: 0, maxAge: 0)
         XCTAssertEqual(status["binary_coarse"]?.stringValue, "bypassed_bin")

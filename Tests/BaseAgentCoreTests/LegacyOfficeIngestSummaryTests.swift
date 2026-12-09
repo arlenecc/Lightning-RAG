@@ -80,6 +80,9 @@ final class LegacyOfficeIngestSummaryTests: XCTestCase {
         config.ragRerankEnabled = false
         config.ragChunkSize = 60
         config.ragChunkOverlap = 10
+        // 本组用例验证「入库后交给辅助模型逐章摘要 → 全书摘要」链路；
+        // 默认的 coreSentences 会在入库时直接填充摘要，必须显式走 auxModel。
+        config.bookSummaryMode = .auxModel
         self.config = config
     }
 

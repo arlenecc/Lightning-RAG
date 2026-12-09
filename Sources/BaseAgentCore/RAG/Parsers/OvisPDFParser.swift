@@ -269,14 +269,16 @@ public final class OvisPDFParser: DocumentParser, VLMBackedParser {
                             "PDF 第 \(outcome.index + 1) 页渲染失败，已跳过")
                     }
                     pageTexts[outcome.index] = ""
-                } else if let text = outcome.text {
-                    pageTexts[outcome.index] = text
-                    visionPages += 1
                 } else if outcome.needsVLM {
+                    // 低置信页即使保留了少量 Vision 文本也必须走 Ovis 兜底；
+                    // 若先命中 text 分支会把这类页当成 Vision 成功，回退永不触发。
                     needsVLMCount += 1
                     // 先写入 Vision 抓到的少量文本；Ovis 成功时会覆盖。
                     pageTexts[outcome.index] = outcome.text ?? ""
                     ovisFallback.append(outcome.index)
+                } else if let text = outcome.text {
+                    pageTexts[outcome.index] = text
+                    visionPages += 1
                 } else {
                     pageTexts[outcome.index] = ""
                 }
