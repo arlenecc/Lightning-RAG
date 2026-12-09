@@ -9,6 +9,12 @@ import XCTest
 /// 若正常轮次也全量重建，即用户感知的「每轮都卡顿」。
 final class KVReuseFlowTests: XCTestCase {
 
+    /// 真实 MLX 模型 + 本机 GPU 性能阈值，默认回归跳过；
+    /// 需要验证跨轮 KV 复用时设置 RUN_REAL_MODEL_TESTS=1 显式运行。
+    override func setUpWithError() throws {
+        try skipUnlessRealModelsEnabled()
+    }
+
     // MARK: - 日志捕获
 
     private final class LogCollector: @unchecked Sendable {

@@ -152,7 +152,8 @@ def layer2(root):
                   "检查定向探针质量。")
         else:
             print("  ✓ holdout 与 seen 表现接近，未见明显过拟合。")
-    constant = [pid for pid, (n, p, _) in per_probe.items() if n >= 3 and p in (0, n)]
+    constant = [pid for pid, (n, p, _, _) in per_probe.items()
+                if n >= 3 and p in (0, n)]
     if constant:
         print(f"  ⚠ 需校准（恒过/恒挂，判别力为 0）：{', '.join(sorted(constant))}")
 

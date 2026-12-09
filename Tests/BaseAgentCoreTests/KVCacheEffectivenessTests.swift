@@ -10,6 +10,12 @@ import XCTest
 /// 每个用例输出各轮 prefill 耗时与 cached/delta token，用于人工核对效果。
 final class KVCacheEffectivenessTests: XCTestCase {
 
+    /// 真实 MLX 模型 + 本机 GPU 性能阈值，默认回归跳过；
+    /// 需要验证 KV 复用效果时设置 RUN_REAL_MODEL_TESTS=1 显式运行。
+    override func setUpWithError() throws {
+        try skipUnlessRealModelsEnabled()
+    }
+
     // MARK: - 日志捕获
 
     private final class LogCollector: @unchecked Sendable {
