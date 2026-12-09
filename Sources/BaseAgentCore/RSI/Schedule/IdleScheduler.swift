@@ -43,9 +43,24 @@ public final class IdleScheduler: Sendable {
         }
     }
 
+    /// 生产调度状态文件。测试进程使用默认路径时必须跳过落盘，
+    /// 否则定向测试会把 lastCycleEnd 写成当前时间，导致 App 侧误判 60 分钟冷却。
+    public static var defaultStateFile: URL {
+        RSIWorkspace.directory("ledger").appendingPathComponent("scheduler_state.json")
+    }
+
+    private static var isTestProcess: Bool {
+        let env = ProcessInfo.processInfo.environment
+        let processName = ProcessInfo.processInfo.processName.lowercased()
+        return env["XCTestConfigurationFilePath"] != nil
+            || env["XCTestBundlePath"] != nil
+            || NSClassFromString("XCTestCase") != nil
+            || processName.contains("xctest")
+            || Bundle.main.bundlePath.hasSuffix(".xctest")
+    }
+
     public init(triggerIdleMinutes: Int, minCycleIntervalMinutes: Int,
-                stateFile: URL = RSIWorkspace.directory("ledger")
-                    .appendingPathComponent("scheduler_state.json")) {
+                stateFile: URL = IdleScheduler.defaultStateFile) {
         self.triggerIdleMinutes = triggerIdleMinutes
         self.minCycleIntervalMinutes = minCycleIntervalMinutes
         let loaded = Self.loadState(from: stateFile)
@@ -102,8 +117,10 @@ public final class IdleScheduler: Sendable {
     }
 
     /// 落盘时间戳（编排器在周期结束/检查点时调用）。
-    public func persist(to url: URL = RSIWorkspace.directory("ledger")
-                            .appendingPathComponent("scheduler_state.json")) {
+    public func persist(to url: URL = IdleScheduler.defaultStateFile) {
+        // XCTest 进程 + 默认生产路径 ⇒ 不写用户真实调度状态。
+        // 显式传入临时路径的持久化测试不受影响。
+        guard !Self.isTestProcess || url != Self.defaultStateFile else { return }
         let (interaction, end) = state.read()
         let persisted = Persisted(lastInteraction: interaction, lastCycleEnd: end)
         guard let data = try? JSONEncoder().encode(persisted) else { return }
