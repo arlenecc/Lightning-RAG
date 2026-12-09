@@ -47,25 +47,16 @@ func ragToolOK(_ text: String, metrics: [String: Double] = [:]) -> ToolResult {
 public final class RagSearchTool: AgentTool {
     public let name = "rag_search"
     public let description = "从本地知识库（RAG）检索与 query 相关的内容，可限定来源文件。query 请使用用户原始措辞，不要翻译或音译。默认检索与极速检索模式会先判定切片与问句的相关性，只把相关切片以「问句相关句 + 核心代表句」压缩进上下文，不相关切片会被过滤；其它检索模式只返回最相关的 1 条切片全文。如判定结果不足以回答，请换措辞再次检索。来源/章节只是索引标识、不是磁盘文件路径，无需再找原文件。此说明只针对知识库文档，不影响 web_scan / file_tools / shell_run 等其它工具。"
-    public let parameters: JSONValue = .object([
-        "type": .string("object"),
-        "properties": .object([
-            "query": .object([
-                "type": .string("string"),
-                "description": .string("检索问题或关键词"),
-            ]),
-            "source": .object([
-                "type": .string("string"),
-                "description": .string("只检索指定来源文件（可选，支持文件名子串）"),
-            ]),
-            "top_k": .object([
-                "type": .string("integer"),
-                "description": .string("召回候选切片数（决定展示给用户的气泡数量），"
-                    + "默认 3，范围 1-10；开启重排序时由设置里的 TopN 决定"),
-            ]),
-        ]),
-        "required": .array([.string("query")]),
-    ])
+    public let parameters: JSONValue = ToolSupport.objectSchema(
+        properties: [
+            "query": ToolSupport.stringProperty("检索问题或关键词"),
+            "source": ToolSupport.stringProperty("只检索指定来源文件（可选，支持文件名子串）"),
+            "top_k": ToolSupport.integerProperty(
+                "召回候选切片数（决定展示给用户的气泡数量），"
+                    + "默认 3，范围 1-10；开启重排序时由设置里的 TopN 决定",
+                minimum: 1, maximum: 10),
+        ],
+        required: ["query"], additionalProperties: false)
 
     private let engine: RAGEngine
     /// 多分区联合检索处理器：非空时优先使用它（多分区挂载），否则退回单 engine。
@@ -89,7 +80,7 @@ public final class RagSearchTool: AgentTool {
 
     public func run(_ args: [String: JSONValue]) async throws -> ToolResult {
         let query = args.trimmedString("query")
-        guard !query.isEmpty else { return .fail("缺少参数: query") }
+        guard !query.isEmpty else { return .fail("缺少参数: query", kind: .permanent) }
         let topK = args.boundedInt("top_k", default: 3, range: 1...10)
         let source = args.trimmedString("source")
         do {
@@ -119,7 +110,8 @@ public final class RagSearchTool: AgentTool {
                    "rag_relevance_confirmed": confirmed]
             return ragToolOK(outcome.context, metrics: metrics)
         } catch {
-            return .fail("知识库检索失败: \(error.localizedDescription)")
+            return .fail("知识库检索失败: \(error.localizedDescription)",
+                         kind: ToolSupport.errorKind(for: error))
         }
     }
 }
@@ -161,7 +153,8 @@ public final class RagOutlineTool: AgentTool {
         // 完全交给 rag_tools(op="status")，避免模型把两个 op 的职责混起来。
         guard !name.isEmpty else {
             return .fail("缺少必填参数 book_name：请提供要概览的具体文档名；"
-                + "若只是想列出/清点已索引文档，请改用 rag_tools(op=\"status\")。")
+                + "若只是想列出/清点已索引文档，请改用 rag_tools(op=\"status\")。",
+                         kind: .permanent)
         }
 
         // 多分区惰性查找：先查默认库，命中即返回，不再对其它分区做
@@ -205,7 +198,7 @@ public final class RagOutlineTool: AgentTool {
         // outline 直到轮次耗尽。明确指向 status，一次就能自纠。
         return .fail("未找到文档: \(name)。若你想列出/清点已索引文档（含分区名如「\(name)」），"
             + "请改用 rag_tools(op=\"status\")，它返回每个分区的文档名清单；"
-            + "本工具只接具体文档名看单本大纲。")
+            + "本工具只接具体文档名看单本大纲。", kind: .permanent)
     }
 
     // MARK: - 输出
@@ -483,6 +476,8 @@ public final class RagStatusTool: AgentTool {
 public final class RagIngestTool: AgentTool {
     public let name = "rag_ingest"
     public let description = "把知识库目录中的文档构建/更新到 RAG 索引。增量处理，force=true 时强制重处理全部文件。"
+    public let capabilities = ToolCapabilities(
+        sideEffects: [.workspaceWrite, .modelState], idempotent: false, sharesModel: true)
     public let parameters: JSONValue = .object([
         "type": .string("object"),
         "properties": .object([
@@ -507,12 +502,13 @@ public final class RagIngestTool: AgentTool {
         let force = args["force"]?.boolValue ?? false
         let stats = await engine.ingest(force: force)
 
+        if stats.cancelled {
+            return .fail("RAG 同步已取消。\(stats.summary)", kind: .needsUser)
+        }
         if stats.processed == 0, stats.skipped == 0, stats.chunks == 0,
            !stats.errors.isEmpty {
-            return .fail(stats.errors.joined(separator: "\n"))
-        }
-        if stats.cancelled {
-            return .fail("RAG 同步已取消。\(stats.summary)")
+            let text = stats.errors.joined(separator: "\n")
+            return .fail(text, kind: ToolSupport.errorKind(for: ToolError.message(text)))
         }
 
         var lines: [String] = ["知识库索引完成:"]

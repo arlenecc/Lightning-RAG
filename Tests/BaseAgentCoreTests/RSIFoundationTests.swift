@@ -57,10 +57,13 @@ final class RSIFoundationTests: XCTestCase {
     func testAgentConfigRSIEnabledPersists() throws {
         var cfg = AgentConfig()
         cfg.rsiEnabled = true
+        cfg.rsiCanaryStage = 2
         let path = root.appendingPathComponent("config.json").path
         try cfg.save(path)
         XCTAssertTrue(AgentConfig.load(path).rsiEnabled,
                       "rsiEnabled=true 必须往返保存/加载")
+        XCTAssertEqual(AgentConfig.load(path).rsiCanaryStage, 2,
+                       "rsi_canary_stage 必须往返保存/加载")
 
         // 旧配置文件缺键：默认关闭，不崩溃。
         let legacy = root.appendingPathComponent("legacy.json")
@@ -355,5 +358,57 @@ final class RSIFoundationTests: XCTestCase {
             atPath: box.appendingPathComponent("output").path))
         RSIWorkspace.discardSandbox(box)
         XCTAssertFalse(FileManager.default.fileExists(atPath: box.path))
+    }
+
+    // MARK: 周期上下文预算与失败退避
+
+    func testFailureDigestJSONRespectsTotalBudget() throws {
+        let huge = String(repeating: "x", count: 5_000)
+        var trajectories: [Trajectory] = []
+        for i in 0..<40 {
+            let calls = (0..<20).map { step in
+                ToolCallRecord(ts: "2026-12-09T00:00:00Z", name: "code_run",
+                               arguments: "{\"code\":\"\(huge)\"}", success: false,
+                               output: huge, error: huge)
+            }
+            trajectories.append(Trajectory(
+                probeId: "fp-\(i)", harnessVersion: "v1", rep: 1,
+                toolCalls: calls, deliverables: [:],
+                terminalState: TerminalState(steps: calls.count, elapsedSec: 1,
+                                             exit: "completed"),
+                check: CheckResult(passed: false, score: 0)))
+        }
+
+        let text = try FailureMiner.digestJSON(trajectories, maxChars: 8_000)
+        XCTAssertLessThanOrEqual(text.count, 8_000)
+        let array = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: Data(text.utf8)) as? [[String: Any]])
+        XCTAssertFalse(array.isEmpty)
+        XCTAssertTrue(array.contains {
+            ($0["probeId"] as? String) == "__rsi_digest_truncated__"
+        })
+    }
+
+    func testRoleSessionBoundsHugePrompt() {
+        let huge = String(repeating: "x", count: 120_000)
+        let bounded = RoleSession.boundedPrompt("任务说明\n" + huge + "\n安全守则")
+        XCTAssertLessThanOrEqual(bounded.count, RoleSession.maxPromptChars)
+        XCTAssertTrue(bounded.contains("RSI prompt budget"))
+        XCTAssertTrue(bounded.hasSuffix("安全守则"))
+    }
+
+    func testCycleFailureTrackerBackoff() {
+        CycleFailureTracker.directoryOverride = root
+        defer { CycleFailureTracker.directoryOverride = nil }
+        CycleFailureTracker.reset()
+        let now = Date(timeIntervalSince1970: 1_000)
+        let first = CycleFailureTracker.recordFailure(now: now)
+        XCTAssertEqual(first.consecutiveFailures, 1)
+        XCTAssertEqual(first.cooldownUntil, 1_000 + 900)
+        let second = CycleFailureTracker.recordFailure(now: now)
+        XCTAssertEqual(second.consecutiveFailures, 2)
+        XCTAssertEqual(second.cooldownUntil, 1_000 + 1_800)
+        CycleFailureTracker.reset()
+        XCTAssertEqual(CycleFailureTracker.load().consecutiveFailures, 0)
     }
 }

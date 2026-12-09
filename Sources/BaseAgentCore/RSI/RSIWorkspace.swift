@@ -116,8 +116,14 @@ public enum RSIWorkspace {
 
     /// 清理超期沙盒（残留的异常退出沙盒）；retentionSeconds 默认 1 天。
     public static func purgeStaleSandboxes(retentionSeconds: TimeInterval = 86_400) {
+        purgeStaleSandboxes(at: sandboxes, retentionSeconds: retentionSeconds)
+    }
+
+    /// 可注入沙盒根目录的清理入口（供编排器在周期开始/结束时调用）。
+    public static func purgeStaleSandboxes(at root: URL,
+                                           retentionSeconds: TimeInterval = 86_400) {
         let fm = FileManager.default
-        guard let items = try? fm.contentsOfDirectory(at: sandboxes,
+        guard let items = try? fm.contentsOfDirectory(at: root,
                                                       includingPropertiesForKeys: [.creationDateKey]) else {
             return
         }

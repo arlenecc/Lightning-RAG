@@ -50,8 +50,24 @@ public enum ToolPolicy {
         "start_long_term_update", "update_working_checkpoint",
     ]
 
+    /// 旧签名保留：没有工具实例时仍按硬编码名单兜底。
     public static func evaluate(name: String, args: [String: JSONValue],
                                 config: AgentConfig) -> ToolPolicyDecision {
+        evaluate(name: name, capabilities: nil, args: args, config: config)
+    }
+
+    /// 主循环/子代理统一入口：优先信任工具声明的运行时能力，硬编码名单继续兜底，
+    /// 确保阶段一对 file_tools(op=patch) 的修复不会被能力声明遗漏而回退。
+    public static func evaluate(tool: AgentTool, args: [String: JSONValue],
+                                config: AgentConfig) -> ToolPolicyDecision {
+        evaluate(name: tool.name, capabilities: tool.capabilities(for: args),
+                 args: args, config: config)
+    }
+
+    private static func evaluate(name: String,
+                                 capabilities: ToolCapabilities?,
+                                 args: [String: JSONValue],
+                                 config: AgentConfig) -> ToolPolicyDecision {
         let denied = Set(config.toolDenyList
             .split(separator: ",")
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -59,13 +75,16 @@ public enum ToolPolicy {
         if denied.contains(name) {
             return .deny("工具 \(name) 已被策略禁用（tool_deny_list）")
         }
+        if config.toolReadOnlyMode, let capabilities, !capabilities.sideEffects.isEmpty {
+            return .deny("只读模式：工具 \(name) 声明了副作用，已被拒绝")
+        }
         if config.toolReadOnlyMode, writeToolNames.contains(name) {
             return .deny("只读模式：工具 \(name) 具有写副作用，已被拒绝")
         }
-        // file_tools 的写操作按 op 判定。
+        // file_tools 的写操作按 op 判定；能力声明优先，但名单兜底不可删。
         if config.toolReadOnlyMode, name == "file_tools",
            let op = args["op"]?.stringValue,
-           ["write", "modify", "delete", "move", "copy"].contains(op) {
+           ["write", "modify", "patch", "delete", "move", "copy"].contains(op) {
             return .deny("只读模式：file_tools(op=\(op)) 已被拒绝")
         }
         if config.toolHardDenyEnabled, name == "shell_run" || name == "code_run" {

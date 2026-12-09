@@ -427,19 +427,44 @@ public struct AcceptanceDecision: Codable, Sendable, Equatable {
     }
 }
 
+/// 修复预测的回验证据状态。undetermined = 本周期无对应探针证据，
+/// 不得当作「已验证」自动 keep。
+public enum BackcheckFixStatus: String, Codable, Sendable {
+    case verified
+    case unfulfilled
+    case undetermined
+}
+
 public struct BackcheckResult: Codable, Sendable, Equatable {
     public var proposalId: String
     public var predictedFixVerified: Bool
     public var predictedRegressionHit: Bool
-    /// keep / rollback。
+    /// keep / rollback / undetermined。
     public var action: String
+    /// 修复预测的证据状态（兼容旧记录时按 verified 处理）。
+    public var fixStatus: BackcheckFixStatus
 
     public init(proposalId: String, predictedFixVerified: Bool,
-                predictedRegressionHit: Bool, action: String) {
+                predictedRegressionHit: Bool, action: String,
+                fixStatus: BackcheckFixStatus = .verified) {
         self.proposalId = proposalId
         self.predictedFixVerified = predictedFixVerified
         self.predictedRegressionHit = predictedRegressionHit
         self.action = action
+        self.fixStatus = fixStatus
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case proposalId, predictedFixVerified, predictedRegressionHit, action, fixStatus
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        proposalId = try c.decode(String.self, forKey: .proposalId)
+        predictedFixVerified = try c.decode(Bool.self, forKey: .predictedFixVerified)
+        predictedRegressionHit = try c.decode(Bool.self, forKey: .predictedRegressionHit)
+        action = try c.decode(String.self, forKey: .action)
+        fixStatus = try c.decodeIfPresent(BackcheckFixStatus.self, forKey: .fixStatus) ?? .verified
     }
 }
 

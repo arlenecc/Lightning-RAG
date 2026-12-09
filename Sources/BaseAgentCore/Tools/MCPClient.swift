@@ -8,7 +8,12 @@ import MCP
 /// `MCP.MCPError` 承担，这里统一转成本类型向上抛。
 public struct MCPClientError: Error, LocalizedError, Sendable {
     public let message: String
-    public init(_ message: String) { self.message = message }
+    /// 结构化分类，供 MCPTool 转成 ToolResult.fail；nil 时由文案推断。
+    public let errorKind: ToolErrorKind?
+    public init(_ message: String, kind: ToolErrorKind? = nil) {
+        self.message = message
+        self.errorKind = kind
+    }
     public var errorDescription: String? { message }
 }
 
@@ -35,9 +40,11 @@ public final class MCPClient: @unchecked Sendable {
     public let remoteURL: URL?
     public let timeout: TimeInterval
     public let maxOutputChars: Int
+    /// tools/call 独立超时（不再硬编码 300s）；0 或负数表示不设独立超时。
+    /// 由配置注入，仍受请求级 ToolExecutionBudget 的 shouldCancel 约束。
+    public var toolCallTimeout: TimeInterval
 
     private let lock = NSRecursiveLock()
-    private let toolCallTimeout: TimeInterval = 300
 
     private var process = Process()
     private var stdinPipe = Pipe()
@@ -48,6 +55,10 @@ public final class MCPClient: @unchecked Sendable {
     private var startInProgress = false
     /// shutdown() 之后永久关闭：callTool 不允许再把它「复活」。
     private var closed = false
+    /// 每次成功握手递增；MCPTool 用它识别自动重连后的首次调用。
+    private var generationCount = 0
+    /// 自动重连后的首次调用授权（nil = 兼容旧调用方，不拦截）。
+    private var reconnectAuthorizer: (@Sendable (Int, String) async -> Bool)?
     private var serverInfo: JSONValue = .null
     private var tools: [JSONValue] = []
     /// 服务端通知 tools/list_changed 后回调最新工具清单。
@@ -56,6 +67,7 @@ public final class MCPClient: @unchecked Sendable {
     /// stdio 形态：拉起 `command` 子进程走管道。
     public init(name: String, command: String, args: [String] = [],
                 env: [String: String] = [:], timeout: TimeInterval = 30,
+                toolCallTimeout: TimeInterval = 300,
                 maxOutputChars: Int = 200_000) {
         self.name = name
         self.command = command
@@ -63,11 +75,13 @@ public final class MCPClient: @unchecked Sendable {
         self.env = env
         self.remoteURL = nil
         self.timeout = max(1, timeout)
+        self.toolCallTimeout = toolCallTimeout
         self.maxOutputChars = max(1, maxOutputChars)
     }
 
     /// HTTP 形态：直连 Streamable HTTP 端点（如本机 RAG MCP 服务）。
     public init(name: String, url: String, timeout: TimeInterval = 30,
+                toolCallTimeout: TimeInterval = 300,
                 maxOutputChars: Int = 200_000) {
         self.name = name
         self.command = ""
@@ -75,16 +89,20 @@ public final class MCPClient: @unchecked Sendable {
         self.env = [:]
         self.remoteURL = URL(string: url)
         self.timeout = max(1, timeout)
+        self.toolCallTimeout = toolCallTimeout
         self.maxOutputChars = max(1, maxOutputChars)
     }
 
     /// 按配置自动选择形态：`url` 非空走 HTTP，否则 stdio。
-    public convenience init(config: MCPServerConfig, timeout: TimeInterval = 30) {
+    public convenience init(config: MCPServerConfig, timeout: TimeInterval = 30,
+                            toolCallTimeout: TimeInterval = 300) {
         if let url = config.url, !url.isEmpty {
-            self.init(name: config.name, url: url, timeout: timeout)
+            self.init(name: config.name, url: url, timeout: timeout,
+                      toolCallTimeout: toolCallTimeout)
         } else {
             self.init(name: config.name, command: config.command,
-                      args: config.args, env: config.env, timeout: timeout)
+                      args: config.args, env: config.env, timeout: timeout,
+                      toolCallTimeout: toolCallTimeout)
         }
     }
 
@@ -97,6 +115,18 @@ public final class MCPClient: @unchecked Sendable {
     public var isRunning: Bool {
         lock.lock(); defer { lock.unlock() }
         return running
+    }
+
+    /// 成功握手次数；自动重连会递增，供工具侧识别重连边界。
+    public var connectionGeneration: Int {
+        lock.lock(); defer { lock.unlock() }
+        return generationCount
+    }
+
+    /// 生产入口通过主循环同一套确认回调授权重连后的首次调用；
+    /// 携带 `_idempotencyKey` 的调用可跳过确认（幂等键由调用方保证）。
+    public func setReconnectAuthorizer(_ handler: @escaping @Sendable (Int, String) async -> Bool) {
+        lock.lock(); reconnectAuthorizer = handler; lock.unlock()
     }
 
     public var serverInfoValue: JSONValue {
@@ -272,6 +302,7 @@ public final class MCPClient: @unchecked Sendable {
             Task { await self.handleToolsChanged() }
         }
         try await refreshTools()
+        lock.lock(); generationCount += 1; lock.unlock()
     }
 
     private func currentSDKClient() -> MCP.Client? {
@@ -355,6 +386,14 @@ public final class MCPClient: @unchecked Sendable {
 
     /// 调用服务端工具，返回文本结果；`isError=true` 时抛错。
     public func callTool(name: String, arguments: [String: JSONValue]) async throws -> String {
+        try await callTool(name: name, arguments: arguments, budget: nil)
+    }
+
+    /// 带统一请求预算的调用：超时取「MCP 配置超时」与「请求预算」中更紧的
+    /// 一个，并把 `shouldCancel` 传给等待任务（每 200ms 轮询一次），使
+    /// harness 在 wall-clock 命中时能及时退出。
+    public func callTool(name: String, arguments: [String: JSONValue],
+                         budget: ToolExecutionBudget?) async throws -> String {
         // 服务进程异常退出后自动重连一次，避免工具永久失效；
         // 但已被 shutdown() 的客户端不允许借 callTool 复活。
         if !isRunning {
@@ -368,22 +407,74 @@ public final class MCPClient: @unchecked Sendable {
             // 重连成功后刷新工具清单（服务端可能已升级）；失败不影响本次调用。
             try? await refreshTools()
             AgentLog.info("MCP[\(self.name)]: 服务已自动重连")
+            // 首次调用必须重新确认或带幂等键：底层 RPC 可能因断连产生重复副作用。
+            if !Self.hasIdempotencyKey(arguments) {
+                lock.lock()
+                let authorizer = reconnectAuthorizer
+                lock.unlock()
+                let generation = generationCount
+                if let authorizer {
+                    let approved = await authorizer(generation, name)
+                    guard approved else {
+                        throw MCPClientError(
+                            "MCP 服务 '\(name)' 已自动重连；首次调用需用户确认或提供 _idempotencyKey",
+                            kind: .needsUser)
+                    }
+                }
+            }
         }
         guard let client = currentSDKClient() else {
             throw MCPClientError("MCP 服务 '\(name)' 未启动")
         }
-        let sdkArgs = try arguments.mapValues { try $0.sdkValue }
-        let result = try await withTimeout(toolCallTimeout, "tools/call(\(name))") {
-            try await client.callTool(name: name, arguments: sdkArgs)
+        // 幂等键是本地协议字段，不转发给 MCP 服务端。
+        let sdkArgs = try arguments
+            .filter { $0.key != Self.idempotencyKey }
+            .mapValues { try $0.sdkValue }
+        let effectiveTimeout = Self.effectiveTimeout(configured: toolCallTimeout,
+                                                     budget: budget)
+        let callBudget = ToolExecutionBudget(
+            timeoutSeconds: effectiveTimeout,
+            shouldCancel: budget?.shouldCancel ?? { false },
+            operation: budget?.operation ?? "mcp.tools/call(\(name))")
+        do {
+            let result = try await withBudgetTimeout(callBudget,
+                                                     sideEffectsPossible: true) {
+                try await client.callTool(name: name, arguments: sdkArgs)
+            }
+            // 渲染时就限制长度：避免先拼出完整（可能几十 MB）的字符串再截断。
+            let text = Self.render(content: result.content, limit: maxOutputChars + 1)
+            if result.isError == true {
+                throw MCPClientError("MCP 工具 '\(name)' 返回错误: \(text)")
+            }
+            guard text.count > maxOutputChars else { return text }
+            return String(text.prefix(maxOutputChars))
+                + "\n… [MCP 工具输出超过 \(maxOutputChars) 字符，已截断]"
+        } catch let error as ToolExecutionBudgetError {
+            switch error {
+            case .timeout:
+                // 底层 RPC 可能已到达服务端并产生副作用，禁止盲目重试。
+                throw MCPClientError("\(error.localizedDescription) executedUnknown=true",
+                                     kind: .executedUnknown)
+            case .cancelled:
+                throw MCPClientError(error.localizedDescription, kind: .needsUser)
+            }
         }
-        // 渲染时就限制长度：避免先拼出完整（可能几十 MB）的字符串再截断。
-        let text = Self.render(content: result.content, limit: maxOutputChars + 1)
-        if result.isError == true {
-            throw MCPClientError("MCP 工具 '\(name)' 返回错误: \(text)")
-        }
-        guard text.count > maxOutputChars else { return text }
-        return String(text.prefix(maxOutputChars))
-            + "\n… [MCP 工具输出超过 \(maxOutputChars) 字符，已截断]"
+    }
+
+    private static let idempotencyKey = "_idempotencyKey"
+
+    private static func hasIdempotencyKey(_ arguments: [String: JSONValue]) -> Bool {
+        guard let raw = arguments[idempotencyKey]?.stringValue?
+            .trimmingCharacters(in: .whitespacesAndNewlines) else { return false }
+        return !raw.isEmpty
+    }
+
+    private static func effectiveTimeout(configured: TimeInterval,
+                                         budget: ToolExecutionBudget?) -> TimeInterval {
+        let requestTimeout = budget?.timeoutSeconds ?? 0
+        let candidates = [configured, requestTimeout].filter { $0 > 0 }
+        guard let tightest = candidates.min() else { return 0 }
+        return tightest
     }
 
     // MARK: - 超时

@@ -5,7 +5,7 @@ import Foundation
 // ① 文件级冲突检测（同一路径被多个提案编辑即拒绝，不做顺序覆盖语义）；
 // ② HarnessComponents.applyEdits 落不可变版本目录（先校验 staging 再落盘）；
 // ③ lineage 追加 accepted 节点 + 更新 components current 链接；
-// ④ 落合并记录（含合并 manifest 预测并集，供下一周期 PredictionBackchecker 回验）。
+// ④ 落合并记录（含逐提案 manifest + 并集快照，供下一周期 PredictionBackchecker 回验）。
 // dryRun 时只生成版本目录（内容寻址，天然去重），不落链接/谱系/记录。
 
 public enum MergeError: Error, CustomStringConvertible {
@@ -28,16 +28,37 @@ public final class ProposalMerger: Sendable {
         public var version: String
         public var parent: String
         public var proposalIds: [String]
-        /// 合并 manifest：各提案预测的并集（下一周期回验契约）。
+        /// 合并 manifest：各提案预测的并集（兼容旧记录/审计展示）。
         public var manifest: Manifest
+        /// 逐提案 manifest：回验必须按 proposalId 使用自己的预测，
+        /// 不能把并集复制给每个提案（否则一条提案的失败会牵连全部）。
+        public var manifestsByProposal: [String: Manifest]
 
         public init(cycle: Int, version: String, parent: String,
-                    proposalIds: [String], manifest: Manifest) {
+                    proposalIds: [String], manifest: Manifest,
+                    manifestsByProposal: [String: Manifest]? = nil) {
             self.cycle = cycle
             self.version = version
             self.parent = parent
             self.proposalIds = proposalIds
             self.manifest = manifest
+            self.manifestsByProposal = manifestsByProposal ?? [:]
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case cycle, version, parent, proposalIds, manifest, manifestsByProposal
+        }
+
+        /// 旧合并记录没有逐提案 manifest：回退到并集以保持读兼容。
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            cycle = try c.decode(Int.self, forKey: .cycle)
+            version = try c.decode(String.self, forKey: .version)
+            parent = try c.decode(String.self, forKey: .parent)
+            proposalIds = try c.decode([String].self, forKey: .proposalIds)
+            manifest = try c.decode(Manifest.self, forKey: .manifest)
+            manifestsByProposal = try c.decodeIfPresent([String: Manifest].self,
+                                                        forKey: .manifestsByProposal) ?? [:]
         }
     }
 
@@ -88,9 +109,11 @@ public final class ProposalMerger: Sendable {
             predictedFixes: Array(Set(proposals.flatMap { $0.manifest.predictedFixes })).sorted(),
             predictedRegressions: Array(Set(proposals.flatMap { $0.manifest.predictedRegressions })).sorted())
 
+        let perProposal = Dictionary(proposals.map { ($0.proposalId, $0.manifest) },
+                                     uniquingKeysWith: { first, _ in first })
         let record = MergeRecord(cycle: cycle, version: newVersion, parent: parent,
                                  proposalIds: proposals.map(\.proposalId),
-                                 manifest: merged)
+                                 manifest: merged, manifestsByProposal: perProposal)
 
         guard !dryRun else { return record }
 

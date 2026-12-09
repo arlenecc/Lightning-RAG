@@ -15,6 +15,30 @@ public struct TraceEvent: Codable, Sendable {
     public var tokensOut: Int
     public var stopReason: String?
     public var detail: String?
+    // MARK: 阶段二新增字段（全部可选，旧 JSONL 读取不受影响）
+    /// phase="gate" 时的门名称（reflection / intent_stall / plan / decision / outcome_review / consolidate）。
+    public var gateName: String?
+    /// continue / exit / nudge。
+    public var gateAction: String?
+    /// 命中时的计数或分数（字符串承载，便于同时表达整数与概率）。
+    public var gateValue: String?
+    /// 对应预算上限。
+    public var gateLimit: String?
+    /// phase="request_end" 时的请求终止原因。
+    public var reason: String?
+    /// phase="request_end" 时的累计轮数。
+    public var turns: Int?
+    /// phase="request_end" 时的自动续跑段数。
+    public var segments: Int?
+    /// phase="request_end" 时的累计 token。
+    public var tokens: Int?
+}
+
+/// 门控动作的规范化取值（写进 TraceEvent.gateAction）。
+public enum GateAction: String, Sendable {
+    case `continue` = "continue"
+    case exit
+    case nudge
 }
 
 public final class AgentTrace: @unchecked Sendable {
@@ -63,9 +87,14 @@ public final class AgentTrace: @unchecked Sendable {
     }
 
     /// 旁路记录一条事件；无当前 trace 或开关关闭时 no-op。
+    /// 新增字段均有默认值，旧调用点（llm/tools/错误等 phase）无需改动。
     public static func record(turn: Int = 0, phase: String, durationSeconds: Double = 0,
                               tokensIn: Int = 0, tokensOut: Int = 0,
-                              stopReason: String? = nil, detail: String? = nil) {
+                              stopReason: String? = nil, detail: String? = nil,
+                              gateName: String? = nil, gateAction: String? = nil,
+                              gateValue: String? = nil, gateLimit: String? = nil,
+                              reason: String? = nil, turns: Int? = nil,
+                              segments: Int? = nil, tokens: Int? = nil) {
         guard let trace = current, trace.enabled else { return }
         queue.async {
             let now = Date()
@@ -73,7 +102,11 @@ public final class AgentTrace: @unchecked Sendable {
                                    turn: turn, phase: phase,
                                    durationMs: Int(durationSeconds * 1000),
                                    tokensIn: tokensIn, tokensOut: tokensOut,
-                                   stopReason: stopReason, detail: detail)
+                                   stopReason: stopReason, detail: detail,
+                                   gateName: gateName, gateAction: gateAction,
+                                   gateValue: gateValue, gateLimit: gateLimit,
+                                   reason: reason, turns: turns,
+                                   segments: segments, tokens: tokens)
             guard let data = try? encoder.encode(event) else { return }
             var line = Data(data)
             line.append(0x0A)
@@ -87,6 +120,30 @@ public final class AgentTrace: @unchecked Sendable {
                 cachedHandle = nil
             }
         }
+    }
+
+    /// 记录一次内核门控命中：统一落 `phase="gate"`，字段全部可选。
+    public static func recordGate(turn: Int = 0,
+                                  gate name: String,
+                                  action: GateAction,
+                                  value: String? = nil,
+                                  limit: String? = nil,
+                                  detail: String? = nil) {
+        record(turn: turn, phase: "gate", detail: detail,
+               gateName: name, gateAction: action.rawValue,
+               gateValue: value, gateLimit: limit)
+    }
+
+    /// 一次用户请求的终态事件（含自动续跑汇总）。
+    public static func recordRequestEnd(reason: String,
+                                        turns: Int,
+                                        segments: Int,
+                                        stopReason: String? = nil,
+                                        tokens: Int = 0,
+                                        detail: String? = nil) {
+        record(phase: "request_end", stopReason: stopReason, detail: detail,
+               reason: reason, turns: turns, segments: segments,
+               tokens: tokens)
     }
 
     /// 只在日期变化（或首次）时创建目录与句柄；仅在 queue 上调用。

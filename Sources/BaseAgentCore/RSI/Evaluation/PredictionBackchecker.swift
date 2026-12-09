@@ -6,8 +6,9 @@ import Foundation
 //                           探针全部通过（严格：所有重复执行均通过）；
 //   predictedRegressionHit ⇔ manifest.predictedRegressions 中出现在本周期
 //                           评测里的探针任一失败；
-//   action = rollback ⇔ 回滚开关开启 ∧（回归命中 ∨ 修复未兑现）；否则 keep。
-// 未出现在本周期评测中的探针（如已饱和退役）视为中性证据，不参与判定。
+//   action = rollback ⇔ 回滚开关开启 ∧（回归命中 ∨ 修复未兑现）；
+//   action = undetermined ⇔ 本周期没有任何 predictedFixes 证据（空集不得自动 keep）；
+//   否则 keep。未出现在本周期评测中的探针（如已饱和退役）视为中性证据。
 
 public final class PredictionBackchecker: Sendable {
     private let components: HarnessComponents
@@ -28,13 +29,21 @@ public final class PredictionBackchecker: Sendable {
             }
             let fixProbes = m.predictedFixes.filter(present)
             let regressionProbes = m.predictedRegressions.filter(present)
-            let fixVerified = fixProbes.allSatisfy { current.probePassed($0) }
+            // 空集合不再 vacuously true：没有任何本周期证据时判 undetermined，
+            // 既不宣称已兑现，也不自动 keep。
+            let fixStatus: BackcheckFixStatus = fixProbes.isEmpty
+                ? .undetermined
+                : (fixProbes.allSatisfy { current.probePassed($0) } ? .verified : .unfulfilled)
+            let fixVerified = fixStatus == .verified
             let regressionHit = regressionProbes.contains { current.probeFailed($0) }
-            let rollback = rollbackEnabled && (regressionHit || !fixVerified)
+            let definiteFailure = regressionHit || fixStatus == .unfulfilled
+            let action = definiteFailure
+                ? (rollbackEnabled ? "rollback" : "keep")
+                : (fixStatus == .undetermined ? "undetermined" : "keep")
             return BackcheckResult(proposalId: item.proposalId,
                                    predictedFixVerified: fixVerified,
                                    predictedRegressionHit: regressionHit,
-                                   action: rollback ? "rollback" : "keep")
+                                   action: action, fixStatus: fixStatus)
         }
     }
 

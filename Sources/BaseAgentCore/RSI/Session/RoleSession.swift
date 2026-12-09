@@ -90,7 +90,7 @@ public struct IsolationPolicy: Sendable, Equatable {
         .proposer: IsolationPolicy(
             role: .proposer,
             visible: ["evidence_bundle", "editable_surface", "passing_behaviors",
-                      "edit_history", "K"],
+                      "edit_history", "library_hits", "K"],
             forbidden: ["acceptance_thresholds", "held_out_probes",
                         "checker_source", "eval_reports", "scores"]),
         .reflector: IsolationPolicy(
@@ -180,6 +180,10 @@ public enum StrictTemplate {
 
 /// 单模型多角色会话：渲染前按策略过滤上下文，越权即抛错。
 public final class RoleSession: Sendable {
+    /// 角色会话 user prompt 硬上限（字符）。按约 3 字符/token 估，
+    /// 48k 字符约 16k token，留出模型输出与系统提示空间。
+    public static let maxPromptChars = 48_000
+
     public let role: SessionRole
     private let llm: RSILLM
     private let policy: IsolationPolicy
@@ -200,10 +204,24 @@ public final class RoleSession: Sendable {
     /// 输出解析与校验由各调用方（miner/proposer）用各自 Wire DTO 完成。
     public func run(template: String, context: ContextBundle) async throws -> String {
         let filtered = try enforce(context)
-        let user = try StrictTemplate.render(template, with: filtered.items)
+        let rendered = try StrictTemplate.render(template, with: filtered.items)
+        let user = Self.boundedPrompt(rendered)
         let system = RolePrompts.systemPrompt(for: role)
         return try await llm.complete(system: system, user: user,
                                       temperature: temperature)
+    }
+
+    /// 最后一道 prompt 预算防线：保留开头任务说明与结尾安全守则，中段省略。
+    /// 即使某个角色上下文组装失误，也不会把 80k+ token 直接送给主模型。
+    static func boundedPrompt(_ text: String) -> String {
+        guard text.count > maxPromptChars else { return text }
+        let marker = "\n\n[RSI prompt budget: 原文 \(text.count) 字符，保留首尾、中段省略]\n\n"
+        let available = max(1_000, maxPromptChars - marker.count)
+        let headCount = Int(Double(available) * 0.70)
+        let tailCount = available - headCount
+        let head = String(text.prefix(headCount))
+        let tail = String(text.suffix(tailCount))
+        return head + marker + tail
     }
 
     /// 隔离执行：forbidden 命中即抛；随后只保留 visible 键

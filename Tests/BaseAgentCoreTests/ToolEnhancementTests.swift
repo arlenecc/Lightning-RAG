@@ -228,4 +228,74 @@ final class ToolEnhancementTests: XCTestCase {
     func testSummarizeFeedRejectsNonFeed() {
         XCTAssertNil(WebScanTool.summarizeFeed("<root><a>plain xml</a></root>"))
     }
+
+    // MARK: 阶段四：运行时契约与安全边界
+
+    func testCompositeCapabilitiesFollowOpAndReadOnlyPolicy() {
+        let composite = CompositeTool(
+            name: "file_tools", description: "test",
+            subcommands: [
+                ("read", FileReadTool(config: config, callbacks: nil)),
+                ("write", FileWriteTool(config: config, callbacks: nil)),
+                ("patch", FileModifyTool(config: config, callbacks: nil)),
+            ])
+        XCTAssertTrue(composite.capabilities(for: ["op": .string("read")])
+            .sideEffects.isEmpty)
+        XCTAssertTrue(composite.capabilities(for: ["op": .string("write")])
+            .sideEffects.contains(.workspaceWrite))
+        XCTAssertTrue(composite.capabilities(for: ["op": .string("patch")])
+            .sideEffects.contains(.workspaceWrite))
+
+        var readOnly = config
+        readOnly.toolReadOnlyMode = true
+        let read = ToolPolicy.evaluate(tool: composite,
+                                       args: ["op": .string("read")], config: readOnly)
+        if case .deny(let reason) = read { XCTFail("只读读取不应被拒绝：\(reason)") }
+        let patch = ToolPolicy.evaluate(tool: composite,
+                                        args: ["op": .string("patch")], config: readOnly)
+        if case .deny = patch {} else { XCTFail("只读模式必须拒绝 patch") }
+    }
+
+    func testToolSchemaDeclaresRuntimeBounds() {
+        let shell = ShellRunTool(config: config, callbacks: nil)
+        let timeout = shell.parameters.objectValue?["properties"]?.objectValue?["timeout"]?
+            .objectValue
+        XCTAssertEqual(timeout?["minimum"]?.doubleValue, ToolSupport.minTimeout)
+        XCTAssertEqual(timeout?["maximum"]?.doubleValue, ToolSupport.maxTimeout)
+        XCTAssertEqual(shell.parameters.objectValue?["additionalProperties"]?.boolValue, false)
+
+        let topK = ToolSupport.integerProperty("top_k", minimum: 1, maximum: 10)
+        XCTAssertEqual(topK.objectValue?["minimum"]?.intValue, 1)
+        XCTAssertEqual(topK.objectValue?["maximum"]?.intValue, 10)
+    }
+
+    func testMCPSchemaValidatorRejectsMalformedSchemas() {
+        XCTAssertThrowsError(try MCPToolSchemaValidator.validate(
+            description: "ok", schema: ["type": .string("array")]))
+        XCTAssertThrowsError(try MCPToolSchemaValidator.validate(
+            description: String(repeating: "x", count: MCPToolSchemaValidator.maxDescriptionChars + 1),
+            schema: ["type": .string("object")]))
+        let cyclic: [String: JSONValue] = [
+            "type": .string("object"),
+            "properties": .object(["child": .object(["$ref": .string("#/$defs/A")])]),
+            "$defs": .object(["A": .object(["$ref": .string("#/$defs/A")])]),
+        ]
+        XCTAssertThrowsError(try MCPToolSchemaValidator.validate(
+            description: "ok", schema: cyclic))
+        XCTAssertNoThrow(try MCPToolSchemaValidator.validate(
+            description: "ok",
+            schema: ["type": .string("object"),
+                     "properties": .object(["top_k": .object([
+                        "type": .string("integer"), "minimum": .int(1), "maximum": .int(10),
+                     ])]),
+                     "additionalProperties": .bool(false)]))
+    }
+
+    func testSandboxProfileEscapesWorkspacePath() {
+        let workspace = "/tmp/a\\b\"c\nd\te\u{01}"
+        let profile = ShellRunTool.sandboxProfile(workspace: workspace)
+        XCTAssertTrue(profile.contains("(subpath \"/tmp/a\\\\b\\\"c\\nd\\te\\x01\")"),
+                      "profile 必须转义反斜杠/引号/控制字符：\(profile)")
+        XCTAssertFalse(profile.contains("\"c\nd"))
+    }
 }

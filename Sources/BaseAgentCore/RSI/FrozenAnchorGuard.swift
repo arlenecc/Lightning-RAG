@@ -48,6 +48,23 @@ public final class FrozenAnchorGuard: Sendable {
         }
     }
 
+    /// 受信任所有者（配置管理器 / 谱系）写入：仅放行显式声明的规范化路径，
+    /// 其余仍按冻结锚规则拒绝。避免把 config.json 变成全局可写例外。
+    public func assertSanctionedWrite(_ relativePath: String,
+                                      sanctioned: Set<String>) throws {
+        if sanctioned.contains(normalize(relativePath)) { return }
+        try assertWritable(relativePath)
+    }
+
+    /// 组件写路径：组件编辑先归一化，禁止借 `..` 逃到受保护前缀
+    /// （如 components/../config.json）。组件树本身不在冻结锚前缀内。
+    public func assertComponentWrite(_ componentRelativePath: String) throws {
+        let normalized = normalize(componentRelativePath)
+        guard !normalized.isEmpty else { return }
+        try assertWritable(normalized)
+        try assertWritable("components/" + normalized)
+    }
+
     /// 受保护的读：任何路径都可以读（读不构成篡改）。
     public func read(_ relativePath: String) throws -> String {
         let url = root.appendingPathComponent(relativePath)

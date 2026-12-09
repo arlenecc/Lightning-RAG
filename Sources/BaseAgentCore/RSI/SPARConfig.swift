@@ -122,6 +122,14 @@ public struct SPARConfig: Codable, Sendable, Equatable {
     public var rollbackEnabled: Bool
     /// dry-run：只记录不落库（灰度/调试用）。
     public var dryRun: Bool
+    /// 是否允许把验收通过的提案落到 current 链接/谱系（canary stage ≥2）。
+    public var mergeEnabled: Bool
+    /// 是否允许经验晋升进基座（canary stage ≥3）。
+    public var promotionEnabled: Bool
+    /// 分阶段灰度快照（0 观察 / 1 提案 dryRun / 2 允许 merge / 3 允许晋升）。
+    /// 由 RSIAppCoordinator 用 AgentConfig.rsiCanaryStage 覆盖；
+    /// 直接调用编排器时可用于单独配置。
+    public var canaryStage: Int
     /// 每探针执行预算（默认值；探针规格可覆盖）。
     public var defaultProbeBudget: ProbeBudget
 
@@ -133,6 +141,9 @@ public struct SPARConfig: Codable, Sendable, Equatable {
                 library: Library = Library(),
                 rollbackEnabled: Bool = true,
                 dryRun: Bool = false,
+                mergeEnabled: Bool = true,
+                promotionEnabled: Bool = true,
+                canaryStage: Int = 0,
                 defaultProbeBudget: ProbeBudget = ProbeBudget()) {
         self.roleTemperatures = roleTemperatures
         self.idle = idle
@@ -142,7 +153,29 @@ public struct SPARConfig: Codable, Sendable, Equatable {
         self.library = library
         self.rollbackEnabled = rollbackEnabled
         self.dryRun = dryRun
+        self.mergeEnabled = mergeEnabled
+        self.promotionEnabled = promotionEnabled
+        self.canaryStage = min(3, max(0, canaryStage))
         self.defaultProbeBudget = defaultProbeBudget
+    }
+
+    /// 旧配置缺少灰度字段时按「允许的既有行为」解码（默认 stage=0 但
+    /// merge/promotion 仍启用，保证已落配置的周期语义不被静默改变）。
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        roleTemperatures = try c.decode(RoleTemperatures.self, forKey: .roleTemperatures)
+        idle = try c.decode(Idle.self, forKey: .idle)
+        probes = try c.decode(Probes.self, forKey: .probes)
+        proposals = try c.decode(Proposals.self, forKey: .proposals)
+        acceptance = try c.decode(Acceptance.self, forKey: .acceptance)
+        library = try c.decode(Library.self, forKey: .library)
+        rollbackEnabled = try c.decodeIfPresent(Bool.self, forKey: .rollbackEnabled) ?? true
+        dryRun = try c.decodeIfPresent(Bool.self, forKey: .dryRun) ?? false
+        mergeEnabled = try c.decodeIfPresent(Bool.self, forKey: .mergeEnabled) ?? true
+        promotionEnabled = try c.decodeIfPresent(Bool.self, forKey: .promotionEnabled) ?? true
+        canaryStage = min(3, max(0, try c.decodeIfPresent(Int.self, forKey: .canaryStage) ?? 0))
+        defaultProbeBudget = try c.decodeIfPresent(ProbeBudget.self,
+                                                   forKey: .defaultProbeBudget) ?? ProbeBudget()
     }
 
     public static let `default` = SPARConfig()
@@ -170,11 +203,15 @@ public struct SPARConfig: Codable, Sendable, Equatable {
         try save(to: RSIWorkspace.configFile)
     }
 
-    /// 保存到指定路径（测试隔离用）。
+    /// 保存到指定路径（测试隔离用）。配置管理器是 config.json 的受信任所有者：
+    /// 只放行规范化后的 config.json，其余冻结锚路径仍由守卫硬拒绝。
     public func save(to url: URL) throws {
+        let targetDir = url.deletingLastPathComponent()
+        let guardObject = FrozenAnchorGuard(root: targetDir)
+        try guardObject.assertSanctionedWrite(url.lastPathComponent,
+                                              sanctioned: ["config.json"])
         let fm = FileManager.default
-        try fm.createDirectory(at: url.deletingLastPathComponent(),
-                               withIntermediateDirectories: true)
+        try fm.createDirectory(at: targetDir, withIntermediateDirectories: true)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         let data = try encoder.encode(self)

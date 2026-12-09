@@ -65,6 +65,9 @@ extension KernelDecisionJudge {
     ) async -> Bool? {
         await informationSufficient(task: task, evidence: evidence)
     }
+
+    /// 请求级复位钩子。无状态判定器无需实现；有降级计数的实现必须清空。
+    public func reset() {}
 }
 
 /// 基于决策模型打分器的内核判定实现（Meteor/Valen 任一后端均可注入）。
@@ -103,6 +106,15 @@ public final class MeteorKernelJudge: KernelDecisionJudge, @unchecked Sendable {
         self.timeoutSeconds = timeoutSeconds
         self.planThreshold = planThreshold ?? threshold
         self.finishThreshold = finishThreshold ?? threshold
+    }
+
+    /// 新用户请求 / 清空对话时恢复决策门。保留“连续 3 次超时才禁用”的
+    /// 请求内语义，但不允许上一次请求累积的降级状态粘到下一请求。
+    public func reset() {
+        lock.lock()
+        disabled = false
+        consecutiveTimeouts = 0
+        lock.unlock()
     }
 
     /// 统一执行：异常/超时 → nil（静默放行）。
@@ -355,20 +367,16 @@ struct DecisionTimeoutError: LocalizedError {
 }
 
 /// 带超时的任务执行：超时抛出 `DecisionTimeoutError`。
-/// 注意：超时不会真正取消底层前向（模型调用不可取消），只是不再等待其结果，
-/// 由调用方按失败处理；底层任务会被等待到自然结束并丢弃结果。
+/// 统一走 `ToolExecutionBudget` 竞速 helper；判定是只读前向，没有外部副作用，
+/// 因此 `sideEffectsPossible=false`（trace 里标记 executedUnknown=false）。
+/// 超时不再等待底层前向结果，保留原有「连续超时才禁用决策门」语义。
 private func withTimeout<T: Sendable>(seconds: Double,
                                       _ body: @escaping @Sendable () async throws -> T) async throws -> T {
-    try await withThrowingTaskGroup(of: T.self) { group in
-        group.addTask { try await body() }
-        group.addTask {
-            try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
-            throw DecisionTimeoutError(seconds: seconds)
-        }
-        guard let first = try await group.next() else {
-            throw AgentError.llm("决策判定任务组异常结束")
-        }
-        group.cancelAll()
-        return first
+    let budget = ToolExecutionBudget(timeoutSeconds: seconds,
+                                     operation: "decision_gate")
+    do {
+        return try await withBudgetTimeout(budget, sideEffectsPossible: false, body)
+    } catch let error as ToolExecutionBudgetError where error.isTimeout {
+        throw DecisionTimeoutError(seconds: seconds)
     }
 }

@@ -190,7 +190,17 @@ public enum AgentToolFactory {
                                   onToolsChanged: (() -> Void)? = nil) async -> [MCPClient] {
         var clients: [MCPClient] = []
         for server in config.mcpServers {
-            let client = MCPClient(config: server)
+            let client = MCPClient(
+                config: server,
+                toolCallTimeout: TimeInterval(config.mcpToolCallTimeoutSeconds))
+            // 自动重连后的首次调用走主循环同一套确认策略：headless 默认拒绝，
+            // AutoConfirmCallbacks 显式放行；带 _idempotencyKey 的调用可跳过。
+            client.setReconnectAuthorizer { [weak callbacks] _, toolName in
+                guard let callbacks else { return false }
+                return callbacks.confirm(
+                    "MCP 服务 '\(server.name)' 已自动重连。首次调用工具 \(toolName) "
+                    + "可能产生重复副作用，是否继续？")
+            }
             do {
                 try await client.start()
                 try await client.refreshTools()

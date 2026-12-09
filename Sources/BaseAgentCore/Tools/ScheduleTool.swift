@@ -90,6 +90,13 @@ public final class ScheduleTaskTool: AgentTool, ShutdownableTool {
         return op == "create" || op == "delete" || op == "run_now"
     }
 
+    public func capabilities(for args: [String: JSONValue]) -> ToolCapabilities {
+        let op = (args["op"]?.stringValue ?? "").lowercased()
+        guard op != "list" else { return .readOnly }
+        return ToolCapabilities(sideEffects: [.scheduledTask],
+                                idempotent: false, sharesModel: false)
+    }
+
     public func shutdown() {
         runner.stop()
     }

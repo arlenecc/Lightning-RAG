@@ -7,6 +7,7 @@ import Foundation
 public final class Lineage: Sendable {
     private let root: URL
     private let fileManager: FileManager
+    private let anchorGuard: FrozenAnchorGuard
 
     private var lineageFile: URL {
         root.appendingPathComponent("lineage/history.jsonl")
@@ -16,9 +17,10 @@ public final class Lineage: Sendable {
         root.appendingPathComponent("lineage/current")
     }
 
-    public init(root: URL = RSIWorkspace.root) {
+    public init(root: URL = RSIWorkspace.root, anchorGuard: FrozenAnchorGuard? = nil) {
         self.root = root
         self.fileManager = FileManager.default
+        self.anchorGuard = anchorGuard ?? FrozenAnchorGuard(root: root)
     }
 
     // MARK: 读取
@@ -55,6 +57,12 @@ public final class Lineage: Sendable {
 
     /// 追加节点并更新 current 指针（原子写 + 串行队列防并发交错）。
     public func append(_ node: LineageNode) throws {
+        // 谱系自身是 lineage/ 的受信任所有者：只放行这两个固定文件，
+        // 其它受保护路径仍由冻结锚守卫拒绝。
+        try anchorGuard.assertSanctionedWrite("lineage/history.jsonl",
+                                               sanctioned: ["lineage/history.jsonl"])
+        try anchorGuard.assertSanctionedWrite("lineage/current",
+                                               sanctioned: ["lineage/current"])
         try Self.queue.sync {
             try self.fileManager.createDirectory(at: self.lineageFile.deletingLastPathComponent(),
                                                  withIntermediateDirectories: true)
@@ -100,6 +108,28 @@ public final class Lineage: Sendable {
         return node
     }
 
+    /// 启动一致性校验：current 必须指向历史中的节点；除首节点外 parent 必须存在。
+    /// append 与 current 链接分两步落盘，进程中断后由本校验暴露不一致。
+    public func validateIntegrity() throws {
+        let all = try history()
+        guard !all.isEmpty else { return }
+        guard let current = try currentVersion(), !current.isEmpty else {
+            throw LineageError.inconsistent("历史非空但 current 指针缺失")
+        }
+        var seen: Set<String> = []
+        for (index, node) in all.enumerated() {
+            if index > 0 {
+                guard let parent = node.parent, seen.contains(parent) else {
+                    throw LineageError.inconsistent("节点 \(node.version) 的父节点缺失")
+                }
+            }
+            seen.insert(node.version)
+        }
+        if !seen.contains(current) {
+            throw LineageError.inconsistent("current 指向未知版本 \(current)")
+        }
+    }
+
     /// 指定版本及其祖先链。
     public func ancestry(of version: String) throws -> [LineageNode] {
         let all = try history()
@@ -125,10 +155,12 @@ public final class Lineage: Sendable {
 
 public enum LineageError: Error, CustomStringConvertible {
     case versionNotFound(String)
+    case inconsistent(String)
 
     public var description: String {
         switch self {
         case .versionNotFound(let v): return "LineageError: 版本 v\(v) 不存在"
+        case .inconsistent(let m): return "LineageError: 谱系不一致：\(m)"
         }
     }
 }

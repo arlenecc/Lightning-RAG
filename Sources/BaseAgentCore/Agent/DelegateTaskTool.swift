@@ -11,6 +11,8 @@ import Foundation
 ///   不能写文件、不能执行命令、不能再委派（防递归与副作用扩大）。
 public final class DelegateTaskTool: AgentTool {
     public let name = "delegate_task"
+    public let capabilities = ToolCapabilities(
+        sideEffects: [.delegation], idempotent: false, sharesModel: true)
     public let description = """
     把一个独立、只读的子任务交给隔离子代理处理（分析/检索/总结/抽取）。
     子代理拥有受限工具集（文件读、知识库检索、技能检索、记忆检索、联网搜索），
@@ -131,8 +133,10 @@ public final class DelegateTaskTool: AgentTool {
                 messages.append(ChatMessage(role: .assistant, content: content,
                                             toolCalls: calls))
                 for call in calls {
-                    let text = await Self.execute(call, tools: tools,
-                                                  isCancelled: { Task.isCancelled })
+                    let text = await Self.execute(
+                        call, tools: tools, config: owner.config,
+                        callbacks: owner.callbacks,
+                        isCancelled: { Task.isCancelled })
                     messages.append(ChatMessage(role: .tool, content: text,
                                                 name: call.name,
                                                 toolCallID: call.id))
@@ -161,9 +165,20 @@ public final class DelegateTaskTool: AgentTool {
         }
     }
 
-    /// 执行一个子代理工具调用：只读白名单校验后直接运行（无确认弹窗）。
+    /// 兼容既有单测入口：不注入宿主配置/确认通道时仍按白名单 + 默认策略执行。
     static func execute(
         _ call: ToolCall, tools: [AgentTool],
+        isCancelled: @escaping @Sendable () -> Bool
+    ) async -> String {
+        await execute(call, tools: tools, config: AgentConfig(), callbacks: nil,
+                      isCancelled: isCancelled)
+    }
+
+    /// 子代理工具调用与主循环共用 ToolPolicy.evaluate 与确认策略：
+    /// 先白名单/只读 op，再硬策略，最后对需要确认的工具走同一套回调（fail-closed）。
+    static func execute(
+        _ call: ToolCall, tools: [AgentTool],
+        config: AgentConfig, callbacks: AgentCallbacks?,
         isCancelled: @escaping @Sendable () -> Bool
     ) async -> String {
         guard let entry = allowedTools.first(where: { $0.name == call.name }),
@@ -178,6 +193,20 @@ public final class DelegateTaskTool: AgentTool {
         }
         if isCancelled() || Task.isCancelled {
             return "ERROR: 子任务已取消"
+        }
+        if case .deny(let reason) = ToolPolicy.evaluate(
+            tool: tool, args: call.arguments, config: config) {
+            return "ERROR: \(reason)"
+        }
+        if tool.shouldConfirm(call.arguments) {
+            guard let callbacks else {
+                return "ERROR: 子代理工具 \(call.name) 需要确认，但当前没有确认通道"
+            }
+            let message = ToolSupport.confirmationMessage(name: call.name,
+                                                          args: call.arguments)
+            guard callbacks.confirm(message) else {
+                return "ERROR: 子代理工具 \(call.name) 未获用户确认"
+            }
         }
         do {
             let result = try await tool.run(call.arguments)

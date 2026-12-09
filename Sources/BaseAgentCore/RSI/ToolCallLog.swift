@@ -154,10 +154,12 @@ public final class ToolCallLog: @unchecked Sendable {
     // MARK: 落盘
 
     private static func write(_ record: ToolCallRecord, context: RSIRunContext?) {
+        // 写盘前统一脱敏；探针/内核拿到的原始 ToolResult 不受影响。
+        let safe = redacted(record)
         queue.async {
             let now = Date()
             let day = dayFormatter.string(from: now)
-            guard let data = try? encoder.encode(record) else { return }
+            guard let data = try? encoder.encode(safe) else { return }
             var line = Data(data)
             line.append(0x0A)
             do {
@@ -172,6 +174,14 @@ public final class ToolCallLog: @unchecked Sendable {
                 cachedHandle = nil
             }
         }
+    }
+
+    private static func redacted(_ record: ToolCallRecord) -> ToolCallRecord {
+        var copy = record
+        copy.arguments = LogRedactor.redact(copy.arguments)
+        copy.output = LogRedactor.redact(copy.output)
+        copy.error = LogRedactor.redact(copy.error)
+        return copy
     }
 
     private static func openHandle(for day: String) throws -> FileHandle {

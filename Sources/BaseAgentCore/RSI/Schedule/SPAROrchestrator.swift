@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 // MARK: - SPAR 编排器（九阶段周期引擎）
@@ -9,6 +10,84 @@ import Foundation
 // 空闲调度由 IdleScheduler 驱动：周期执行期间发生用户交互 ⇒ 在最近一个
 // 探针边界存检查点并中断，下次空闲续跑（跳过已完成探针，从挖掘阶段继续）。
 
+/// 周期审计数据（落 reports/cycle_NNNN/），CycleReport 仍只作摘要。
+public struct CycleAudit: Codable, Sendable {
+    public struct ProbeScore: Codable, Sendable {
+        public var probeId: String
+        public var split: String
+        public var base: Double
+        public var candidates: [String: Double]
+        public var deltas: [String: Double]
+    }
+
+    public struct FixtureFingerprint: Codable, Sendable {
+        public var probeId: String
+        public var files: [String]
+        public var sha256Prefix: String
+    }
+
+    public struct LLMOutputSummary: Codable, Sendable {
+        public var role: String
+        public var characters: Int
+        public var sha256Prefix: String
+        public var excerpt: String
+    }
+
+    public var createdAt: String
+    public var baseSuite: SuiteResult
+    public var candSuites: [String: SuiteResult]
+    public var perProbe: [ProbeScore]
+    public var decisions: [String: AcceptanceDecision]
+    /// proposalId → 逐 split 符号检验（含 p 值）。
+    public var signTests: [String: [SignTestResult]]
+    public var backcheck: [BackcheckResult]
+    public var config: SPARConfig
+    public var fixtures: [FixtureFingerprint]
+    public var llmOutputs: [LLMOutputSummary]
+}
+
+/// 旁路记录每轮角色会话的原始输出摘要（不进模型上下文，只落审计报告）。
+private final class LLMOutputRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var records: [CycleAudit.LLMOutputSummary] = []
+
+    func record(system: String, raw: String) {
+        let role = ["角色 A", "角色 B", "角色 C", "角色 D", "角色 E", "角色 F"]
+            .first { system.contains($0) } ?? "未知角色"
+        let digest = SHA256.hash(data: Data(raw.utf8))
+        let hash = digest.map { String(format: "%02x", $0) }.joined()
+        let summary = CycleAudit.LLMOutputSummary(
+            role: role, characters: raw.count,
+            sha256Prefix: String(hash.prefix(16)),
+            excerpt: String(raw.prefix(1200)))
+        lock.lock()
+        records.append(summary)
+        lock.unlock()
+    }
+
+    func snapshot() -> [CycleAudit.LLMOutputSummary] {
+        lock.lock(); defer { lock.unlock() }
+        return records
+    }
+}
+
+private final class RecordingLLM: RSILLM, @unchecked Sendable {
+    private let wrapped: RSILLM
+    private let recorder: LLMOutputRecorder
+
+    init(wrapped: RSILLM, recorder: LLMOutputRecorder) {
+        self.wrapped = wrapped
+        self.recorder = recorder
+    }
+
+    func complete(system: String, user: String, temperature: Double) async throws -> String {
+        let raw = try await wrapped.complete(system: system, user: user,
+                                             temperature: temperature)
+        recorder.record(system: system, raw: raw)
+        return raw
+    }
+}
+
 public final class SPAROrchestrator: Sendable {
 
     /// 一次周期运行的完整结果。
@@ -17,14 +96,19 @@ public final class SPAROrchestrator: Sendable {
         public var acceptedProposals: [Proposal]
         public var acceptedDecisions: [String: AcceptanceDecision]
         public var verdicts: [Verdict]
+        public var backcheck: [BackcheckResult]
+        public var audit: CycleAudit?
 
         public init(report: CycleReport, acceptedProposals: [Proposal],
                     acceptedDecisions: [String: AcceptanceDecision],
-                    verdicts: [Verdict]) {
+                    verdicts: [Verdict], backcheck: [BackcheckResult] = [],
+                    audit: CycleAudit? = nil) {
             self.report = report
             self.acceptedProposals = acceptedProposals
             self.acceptedDecisions = acceptedDecisions
             self.verdicts = verdicts
+            self.backcheck = backcheck
+            self.audit = audit
         }
     }
 
@@ -40,6 +124,7 @@ public final class SPAROrchestrator: Sendable {
     private let domainBrief: String
     private let smokeProbe: FixedProbe
     private let sandboxesRoot: URL
+    private let outputRecorder: LLMOutputRecorder
 
     public init(config: SPARConfig, llm: RSILLM, runner: HeadlessAgentRunner,
                 components: HarnessComponents, lineage: Lineage,
@@ -49,8 +134,10 @@ public final class SPAROrchestrator: Sendable {
                 domainBrief: String = "",
                 smokeProbe: FixedProbe? = nil,
                 sandboxesRoot: URL = RSIWorkspace.sandboxes) {
+        let recorder = LLMOutputRecorder()
+        self.outputRecorder = recorder
         self.config = config
-        self.llm = llm
+        self.llm = RecordingLLM(wrapped: llm, recorder: recorder)
         self.runner = runner
         self.components = components
         self.lineage = lineage
@@ -76,6 +163,8 @@ public final class SPAROrchestrator: Sendable {
 
     public func runCycle(_ cycle: Int,
                          extraTrajectories: [Trajectory] = []) async throws -> CycleOutcome {
+        // 周期开始清理上次异常退出残留的探针沙盒（注入目录同样生效）。
+        RSIWorkspace.purgeStaleSandboxes(at: sandboxesRoot)
         try ensureBootstrapped()
         let startInteraction = scheduler.lastInteractionAt
         var violations: [String] = []
@@ -175,21 +264,52 @@ public final class SPAROrchestrator: Sendable {
         let bundle = miner.buildEvidenceBundle(signatures: signatures,
                                                harnessVersion: current)
 
-        // ③ 提案（INV/DOM 双会话）。
+        // ③ 提案（INV/DOM 双会话）。经验库命中按 cue 形状注入提案者上下文；
+        // library_hits 已纳入提案者可见白名单，不含阈值/held-out/分数。
+        let library = ExperienceLibrary(root: root, config: config,
+                                        components: components, lineage: lineage)
+        let cueTexts = Self.libraryCues(signatures: signatures,
+                                        passingBehaviors: bundle.passingBehaviors)
+        var libraryHits: [ExperienceEntry] = []
+        var hitIds: Set<String> = []
+        for cue in cueTexts {
+            for entry in (try? library.query(cue: cue, topK: 2)) ?? [] where hitIds.insert(entry.entryId).inserted {
+                libraryHits.append(entry)
+            }
+        }
+        libraryHits = Array(libraryHits.prefix(5))
+
         let proposer = HarnessProposer(invSession: session(.proposer),
                                        domSession: session(.proposer))
         let editHistory = try Self.buildEditHistory(upToCycle: cycle, root: root)
         let proposals = try await proposer.propose(bundle: bundle,
                                                    surface: .phaseOne,
                                                    history: editHistory,
-                                                   k: max(config.proposals.k, 0))
+                                                   k: max(config.proposals.k, 0),
+                                                   libraryHits: libraryHits)
         try persistProposals(proposals, cycle: cycle)
+
+        // 提案产出后、确定性门前接 ManifestValidator：预测引用未注册/held-out
+        // 探针的提案直接拒绝，不进入昂贵评测。
+        var validatedProposals: [Proposal] = []
+        for p in proposals {
+            do {
+                let validation = try ManifestValidator.validate(p.manifest, registry: registry)
+                if validation.ok {
+                    validatedProposals.append(p)
+                } else {
+                    violations.append("提案 \(p.proposalId) manifest 校验失败：\(validation.reason)")
+                }
+            } catch {
+                violations.append("提案 \(p.proposalId) manifest 校验异常：\(error)")
+            }
+        }
 
         // ④ 确定性门：每个提案应用为候选版本并过滤。
         let gate = ValidityGate(components: components, runner: runner,
                                 smokeProbe: smokeProbe, sandboxesRoot: sandboxesRoot)
         var candidates: [(proposal: Proposal, version: String)] = []
-        for p in proposals {
+        for p in validatedProposals {
             do {
                 let v = try components.applyEdits(p.edits, from: current,
                                                   surface: .phaseOne)
@@ -209,15 +329,31 @@ public final class SPAROrchestrator: Sendable {
                                            sandboxesRoot: sandboxesRoot)
         let nrGate = NonRegressionGate(minDelta: config.acceptance.minDelta,
                                        pThreshold: config.acceptance.pThreshold)
+        // 固定探针全 held-out 等场景没有 held-in：只有双方确实缺 held-in 时，
+        // 才以显式模式按 held-out 单独判定（判定理由会写入 decision.reason）。
+        let nrGateHeldOutOnly = NonRegressionGate(
+            minDelta: config.acceptance.minDelta,
+            pThreshold: config.acceptance.pThreshold,
+            allowMissingHeldIn: true)
         var accepted: [Proposal] = []
         var decisions: [String: AcceptanceDecision] = [:]
         var candSuites: [String: SuiteResult] = [:]
+        var signTests: [String: [SignTestResult]] = [:]
         for item in candidates {
             let suite = try await evaluator.evaluate(harnessVersion: item.version,
                                                      probes: evaluatedProbes,
                                                      reps: reps)
             candSuites[item.proposal.proposalId] = suite
-            let decision = nrGate.decide(base: baseSuite.report, cand: suite.report)
+            signTests[item.proposal.proposalId] = nrGate.signTests(base: baseSuite.report,
+                                                                   cand: suite.report)
+            let heldOutOnly = baseSuite.report.mean(.heldIn) == nil
+                && suite.report.mean(.heldIn) == nil
+            let decision = heldOutOnly
+                ? nrGateHeldOutOnly.decide(base: baseSuite.report, cand: suite.report)
+                : nrGate.decide(base: baseSuite.report, cand: suite.report)
+            if heldOutOnly {
+                violations.append("提案 \(item.proposal.proposalId) 非回归门显式降级：\(decision.reason)")
+            }
             if decision.accepted {
                 accepted.append(item.proposal)
                 decisions[item.proposal.proposalId] = decision
@@ -228,11 +364,19 @@ public final class SPAROrchestrator: Sendable {
         let backchecker = PredictionBackchecker(components: components,
                                                 rollbackEnabled: config.rollbackEnabled)
         var rolledBackCount = 0
+        var backcheckResults: [BackcheckResult] = []
         if let record = try Self.loadMergeRecord(cycle: cycle - 1, root: root) {
-            let manifests = record.proposalIds.map {
-                (proposalId: $0, manifest: record.manifest)
+            // 逐提案 manifest 优先；旧记录无该字段时回退到并集（读兼容）。
+            let manifests = record.proposalIds.map { id in
+                (proposalId: id, manifest: record.manifestsByProposal[id] ?? record.manifest)
             }
             let results = backchecker.backcheck(manifests, current: baseSuite)
+            backcheckResults = results
+            let undetermined = results.filter { $0.action == "undetermined" }.map(\.proposalId)
+            if !undetermined.isEmpty {
+                violations.append("回验证据不足：提案 \(undetermined.joined(separator: ",")) "
+                    + "本周期无可回验的 predictedFixes（undetermined，不自动 keep）")
+            }
             let rollbackIds = results.filter { $0.action == "rollback" }.map(\.proposalId)
             if !rollbackIds.isEmpty,
                try backchecker.rollback(proposalIds: rollbackIds, cycle: cycle,
@@ -242,21 +386,23 @@ public final class SPAROrchestrator: Sendable {
             }
         }
 
-        // ⑦ 合并验收通过的提案。
+        // ⑦ 合并验收通过的提案（灰度 mergeEnabled=false 时只评测不落库）。
         if !accepted.isEmpty {
-            let merger = ProposalMerger(components: components, lineage: lineage,
-                                        root: root)
-            do {
-                _ = try merger.merge(accepted, decisions: decisions, cycle: cycle,
-                                     surface: .phaseOne, dryRun: config.dryRun)
-            } catch {
-                violations.append("合并失败：\(error)")
+            if !config.mergeEnabled {
+                violations.append("合并被灰度配置禁用（canaryStage=\(config.canaryStage)）")
+            } else {
+                let merger = ProposalMerger(components: components, lineage: lineage,
+                                            root: root)
+                do {
+                    _ = try merger.merge(accepted, decisions: decisions, cycle: cycle,
+                                         surface: .phaseOne, dryRun: config.dryRun)
+                } catch {
+                    violations.append("合并失败：\(error)")
+                }
             }
         }
 
-        // ⑧ 反思 + 经验库。
-        let library = ExperienceLibrary(root: root, config: config,
-                                        components: components, lineage: lineage)
+        // ⑧ 反思 + 经验库（库实例在阶段③已创建，用于 cue 命中注入）。
         var verdicts: [Verdict] = []
         if !accepted.isEmpty {
             let reflector = ExperienceReflector(session: session(.reflector),
@@ -271,8 +417,28 @@ public final class SPAROrchestrator: Sendable {
                 try persistVerdicts(verdicts, cycle: cycle)
                 if let entry = outcome.experience {
                     try library.upsert(entry)
-                    try library.gc(currentCycle: cycle)
-                    try library.promoteToBase(entry,
+                }
+                // 下一周期 cue 命中回写：本周期签名/通过行为/逐编辑归因
+                // 命中库中的经验 cue 时记一次触发，净收益取本周期验收均值。
+                let cues = Self.libraryCues(signatures: signatures,
+                                            passingBehaviors: bundle.passingBehaviors,
+                                            verdicts: verdicts)
+                let gains = decisions.values.map { ($0.deltaIn + $0.deltaOut) / 2 }
+                let netGain = (gains.isEmpty ? 0 : gains.reduce(0, +) / Double(gains.count))
+                    - Double(rolledBackCount) * 0.05
+                var triggered: Set<String> = []
+                for cue in cues {
+                    for entry in (try? library.query(cue: cue, topK: 2)) ?? []
+                    where triggered.insert(entry.entryId).inserted {
+                        try? library.recordTrigger(entryId: entry.entryId,
+                                                   cycle: cycle, gain: netGain)
+                    }
+                }
+                try library.gc(currentCycle: cycle)
+                if config.promotionEnabled, let entry = outcome.experience {
+                    // 用回写后的净收益晋升，避免 netGain 恒 0 导致晋升空转。
+                    let refreshed = (try library.all()).first { $0.entryId == entry.entryId } ?? entry
+                    try library.promoteToBase(refreshed,
                                               threshold: config.library.promoteToBaseThreshold,
                                               cycle: cycle)
                 }
@@ -280,6 +446,15 @@ public final class SPAROrchestrator: Sendable {
                 violations.append("反思异常：\(error)")
             }
         } else {
+            // 无验收提案也要让 cue 命中生效（历史经验被再次触发）。
+            let cues = Self.libraryCues(signatures: signatures,
+                                        passingBehaviors: bundle.passingBehaviors)
+            for cue in cues {
+                for entry in (try? library.query(cue: cue, topK: 2)) ?? [] {
+                    try? library.recordTrigger(entryId: entry.entryId,
+                                               cycle: cycle, gain: 0)
+                }
+            }
             try? library.gc(currentCycle: cycle)
         }
 
@@ -292,6 +467,7 @@ public final class SPAROrchestrator: Sendable {
         CycleCheckpointStore.remove(cycle: cycle, root: root)
         scheduler.markCycleEnded()
         scheduler.persist()
+        let hAfter = try components.currentVersion()
         let report = CycleReport(
             cycle: cycle,
             probesRun: trajectories.count,
@@ -301,13 +477,25 @@ public final class SPAROrchestrator: Sendable {
             accepted: accepted.count,
             rolledBack: rolledBackCount,
             hBefore: current,
-            hAfter: try components.currentVersion(),
+            hAfter: hAfter,
             librarySize: (try? library.all().count) ?? 0,
             novelFindings: designed.filter { $0.spec.tier == .novel }.map { $0.spec.probeId },
             violations: violations)
-        try persistReport(report)
+        let audit = CycleAudit(
+            createdAt: Self.timestamp(),
+            baseSuite: baseSuite,
+            candSuites: candSuites,
+            perProbe: Self.perProbeScores(base: baseSuite, candidates: candSuites),
+            decisions: decisions,
+            signTests: signTests,
+            backcheck: backcheckResults,
+            config: config,
+            fixtures: Self.fixtureFingerprints(probes: evaluatedProbes),
+            llmOutputs: outputRecorder.snapshot())
+        try persistReport(report, audit: audit)
         return CycleOutcome(report: report, acceptedProposals: accepted,
-                            acceptedDecisions: decisions, verdicts: verdicts)
+                            acceptedDecisions: decisions, verdicts: verdicts,
+                            backcheck: backcheckResults, audit: audit)
     }
 
     // MARK: 引导
@@ -323,12 +511,16 @@ public final class SPAROrchestrator: Sendable {
                                                   holdout: fp.spec.holdout))
             }
         }
+        // lineage append 与 current 链接更新分两步落盘：启动时先校验一致性，
+        // 再让组件 current 链接与谱系当前节点对齐。
+        try lineage.validateIntegrity()
         if try lineage.current() == nil {
             try lineage.append(LineageNode(version: version, parent: nil, cycle: 0,
                                            appliedProposals: [], deltaIn: 0, deltaOut: 0,
                                            decision: "initial",
                                            timestamp: Self.timestamp()))
         }
+        try components.reconcileCurrentLink(with: lineage)
     }
 
     private func session(_ role: SessionRole) -> RoleSession {
@@ -391,6 +583,67 @@ public final class SPAROrchestrator: Sendable {
                             completedProbeIds: completed.sorted(),
                             savedAt: Self.timestamp()),
             root: root)
+    }
+
+    // MARK: 经验 cue / 审计明细
+
+    /// 下一周期用于命中经验库的 cue 文本：签名机制 + 终端原因 + 行为状态
+    /// + 需保留行为 + 逐编辑归因。全部来自观测证据，不含验收阈值/held-out。
+    static func libraryCues(signatures: [FailureSignature],
+                            passingBehaviors: [String],
+                            verdicts: [Verdict] = []) -> [String] {
+        var out: [String] = []
+        var seen: Set<String> = []
+        func append(_ text: String) {
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, seen.insert(trimmed).inserted else { return }
+            out.append(trimmed)
+        }
+        for sig in signatures {
+            append(sig.m)
+            append(sig.c)
+            append(sig.q)
+        }
+        passingBehaviors.forEach(append)
+        for verdict in verdicts {
+            append(verdict.change)
+            append(verdict.observed)
+        }
+        return out
+    }
+
+    static func perProbeScores(base: SuiteResult,
+                               candidates: [String: SuiteResult]) -> [CycleAudit.ProbeScore] {
+        var rows: [CycleAudit.ProbeScore] = []
+        for (splitRaw, scores) in base.report.splitScores {
+            guard let split = Split(rawValue: splitRaw) else { continue }
+            for (probeId, baseScore) in scores {
+                var cand: [String: Double] = [:]
+                for (proposalId, suite) in candidates {
+                    guard let value = suite.report.probeScore(probeId, split: split) else { continue }
+                    cand[proposalId] = value
+                }
+                rows.append(CycleAudit.ProbeScore(
+                    probeId: probeId, split: splitRaw, base: baseScore,
+                    candidates: cand,
+                    deltas: cand.mapValues { $0 - baseScore }))
+            }
+        }
+        return rows.sorted { ($0.split, $0.probeId) < ($1.split, $1.probeId) }
+    }
+
+    static func fixtureFingerprints(probes: [FixedProbe]) -> [CycleAudit.FixtureFingerprint] {
+        probes.map { probe in
+            let files = probe.fixtureFiles.keys.sorted()
+            var payload = ""
+            for name in files {
+                payload += name + "\u{0}" + (probe.fixtureFiles[name] ?? "") + "\u{1}"
+            }
+            let digest = SHA256.hash(data: Data(payload.utf8))
+            return CycleAudit.FixtureFingerprint(
+                probeId: probe.spec.probeId, files: files,
+                sha256Prefix: digest.map { String(format: "%02x", $0) }.joined())
+        }
     }
 
     // MARK: 套件聚合
@@ -562,14 +815,35 @@ public final class SPAROrchestrator: Sendable {
             options: .atomic)
     }
 
-    private func persistReport(_ report: CycleReport) throws {
-        let dir = root.appendingPathComponent("reports", isDirectory: true)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    /// CycleReport 仍是摘要（reports/cycle_NNNN.json，nextCycleNumber 依赖该命名）；
+    /// 可重放明细放 reports/cycle_NNNN/：套件、逐 probe 分数/差值、p 值、
+    /// 回验结果、配置快照、fixture 哈希与 LLM 原始输出摘要。
+    private func persistReport(_ report: CycleReport, audit: CycleAudit? = nil) throws {
+        let reportsDir = root.appendingPathComponent("reports", isDirectory: true)
+        try FileManager.default.createDirectory(at: reportsDir, withIntermediateDirectories: true)
+        try Self.writeJSON(report, to: reportsDir.appendingPathComponent(
+            String(format: "cycle_%04d.json", report.cycle)))
+        guard let audit else { return }
+        let detailDir = reportsDir.appendingPathComponent(
+            String(format: "cycle_%04d", report.cycle), isDirectory: true)
+        try FileManager.default.createDirectory(at: detailDir, withIntermediateDirectories: true)
+        try Self.writeJSON(report, to: detailDir.appendingPathComponent("report.json"))
+        try Self.writeJSON(audit.baseSuite, to: detailDir.appendingPathComponent("base_suite.json"))
+        try Self.writeJSON(audit.candSuites, to: detailDir.appendingPathComponent("cand_suites.json"))
+        try Self.writeJSON(audit.perProbe, to: detailDir.appendingPathComponent("per_probe.json"))
+        try Self.writeJSON(audit.signTests, to: detailDir.appendingPathComponent("sign_tests.json"))
+        try Self.writeJSON(audit.decisions, to: detailDir.appendingPathComponent("decisions.json"))
+        try Self.writeJSON(audit.backcheck, to: detailDir.appendingPathComponent("backcheck.json"))
+        try Self.writeJSON(audit.config, to: detailDir.appendingPathComponent("config.json"))
+        try Self.writeJSON(audit.fixtures, to: detailDir.appendingPathComponent("fixtures.json"))
+        try Self.writeJSON(audit.llmOutputs, to: detailDir.appendingPathComponent("llm_outputs.json"))
+        try Self.writeJSON(audit, to: detailDir.appendingPathComponent("audit.json"))
+    }
+
+    private static func writeJSON<T: Encodable>(_ value: T, to url: URL) throws {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try encoder.encode(report).write(to:
-            dir.appendingPathComponent(String(format: "cycle_%04d.json", report.cycle)),
-            options: .atomic)
+        try encoder.encode(value).write(to: url, options: .atomic)
     }
 
     private static func timestamp() -> String {

@@ -346,6 +346,23 @@ final class HarnessProposerTests: XCTestCase {
         XCTAssertEqual(kept[0].manifest.predictedFixes, ["p-1"])
     }
 
+    func testLibraryHitsInjectedWithinProposerWhitelist() async throws {
+        let invLLM = FakeLLM(responses: ["KEEP_BASE"])
+        let domLLM = FakeLLM(responses: ["KEEP_BASE"])
+        let proposer = HarnessProposer(
+            invSession: RoleSession(role: .proposer, llm: invLLM, temperature: 0.7),
+            domSession: RoleSession(role: .proposer, llm: domLLM, temperature: 0.7))
+        let hit = ExperienceEntry(entryId: "e-hit", cue: "跳过产物校验",
+                                  lesson: "收尾前重新打开校验交付物（C4）",
+                                  component: "tool_guidance.md", evidence: ["e1"],
+                                  confidence: .medium, createdCycle: 1)
+        _ = try await proposer.propose(bundle: makeBundle(), surface: .phaseOne,
+                                       history: EditHistory(), k: 2, libraryHits: [hit])
+        XCTAssertTrue(invLLM.lastUser.contains("相关历史经验"), "命中应进入提案者提示词")
+        XCTAssertTrue(invLLM.lastUser.contains("跳过产物校验"))
+        XCTAssertFalse(invLLM.lastUser.contains("acceptance_thresholds"))
+    }
+
     func testKeepBaseReturnsEmpty() async throws {
         let proposer = makeProposer(["KEEP_BASE", "KEEP_BASE"])
         let kept = try await proposer.propose(bundle: makeBundle(),

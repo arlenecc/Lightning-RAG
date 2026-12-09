@@ -84,6 +84,11 @@ public final class CompositeTool: AgentTool {
         }
         self.reservedKeyCollisions = reserved
         self.parameterTypeCollisions = typeCollisions
+        // 冲突不再静默通过：调试/测试构建立即失败，发布构建仍保留可查询诊断。
+        assert(reserved.isEmpty,
+               "\(name): 子工具声明了组合工具独占的 op 参数：\(reserved)")
+        assert(typeCollisions.isEmpty,
+               "\(name): 同名参数类型/枚举冲突：\(typeCollisions)")
         properties["op"] = ToolSupport.stringProperty(
             "选择要执行的动作：\(order.joined(separator: " / "))",
             enumValues: order)
@@ -96,6 +101,12 @@ public final class CompositeTool: AgentTool {
         return tool.shouldConfirm(forwardedArgs(args))
     }
 
+    /// 能力按实际 op 转发：file_tools(op=read) 仍可被只读模式放行，write/patch 会拒绝。
+    public func capabilities(for args: [String: JSONValue]) -> ToolCapabilities {
+        guard let tool = resolvedTool(args) else { return .readOnly }
+        return tool.capabilities(for: forwardedArgs(args))
+    }
+
     public func run(_ args: [String: JSONValue]) async throws -> ToolResult {
         let op = resolvedOp(args)
         if inferredFromQuery(args, op: op) {
@@ -103,7 +114,8 @@ public final class CompositeTool: AgentTool {
         }
         guard let tool = subcommands[op] else {
             return .fail(
-                "unknown op: \"\(op)\"（可用: \(orderedOps.joined(separator: "/"))）")
+                "unknown op: \"\(op)\"（可用: \(orderedOps.joined(separator: "/"))）",
+                kind: .permanent)
         }
         return try await tool.run(forwardedArgs(args))
     }

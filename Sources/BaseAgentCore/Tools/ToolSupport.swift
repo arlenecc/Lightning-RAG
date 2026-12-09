@@ -59,12 +59,17 @@ public enum ToolSupport {
 
     /// 构造工具参数 JSON Schema（type=object）。
     public static func objectSchema(properties: [String: JSONValue],
-                                    required: [String] = []) -> JSONValue {
-        .object([
+                                    required: [String] = [],
+                                    additionalProperties: Bool? = nil) -> JSONValue {
+        var object: [String: JSONValue] = [
             "type": .string("object"),
             "properties": .object(properties),
             "required": .array(required.map { .string($0) }),
-        ])
+        ]
+        if let additionalProperties {
+            object["additionalProperties"] = .bool(additionalProperties)
+        }
+        return .object(object)
     }
 
     /// `{"type":"string","description":...}` 参数项。
@@ -88,20 +93,43 @@ public enum ToolSupport {
         ])
     }
 
-    /// `{"type":"number","description":...}` 参数项。
-    public static func numberProperty(_ description: String) -> JSONValue {
-        .object([
+    /// `{"type":"number","description":...,"minimum":...,"maximum":...}` 参数项。
+    public static func numberProperty(_ description: String,
+                                      minimum: Double? = nil,
+                                      maximum: Double? = nil) -> JSONValue {
+        var object: [String: JSONValue] = [
             "type": .string("number"),
             "description": .string(description),
-        ])
+        ]
+        if let minimum { object["minimum"] = .double(minimum) }
+        if let maximum { object["maximum"] = .double(maximum) }
+        return .object(object)
+    }
+
+    /// `{"type":"integer","description":...,"minimum":...,"maximum":...}` 参数项。
+    public static func integerProperty(_ description: String,
+                                       minimum: Int? = nil,
+                                       maximum: Int? = nil) -> JSONValue {
+        var object: [String: JSONValue] = [
+            "type": .string("integer"),
+            "description": .string(description),
+        ]
+        if let minimum { object["minimum"] = .int(minimum) }
+        if let maximum { object["maximum"] = .int(maximum) }
+        return .object(object)
     }
 
     /// `{"type":"object","description":...}` 参数项（自由键值对，如 env 变量表）。
-    public static func objectProperty(_ description: String) -> JSONValue {
-        .object([
+    public static func objectProperty(_ description: String,
+                                      additionalProperties: Bool? = nil) -> JSONValue {
+        var object: [String: JSONValue] = [
             "type": .string("object"),
             "description": .string(description),
-        ])
+        ]
+        if let additionalProperties {
+            object["additionalProperties"] = .bool(additionalProperties)
+        }
+        return .object(object)
     }
 
     /// `{"type":"array","description":...,"items":...}` 参数项。
@@ -203,9 +231,27 @@ public enum ToolSupport {
         return "\(nsError.domain)(\(nsError.code)): \(nsError.localizedDescription)"
     }
 
+    /// 按错误文案分类：取消/超时/限流与网络错误优先，其余视为参数/权限类永久错误。
+    /// 工具可传更精确的 kind 覆盖此推断。
+    public static func errorKind(for error: Error) -> ToolErrorKind {
+        let text = errorText(error).lowercased()
+        if text.contains("cancel") || text.contains("取消") || text.contains("cancelled") {
+            return .needsUser
+        }
+        if text.contains("timeout") || text.contains("timed out") || text.contains("超时") {
+            return .executedUnknown
+        }
+        if text.contains("429") || text.contains("503")
+            || text.contains("rate limit") || text.contains("network")
+            || text.contains("连接失败") || text.contains("网络") {
+            return .retryable
+        }
+        return .permanent
+    }
+
     /// 统一把错误包装成失败结果。
-    public static func failure(_ error: Error) -> ToolResult {
-        .fail(errorText(error))
+    public static func failure(_ error: Error, kind: ToolErrorKind? = nil) -> ToolResult {
+        .fail(errorText(error), kind: kind ?? errorKind(for: error))
     }
 
     // MARK: 工作区路径安全

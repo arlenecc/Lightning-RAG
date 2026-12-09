@@ -349,6 +349,8 @@ public final class SkillSaveTool: AgentTool {
         + "主技能目录为 workspace/skills 时同时镜像）。仅当计划至少 3 步、"
         + "用户中途纠正或补充要求并全部完成时允许新建；更新已有技能不受限；"
         + "定时任务/无人值守任务不允许新建。"
+    public let capabilities = ToolCapabilities(
+        sideEffects: [.workspaceWrite, .modelState], idempotent: false, sharesModel: true)
     public let parameters: JSONValue = .object([
         "type": .string("object"),
         "properties": .object([

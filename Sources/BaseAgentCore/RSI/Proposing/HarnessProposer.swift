@@ -22,15 +22,18 @@ public final class HarnessProposer: Sendable {
     /// 超范围、违反三条作废规则的提案，并按编辑集合去重。
     /// 无证据（无失败签名）或 K≤0 时直接返回空。
     public func propose(bundle: EvidenceBundle, surface: EditableSurface,
-                        history: EditHistory, k: Int) async throws -> [Proposal] {
+                        history: EditHistory, k: Int,
+                        libraryHits: [ExperienceEntry] = []) async throws -> [Proposal] {
         guard !bundle.signatures.isEmpty, k > 0 else { return [] }
         let invK = (k + 1) / 2
         let domK = k / 2
         var kept: [Proposal] = []
         kept += try await runDimension(.INV, k: invK, bundle: bundle,
-                                       surface: surface, history: history)
+                                       surface: surface, history: history,
+                                       libraryHits: libraryHits)
         kept += try await runDimension(.DOM, k: domK, bundle: bundle,
-                                       surface: surface, history: history)
+                                       surface: surface, history: history,
+                                       libraryHits: libraryHits)
         // 同编辑集合的重复提案只留第一个。
         var seen: Set<String> = []
         return kept.filter { seen.insert($0.editKey).inserted }
@@ -39,15 +42,19 @@ public final class HarnessProposer: Sendable {
     // MARK: 单维度提案
 
     private func runDimension(_ scope: Scope, k: Int, bundle: EvidenceBundle,
-                              surface: EditableSurface,
-                              history: EditHistory) async throws -> [Proposal] {
+                              surface: EditableSurface, history: EditHistory,
+                              libraryHits: [ExperienceEntry]) async throws -> [Proposal] {
         guard k > 0 else { return [] }
         let session = scope == .INV ? invSession : domSession
-        let template = RolePrompts.proposerBase
+        var template = RolePrompts.proposerBase
             .replacingOccurrences(of: "{{DIMENSION}}", with: scope.rawValue)
             + "\n\n"
             + (scope == .INV ? RolePrompts.proposerINV : RolePrompts.proposerDOM)
-        let context = ContextBundle(items: [
+        // 命中经验时才追加占位段：基础模板保持不变（既有调用方无需提供该键）。
+        if !libraryHits.isEmpty {
+            template += "\n\n# 相关历史经验（可按情境复用，不得当作验收标准）\n{{library_hits}}"
+        }
+        var items: [String: String] = [
             "evidence_bundle": try Self.json(bundle),
             "editable_surface": Self.surfaceDescription(surface),
             "passing_behaviors": bundle.passingBehaviors.isEmpty
@@ -55,7 +62,11 @@ public final class HarnessProposer: Sendable {
             "edit_history": history.entries.isEmpty
                 ? "（空）" : history.summarize().joined(separator: "\n"),
             "K": String(k),
-        ])
+        ]
+        if !libraryHits.isEmpty {
+            items["library_hits"] = Self.formatLibraryHits(libraryHits)
+        }
+        let context = ContextBundle(items: items)
         let raw = try await session.run(template: template, context: context)
         if SessionOutput.isKeepBase(raw) { return [] }
         return try Self.parseProposals(raw, expectedScope: scope)
@@ -241,6 +252,15 @@ public final class HarnessProposer: Sendable {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         return String(decoding: try encoder.encode(bundle), as: UTF8.self)
+    }
+
+    /// 经验命中摘要：只呈现可迁移的 cue → lesson 与所涉组件，
+    /// 不暴露验收阈值/held-out/分数（键已纳入提案者白名单）。
+    static func formatLibraryHits(_ hits: [ExperienceEntry]) -> String {
+        hits.map { entry in
+            "- [\(entry.component)][\(entry.confidence.rawValue)] "
+                + "情境：\(entry.cue) → 操作：\(entry.lesson)"
+        }.joined(separator: "\n")
     }
 
     static func surfaceDescription(_ surface: EditableSurface) -> String {

@@ -281,6 +281,9 @@ public struct AgentConfig: Sendable {
     // 等价设置，其余维度默认禁用；只做「是否停止」判定，不参与消息渲染，
     // 不会触发 KV 重建。
     public var requestWallClockSeconds: Int = 0
+    /// MCP tools/call 独立超时（秒）；0 = 不设独立超时，仅跟随请求预算。
+    /// 默认 300 与旧硬编码等价，可通过配置放宽/收紧。
+    public var mcpToolCallTimeoutSeconds: Int = 300
     public var requestMaxToolCalls: Int = 0
     public var requestMaxCumulativeTokens: Int = 0
     public var requestMaxConsecutiveFailures: Int = 0
@@ -296,6 +299,9 @@ public struct AgentConfig: Sendable {
     /// 运行参数」行点选开启；关闭时零周期开销（工具日志落盘仍常开，
     /// 作为探针/挖掘的 L1 素材，但不会触发任何改进周期）。
     public var rsiEnabled: Bool = false
+    /// RSI 分阶段灰度：0=仅观察，1=提案 dryRun，2=允许合并，3=允许经验晋升。
+    /// 默认 0，保持“不自动自我修改”的安全行为；仅 rsiEnabled 时由协调器读取。
+    public var rsiCanaryStage: Int = 0
     // 工具硬策略：只读模式 / deny-list 默认关闭；硬拦截默认关闭，因为子串
     // 匹配可能误伤正常命令，需要显式开启并审阅规则后才生效。
     public var toolReadOnlyMode: Bool = false
@@ -881,12 +887,14 @@ public struct AgentConfig: Sendable {
         if let v = int("aux_kv_cache_max_tokens") { auxKvCacheMaxTokens = v }
         if let v = int("kernel_max_context_tokens") { kernelMaxContextTokens = v }
         if let v = int("request_wall_clock_seconds") { requestWallClockSeconds = v }
+        if let v = int("mcp_tool_call_timeout_seconds") { mcpToolCallTimeoutSeconds = v }
         if let v = int("request_max_tool_calls") { requestMaxToolCalls = v }
         if let v = int("request_max_cumulative_tokens") { requestMaxCumulativeTokens = v }
         if let v = int("request_max_consecutive_failures") { requestMaxConsecutiveFailures = v }
         if let v = int("request_max_rag_searches") { requestMaxRagSearches = v }
         if let v = bool("agent_trace_enabled") { agentTraceEnabled = v }
         if let v = bool("rsi_enabled") { rsiEnabled = v }
+        if let v = int("rsi_canary_stage") { rsiCanaryStage = min(3, max(0, v)) }
         if let v = bool("tool_read_only_mode") { toolReadOnlyMode = v }
         if let v = string("tool_deny_list") { toolDenyList = v }
         if let v = bool("tool_hard_deny_enabled") { toolHardDenyEnabled = v }
@@ -1465,12 +1473,14 @@ public struct AgentConfig: Sendable {
             "aux_kv_cache_int8": auxKvCacheInt8,
             "kernel_max_context_tokens": kernelMaxContextTokens,
             "request_wall_clock_seconds": requestWallClockSeconds,
+            "mcp_tool_call_timeout_seconds": mcpToolCallTimeoutSeconds,
             "request_max_tool_calls": requestMaxToolCalls,
             "request_max_cumulative_tokens": requestMaxCumulativeTokens,
             "request_max_consecutive_failures": requestMaxConsecutiveFailures,
             "request_max_rag_searches": requestMaxRagSearches,
             "agent_trace_enabled": agentTraceEnabled,
             "rsi_enabled": rsiEnabled,
+            "rsi_canary_stage": rsiCanaryStage,
             "tool_read_only_mode": toolReadOnlyMode,
             "tool_deny_list": toolDenyList,
             "tool_hard_deny_enabled": toolHardDenyEnabled,

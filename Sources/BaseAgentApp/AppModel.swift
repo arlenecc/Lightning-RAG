@@ -64,6 +64,65 @@ private final class ConfirmGuard: @unchecked Sendable {
     }
 }
 
+/// 维护任务注册表：应用侧所有可能占用模型 / RAG 引擎的 detached Task 统一登记。
+/// 同名任务再次启动会取消旧任务；配置切换与退出时统一 cancel + 有界 await，
+/// 避免旧任务在引擎关闭后继续写库或占用 GPU。
+private final class MaintenanceTaskRegistry: @unchecked Sendable {
+    /// 单次收尾等待预算：与外层 10s 看门狗对齐，多个任务并行等待。
+    static let defaultTimeoutNanos: UInt64 = 2_000_000_000
+
+    private let lock = NSLock()
+    private var tasks: [String: Task<Void, Never>] = [:]
+
+    @discardableResult
+    func register(_ key: String, _ task: Task<Void, Never>) -> Task<Void, Never> {
+        lock.lock()
+        let previous = tasks[key]
+        tasks[key] = task
+        lock.unlock()
+        previous?.cancel()
+        return task
+    }
+
+    func cancel(_ keys: Set<String>? = nil) {
+        lock.lock()
+        let snapshot: [Task<Void, Never>]
+        if let keys {
+            snapshot = tasks.filter { keys.contains($0.key) }.map(\.value)
+        } else {
+            snapshot = Array(tasks.values)
+        }
+        lock.unlock()
+        for task in snapshot { task.cancel() }
+    }
+
+    /// 同步取快照，避免在 async 上下文直接持有 NSLock（Swift 6 警告）。
+    private func snapshotTasks() -> [Task<Void, Never>] {
+        lock.lock(); defer { lock.unlock() }
+        return Array(tasks.values)
+    }
+
+    /// 等待已登记任务退出；超时只放行等待，不取消任务（调用方已先 cancel）。
+    func waitForExit(timeoutNanos: UInt64 = defaultTimeoutNanos) async {
+        let snapshot = snapshotTasks()
+        guard !snapshot.isEmpty else { return }
+        await withTaskGroup(of: Void.self) { group in
+            for task in snapshot {
+                group.addTask {
+                    _ = await Agent.waitForTaskExit(task, timeoutNanos: timeoutNanos)
+                }
+            }
+            for await _ in group {}
+        }
+    }
+
+    /// 统一入口：先取消再等待；等待超时后强制放行，避免退出/应用配置被卡死。
+    func cancelAndWait(timeoutNanos: UInt64 = defaultTimeoutNanos) async {
+        cancel()
+        await waitForExit(timeoutNanos: timeoutNanos)
+    }
+}
+
 /// 无人值守标志：定时任务执行期间置位。此时没有用户坐在屏幕前等待
 /// 确认弹窗，`confirm` 自动放行（并记录日志）、`askUser` 直接返回 nil。
 /// 与 `CancelFlag` 一样用锁做跨线程读取。
@@ -105,14 +164,17 @@ final class UICallbacks: AgentCallbacks, @unchecked Sendable {
     }
 
     func onToolStart(_ name: String, _ args: [String: JSONValue]) {
+        // UI 工具气泡属于日志展示副本；实际执行参数由 dispatcher 原样使用。
+        let safeArgs = LogRedactor.redact(args)
         DispatchQueue.main.async { [weak self] in
-            self?.model?.beginTool(name: name, args: args)
+            self?.model?.beginTool(name: name, args: safeArgs)
         }
     }
 
     func onToolEnd(_ name: String, _ result: ToolResult) {
+        let safeResult = LogRedactor.redact(result)
         DispatchQueue.main.async { [weak self] in
-            self?.model?.finishTool(name: name, result: result)
+            self?.model?.finishTool(name: name, result: safeResult)
         }
     }
 
@@ -249,7 +311,12 @@ final class UICallbacks: AgentCallbacks, @unchecked Sendable {
     }
 
     func onFinished() {
-        DispatchQueue.main.async { [weak self] in self?.model?.finishRun() }
+        // 旧回调没有代际信息：若在这里写 isRunning/cancelFlag，迟到回调会打穿
+        // 新一轮运行状态。运行状态统一由 AppViewModel 的 runTask completion
+        // 在代际校验通过后调用 finishRun() 收口；这里只做旁路日志/统计。
+        DispatchQueue.main.async { [weak self] in
+            self?.model?.appendLog("[request] Agent 完成回调（运行状态由 runTask 收口）")
+        }
     }
 
     private func runOnMain<T>(_ body: () -> T) -> T {
@@ -370,6 +437,26 @@ final class AppViewModel: ObservableObject {
     /// 给一次 5 秒宽限，避免把刚恢复的任务误判为「模型未加载」直接跳过。
     private var didWaitForInitialPreload = false
     private var syncTask: Task<Void, Never>?
+    /// 所有后台维护任务的统一登记处；具体业务指针（zoneSyncTask / syncTask 等）
+    /// 仍保留，供各功能自身做状态复位，生命周期收尾只看这个注册表。
+    private let maintenanceTasks = MaintenanceTaskRegistry()
+    private enum MaintenanceKey {
+        static let modelDownload = "model-download"
+        static let summarySession = "summary-session"
+        static let dedupePreview = "vector-dedupe-preview"
+        static let dedupeApply = "vector-dedupe-apply"
+        static let zoneDedupe = "zone-dedupe"
+        static let annPrepare = "ann-prepare"
+        static let annBuild = "ann-build"
+        static let annDrop = "ann-drop"
+        static let colbertANN = "colbert-ann"
+        static let zoneSync = "zone-sync"
+        static let backfill = "vector-backfill"
+        static let kgBuild = "kg-build"
+        static let entityResolution = "entity-resolution"
+        static let knowledgeSync = "knowledge-sync"
+        static let modelRestore = "model-restore"
+    }
     /// 多分区同步：当前分区同步 Task 与目标分区 id（供「停止同步」中断对应 engine）。
     private var zoneSyncTask: Task<Void, Never>?
     @Published private(set) var zoneSyncEngineID: String?
@@ -600,7 +687,7 @@ final class AppViewModel: ObservableObject {
         modelDownloadProgress = 0
         modelDownloadStatusText = L("正在获取模型文件列表…")
         let missing = missingDefaultModels
-        modelDownloadTask = Task { [weak self] in
+        let task = Task { [weak self] in
             do {
                 try await self?.runModelDownload(missing: missing)
             } catch is CancellationError {
@@ -624,6 +711,8 @@ final class AppViewModel: ObservableObject {
                 }
             }
         }
+        modelDownloadTask = task
+        maintenanceTasks.register(MaintenanceKey.modelDownload, task)
     }
 
     func cancelModelDownload() {
@@ -835,27 +924,51 @@ final class AppViewModel: ObservableObject {
         return cfg
     }
 
-    /// 按当前配置启用/停用 RSI 空闲自改进（Agent 重建后调用）。
+    /// 按当前配置启用/停用 RSI 空闲自改进，并把当前 agent.llm 交给协调器。
+    /// buildAgent / swapModel / 同步恢复模型后都要调用，避免协调器持有已降级/
+    /// 已卸载的旧实例。周期在跑时协调器内部会先 stopAndWait 再换引用。
     private func syncRSICoordinator() {
         guard let agent else {
             rsiCoordinator?.stop()
             rsiCoordinator = nil
             return
         }
-        if config.rsiEnabled {
-            if rsiCoordinator == nil {
-                rsiCoordinator = RSIAppCoordinator(
-                    llm: agent.llm, config: config, baseSystemPrompt: baseSystemPrompt,
-                    isBusy: { [weak self] in self?.isRunning ?? false },
-                    mainModelReady: { [weak self] in self?.mainModelLoaded ?? false },
-                    log: { [weak self] line in
-                        Task { @MainActor [weak self] in self?.appendLog(line) }
-                    })
-            }
-            rsiCoordinator?.sync(config: config, baseSystemPrompt: baseSystemPrompt)
-        } else {
+        guard config.rsiEnabled else {
             rsiCoordinator?.stop()
             rsiCoordinator = nil
+            return
+        }
+        let coordinator: RSIAppCoordinator
+        if let rsiCoordinator {
+            coordinator = rsiCoordinator
+        } else {
+            coordinator = RSIAppCoordinator(
+                llm: agent.llm, config: config, baseSystemPrompt: baseSystemPrompt,
+                isBusy: { [weak self] in self?.isRunning ?? false },
+                mainModelReady: { [weak self] in self?.mainModelLoaded ?? false },
+                log: { [weak self] line in
+                    Task { @MainActor [weak self] in self?.appendLog(line) }
+                })
+            rsiCoordinator = coordinator
+        }
+        let generation = configGeneration
+        Task { @MainActor [weak self] in
+            guard let self, self.rsiCoordinator === coordinator,
+                  self.configGeneration == generation,
+                  let currentAgent = self.agent else { return }
+            await coordinator.sync(config: self.config,
+                                   baseSystemPrompt: self.baseSystemPrompt,
+                                   llm: currentAgent.llm)
+        }
+    }
+
+    /// 配置切换/退出前取消所有分区引擎（含默认分区）的 ingest 与回填。
+    /// 单独抽成方法，避免在跨 actor 闭包里直接遍历非 Sendable 引擎触发编译诊断。
+    private func cancelAllZoneEngines() {
+        guard let agent else { return }
+        for engine in agent.zoneEngines.values {
+            engine.cancel()
+            engine.requestStopBackfill()
         }
     }
 
@@ -877,8 +990,11 @@ final class AppViewModel: ObservableObject {
         cancelFlag.set(true)
         oldTask?.cancel()
         Task { [weak self] in
+            // 统一取消/等待所有维护任务：旧 Agent 的引擎可能在同步/索引/回填中，
+            // 不先收口就 close 会让 detached Task 操作已释放实例。等待有 2s 上限。
+            await self?.maintenanceTasks.cancelAndWait()
             // 摘要会话可能正占用辅助模型与向量库；先等它收尾，再关闭旧 Agent。
-            await self?.stopSummaryIdleSession()
+            await self?.stopSummaryIdleSession(timeout: 2)
             _ = await oldTask?.value
             await MainActor.run {
                 guard let self else { return }
@@ -903,6 +1019,11 @@ final class AppViewModel: ObservableObject {
                 // 取消旧知识库同步，避免旧 agent 的 ingest 在 close 时占着锁，
                 // 导致连接迟迟不释放（close 会在同步结束后补关）。
                 self.agent?.ragEngine.cancel()
+                // 多分区各自有独立 cancel 标志与回填队列，必须逐个取消；
+                // 只停 zoneSyncTask 无法中断已经进入 ingest 的分区 engine。
+                self.zoneSyncTask?.cancel()
+                self.zoneSyncTask = nil
+                self.cancelAllZoneEngines()
                 // 检索阅读模式下若正在下载/加载 ColBERT 模型（几百 MB），配置切换会
                 // 重建 Agent；不取消旧 service 的下载任务，它会因 loadTask 引用环继续
                 // 写同一个 .part 文件，与重建后的新 service 争用导致下载反复失败。
@@ -1037,7 +1158,7 @@ final class AppViewModel: ObservableObject {
 
         Task { [weak self] in
             // 替换模型前先让闲时摘要释放对辅助模型的占用。
-            await self?.stopSummaryIdleSession()
+            await self?.stopSummaryIdleSession(timeout: 2)
             _ = await oldTask?.value
             guard let self, self.configGeneration == generation else { return }
             guard let agent = self.agent else {
@@ -1065,6 +1186,9 @@ final class AppViewModel: ObservableObject {
             case .main:
                 // 先释放旧主模型，再按新参数创建；辅助模型不受影响。
                 agent.switchLLM(UnloadedLLMService())
+                // 卸载完成即同步 RSI：协调器会先停掉在途周期再换引用，
+                // 不能在加载新模型的几秒里继续用已关闭的旧实例跑探针。
+                self.syncRSICoordinator()
                 LocalModelFactory.shared.unloadLLMCaches()
                 let service = LocalModelFactory.shared.makeLLM(config: newConfig)
                 do {
@@ -1073,6 +1197,7 @@ final class AppViewModel: ObservableObject {
                     }
                     guard self.configGeneration == generation else { return }
                     agent.switchLLM(service)
+                    self.syncRSICoordinator()
                     self.mainModelLoaded = true
                     let label = newConfig.localLLMModel.isEmpty
                         ? L("默认主模型") : newConfig.localLLMModel
@@ -1124,6 +1249,8 @@ final class AppViewModel: ObservableObject {
             }
 
             if self.configGeneration == generation {
+                // 主槽位已在卸载/装载两个边界同步；这里覆盖辅助槽位与配置变化。
+                self.syncRSICoordinator()
                 self.isModelLoading = false
                 // 单槽位重载前已取消空闲计时；重载结束后恢复闲时摘要调度。
                 if !self.isRunning { self.scheduleIdleUnload() }
@@ -1487,9 +1614,8 @@ final class AppViewModel: ObservableObject {
                 self.finishSummaryFilter()
                 self.flushBuffers()
                 self.finalizeStreaming(with: answer)
-                self.isRunning = false
-                self.statusText = L("就绪")
-                self.cancelFlag.set(false)
+                // 运行状态只在这里（代际校验后）收口，Agent 的 onFinished 只是旁路日志。
+                self.finishRun()
                 // 本轮对话结束：空闲计时从此刻起算（RSI 周期候选窗口）。
                 self.rsiCoordinator?.noteUserInteraction()
                 self.refreshRAGStatus()
@@ -1502,23 +1628,30 @@ final class AppViewModel: ObservableObject {
     /// 不做这步直接退出，MLX 的 asyncEval 会与进程退出并发而崩溃。
     func prepareForTermination() async {
         cancelIdleUnload()
+        // 维护任务统一先 cancel 再等（最多 2s，超时强制放行）。
+        await maintenanceTasks.cancelAndWait()
         // RSI 后台周期可能正在跑探针（含 LLM 生成）；停止后等它退出，
-        // 否则它会在模型卸载/退出时继续占用 GPU。带超时兜底。
+        // 否则它会在模型卸载/退出时继续占用 GPU。带 3s 超时兜底。
         if let rsi = rsiCoordinator {
             await rsi.stopAndWait()
             rsiCoordinator = nil
         }
         // 等待闲时摘要会话退出并卸载临时辅助模型，避免和退出流程并发。
-        // 带 3s 超时：会话卡在 GPU 上时不能把退出流程一起拖死。
-        await stopSummaryIdleSession(timeout: 3)
+        // 带 2s 超时：会话卡在 GPU 上时不能把退出流程一起拖死。
+        await stopSummaryIdleSession(timeout: 2)
         cancelFlag.set(true)
         runGeneration += 1
         let running = runTask
         runTask = nil
         running?.cancel()
         agent?.ragEngine.cancel()
+        maintenanceTasks.cancel()
         syncTask?.cancel()
-        _ = await running?.value
+        if let running {
+            // 退出不能被卡死的生成无限拖延；2s 后强制继续卸载。
+            let exited = await Agent.waitForTaskExit(running, timeoutNanos: 2_000_000_000)
+            if !exited { appendLog("[exit] 在途生成 2s 未退出，继续卸载模型") }
+        }
         if let agent {
             await agent.shutdownForTermination()
         }
@@ -1678,8 +1811,6 @@ final class AppViewModel: ObservableObject {
                 self.finishSummaryFilter()
                 self.flushBuffers()
                 self.finalizeStreaming(with: answer)
-                self.statusText = L("就绪")
-                self.cancelFlag.set(false)
                 self.refreshRAGStatus()
                 self.scheduleIdleUnload()
                 let summary = Self.scheduledResultSummary(answer)
@@ -1687,7 +1818,8 @@ final class AppViewModel: ObservableObject {
                 self.appendLog("[schedule] 任务「\(task.title)」执行完成：\(summary)")
                 // 最后再置空闲：didSet 会立刻启动排队的用户消息/下一个定时任务，
                 // 提前置 false 会让本方法的收尾语句覆盖新任务的“思考中…”状态。
-                self.isRunning = false
+                // finishRun 统一收口 isRunning/statusText/cancelFlag。
+                self.finishRun()
             }
         }
     }
@@ -1816,7 +1948,7 @@ final class AppViewModel: ObservableObject {
         }
         let mode: BookSummaryMode = canUseResident ? .resident : .temporary
         bookSummaryStatusText = L("章节摘要：准备中…")
-        summarySessionTask = Task.detached(priority: .utility) { [weak self, weak agent] in
+        let task = Task.detached(priority: .utility) { [weak self, weak agent] in
             guard let agent, !Task.isCancelled else { return }
             // 日志闭包会在会话期间多次逃逸执行；先取不可变弱引用，
             // 避免嵌套 Task 直接捕获外层并发闭包里的 var self。
@@ -1936,6 +2068,8 @@ final class AppViewModel: ObservableObject {
                 self.bookSummaryStatusText = L("章节摘要：空闲")
             }
         }
+        summarySessionTask = task
+        maintenanceTasks.register(MaintenanceKey.summarySession, task)
     }
 
     /// 请求停止摘要会话；不等待完成，供前台操作即时取消。
@@ -2217,7 +2351,7 @@ final class AppViewModel: ObservableObject {
         isDeduplicating = true
         statusText = L("正在扫描重复向量…")
         let target = ObjectIdentifier(agent)
-        Task.detached(priority: .utility) { [weak self] in
+        let task = Task.detached(priority: .utility) { [weak self] in
             // 摘要会话与向量维护共用同一个 SQLite 库；先等它退出，
             // 避免维护期间仍有摘要写入或在途模型调用。
             await self?.stopSummaryIdleSession()
@@ -2279,6 +2413,7 @@ final class AppViewModel: ObservableObject {
                 }
             }
         }
+        maintenanceTasks.register(MaintenanceKey.dedupePreview, task)
     }
 
     /// 用户确认后执行实际删除。
@@ -2294,7 +2429,7 @@ final class AppViewModel: ObservableObject {
         isDeduplicating = true
         statusText = L("正在清理重复向量…")
         appendLog("[rag] 开始向量去重：清理重复切片，保留入库时间最早的一份")
-        Task.detached(priority: .utility) { [weak self] in
+        let task = Task.detached(priority: .utility) { [weak self] in
             // 确认弹窗期间配置可能已切换；真正删除前再等摘要会话退出并校验
             // 目标 Agent 仍然有效，避免旧引擎继续操作已关闭/已换配置的库。
             await self?.stopSummaryIdleSession()
@@ -2341,6 +2476,7 @@ final class AppViewModel: ObservableObject {
                 self.scheduleIdleUnload()
             }
         }
+        maintenanceTasks.register(MaintenanceKey.dedupeApply, task)
     }
 
     private func confirmVectorDedupe(_ preview: VectorDedupPreview) -> Bool {
@@ -2400,7 +2536,7 @@ final class AppViewModel: ObservableObject {
         isBuildingANN = true
         statusText = L("正在读取向量索引状态…")
         let target = ObjectIdentifier(agent)
-        Task.detached(priority: .utility) { [weak self] in
+        let task = Task.detached(priority: .utility) { [weak self] in
             // 摘要会话会周期性借用辅助模型；先让它退出，避免构建期间还有
             // 后台模型调用，也避免配置切换后旧引擎与新 Agent 同时访问库。
             await self?.stopSummaryIdleSession()
@@ -2458,6 +2594,7 @@ final class AppViewModel: ObservableObject {
                 self.performANNIndexBuild(agent: agent, target: target)
             }
         }
+        maintenanceTasks.register(MaintenanceKey.annPrepare, task)
     }
 
     /// 用户确认后真正启动构建：进度写状态栏，逐块日志由引擎按 10s 限流输出。
@@ -2475,7 +2612,7 @@ final class AppViewModel: ObservableObject {
         statusText = L("正在构建二值 ANN 与主向量 ANN 索引…")
         appendLog("[rag] 开始构建\(label)：分块 IVF，块内 k-means + 量化；"
             + L("构建期间知识检索与状态查询不受影响"))
-        Task.detached(priority: .utility) { [weak self] in
+        let task = Task.detached(priority: .utility) { [weak self] in
             // 确认重建弹窗可能停留很久；真正开跑前再等摘要退出并校验目标
             // Agent，防止旧引擎在配置切换后继续写同一份索引。
             await self?.stopSummaryIdleSession()
@@ -2531,6 +2668,7 @@ final class AppViewModel: ObservableObject {
                 self.scheduleIdleUnload()
             }
         }
+        maintenanceTasks.register(MaintenanceKey.annBuild, task)
     }
 
     /// 停止 ANN 索引构建。已写完的块保留，下次构建从断点（rowid 水位）继续。
@@ -2567,7 +2705,7 @@ final class AppViewModel: ObservableObject {
         colbertANNCancelFlag.set(false)
         let target = ObjectIdentifier(agent)
         let cancelledCheck = { [colbertANNCancelFlag] in colbertANNCancelFlag.isCancelled }
-        colbertANNBuildTask = Task.detached(priority: .utility) { [weak self] in
+        let task = Task.detached(priority: .utility) { [weak self] in
             let result: Result<String, Error>
             do {
                 let summary = try await agent.ragEngine
@@ -2597,6 +2735,8 @@ final class AppViewModel: ObservableObject {
                 self.isBuildingColbertANN = false
             }
         }
+        colbertANNBuildTask = task
+        maintenanceTasks.register(MaintenanceKey.colbertANN, task)
     }
 
     /// 停止 ColBERT ANN 索引构建：块间生效，已写块保留，下次从水位续建。
@@ -2672,6 +2812,7 @@ final class AppViewModel: ObservableObject {
             }
         }
         zoneSyncTask = task
+        maintenanceTasks.register(MaintenanceKey.zoneSync, task)
     }
 
     /// 一键同步所有启用的知识分区：统一卸载一次模型，串行同步各分区（避免
@@ -2763,6 +2904,7 @@ final class AppViewModel: ObservableObject {
             }
         }
         zoneSyncTask = task
+        maintenanceTasks.register(MaintenanceKey.zoneSync, task)
     }
 
     /// 对指定源目录的知识分区做向量去重。
@@ -2772,7 +2914,7 @@ final class AppViewModel: ObservableObject {
         let engine = zone.flatMap { agent.zoneEngines[$0.id] } ?? agent.ragEngine
         isDeduplicating = true
         statusText = L("知识分区向量去重中…")
-        Task.detached(priority: .utility) { [weak self] in
+        let task = Task.detached(priority: .utility) { [weak self] in
             let stats = try? engine.deduplicateVectors()
             await MainActor.run { [weak self] in
                 guard let self else { return }
@@ -2781,6 +2923,7 @@ final class AppViewModel: ObservableObject {
                 self.refreshRAGStatus()
             }
         }
+        maintenanceTasks.register(MaintenanceKey.zoneDedupe, task)
     }
 
     /// 手动补做当前模式的向量/编码：入队缺失项并启动后台回填。
@@ -2795,7 +2938,7 @@ final class AppViewModel: ObservableObject {
         // 启动/同步路径自动覆盖，只补主引擎会让分区长期缺向量。
         let engines = ([agent.ragEngine]
             + agent.zoneEngines.values.filter { $0 !== agent.ragEngine })
-        Task.detached(priority: .utility) { [weak self] in
+        let task = Task.detached(priority: .utility) { [weak self] in
             let enqueued = engines.reduce(0) { $0 + $1.requestVectorBackfill() }
             // 等后台回填告一段落（最多 ~90 秒），期间定期刷新状态文本。
             for i in 0..<30 {
@@ -2818,6 +2961,7 @@ final class AppViewModel: ObservableObject {
                 self.refreshRAGStatus()
             }
         }
+        maintenanceTasks.register(MaintenanceKey.backfill, task)
     }
 
     // MARK: 知识图谱
@@ -2895,7 +3039,7 @@ final class AppViewModel: ObservableObject {
         isBuildingKG = true
         statusText = L("正在构建知识图谱…")
         let target = ObjectIdentifier(agent)
-        kgBuildTask = Task.detached(priority: .utility) { [weak self] in
+        let task = Task.detached(priority: .utility) { [weak self] in
             await self?.stopSummaryIdleSession()
             let stillValid: Bool = await MainActor.run { [weak self] in
                 guard let self, self.isBuildingKG, let current = self.agent,
@@ -2941,6 +3085,8 @@ final class AppViewModel: ObservableObject {
                 self.scheduleIdleUnload()
             }
         }
+        kgBuildTask = task
+        maintenanceTasks.register(MaintenanceKey.kgBuild, task)
     }
 
     /// 停止知识图谱构建。
@@ -2976,7 +3122,7 @@ final class AppViewModel: ObservableObject {
         isResolvingEntities = true
         statusText = L("正在对知识图谱做实体消歧…")
         let target = ObjectIdentifier(agent)
-        Task.detached(priority: .utility) { [weak self] in
+        let task = Task.detached(priority: .utility) { [weak self] in
             await self?.stopSummaryIdleSession()
             let stillValid: Bool = await MainActor.run { [weak self] in
                 guard let self, self.isResolvingEntities,
@@ -3016,6 +3162,7 @@ final class AppViewModel: ObservableObject {
                 }
             }
         }
+        maintenanceTasks.register(MaintenanceKey.entityResolution, task)
     }
 
     private func confirmANNIndexRebuild(_ status: ANNIndexStatus,
@@ -3052,7 +3199,7 @@ final class AppViewModel: ObservableObject {
         isBuildingANN = true
         statusText = L("正在删除向量索引…")
         appendLog("[rag] 开始删除 ANN 与二值 ANN 索引（删除后检索回退精确扫描）")
-        Task.detached(priority: .utility) { [weak self] in
+        let task = Task.detached(priority: .utility) { [weak self] in
             // 与构建/去重路径保持一致：先等摘要会话退出，再校验目标 Agent。
             await self?.stopSummaryIdleSession()
             let stillValid: Bool = await MainActor.run { [weak self] in
@@ -3099,6 +3246,7 @@ final class AppViewModel: ObservableObject {
                 self.scheduleIdleUnload()
             }
         }
+        maintenanceTasks.register(MaintenanceKey.annDrop, task)
     }
 
     private func showInfoAlert(title: String, message: String) {
@@ -3259,7 +3407,7 @@ final class AppViewModel: ObservableObject {
         }
         statusText = rebuildVector ? L("正在重建向量库…") : (force ? L("强制同步知识库…") : L("同步知识库…"))
         let syncGen = generation
-        syncTask = Task.detached(priority: .userInitiated) { [weak self, weak agent] in
+        let task = Task.detached(priority: .userInitiated) { [weak self, weak agent] in
             guard let agent else {
                 await MainActor.run { [weak self] in
                     guard let self, self.syncGeneration == syncGen else { return }
@@ -3342,11 +3490,15 @@ final class AppViewModel: ObservableObject {
             if shouldRestore {
                 // 同步 Task 可能刚被「停止同步」取消；恢复必须放到新 Task，
                 // 否则 warmup 中的 Task.checkCancellation 会立即抛错显示「预热失败」。
-                Task.detached { [weak self] in
-                    await self?.resumeModelsAfterSync(main: wasMain, aux: wasAux)
+                let restoreTask = Task.detached { [weak self] in
+                    guard let self else { return }
+                    await self.resumeModelsAfterSync(main: wasMain, aux: wasAux)
                 }
+                self?.maintenanceTasks.register(MaintenanceKey.modelRestore, restoreTask)
             }
         }
+        syncTask = task
+        maintenanceTasks.register(MaintenanceKey.knowledgeSync, task)
     }
 
     /// 知识同步前卸载主/辅模型，释放权重、KV cache 与 MLX 缓冲。
@@ -3387,6 +3539,8 @@ final class AppViewModel: ObservableObject {
         statusText = L("同步结束，重新加载模型…")
         if main, agent.llm is UnloadedLLMService {
             agent.switchLLM(LocalModelFactory.shared.makeLLM(config: config))
+            // 同步恢复的模型实例也要交给 RSI，防止探针继续持有卸载占位服务。
+            syncRSICoordinator()
         }
         if shouldLoadAux, agent.auxLLM == nil {
             agent.auxLLM = LocalModelFactory.shared.makeAuxLLM(config: config)

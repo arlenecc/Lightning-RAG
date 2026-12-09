@@ -217,6 +217,8 @@ public final class FileWriteTool: AgentTool {
         "Write text content to a file inside the workspace, creating parent directories."
     /// 锁定在 workspace 内，无法影响系统/其他文件。
     public let destructive = false
+    public let capabilities = ToolCapabilities(
+        sideEffects: [.workspaceWrite], idempotent: false, sharesModel: false)
 
     private let config: AgentConfig
 
@@ -281,6 +283,9 @@ public final class FileModifyTool: AgentTool {
         + "`old` must match exactly (whitespace/indentation); use file_tools(op=\"read\") first. "
         + "Set replace_all=true to replace every occurrence."
     public let destructive = false
+    // `patch` 与 `modify` 共用本实现：阶段一对 patch 的确认/只读兜底不可回退。
+    public let capabilities = ToolCapabilities(
+        sideEffects: [.workspaceWrite], idempotent: false, sharesModel: false)
 
     private let config: AgentConfig
 

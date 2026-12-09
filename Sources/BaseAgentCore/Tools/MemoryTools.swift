@@ -99,6 +99,16 @@ public final class MemoryGraphTool: AgentTool {
         return op == "clear" || op == "delete_entity"
     }
 
+    public func capabilities(for args: [String: JSONValue]) -> ToolCapabilities {
+        let op = args.trimmedString("graph_op")
+        let writes: Set<String> = ["create_entity", "add_observations",
+                                   "create_relation", "delete_entity", "clear"]
+        return writes.contains(op)
+            ? ToolCapabilities(sideEffects: [.workspaceWrite, .modelState],
+                               idempotent: false, sharesModel: true)
+            : .readOnly
+    }
+
     public func run(_ args: [String: JSONValue]) async throws -> ToolResult {
         let op = args.trimmedString("graph_op")
         switch op {

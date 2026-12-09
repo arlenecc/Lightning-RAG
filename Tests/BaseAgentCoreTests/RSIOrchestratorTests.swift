@@ -244,6 +244,19 @@ final class SPAROrchestratorTests: XCTestCase {
         XCTAssertEqual(try components.currentVersion(), outcome.report.hAfter)
         let mergeRecord = root.appendingPathComponent("proposals/merge_cycle_0001.json")
         XCTAssertTrue(FileManager.default.fileExists(atPath: mergeRecord.path))
+        // 可重放审计：摘要仍是 cycle_0001.json，明细落 cycle_0001/。
+        let detail = root.appendingPathComponent("reports/cycle_0001", isDirectory: true)
+        for name in ["report.json", "base_suite.json", "cand_suites.json", "per_probe.json",
+                     "sign_tests.json", "decisions.json", "backcheck.json", "config.json",
+                     "fixtures.json", "llm_outputs.json", "audit.json"] {
+            XCTAssertTrue(FileManager.default.fileExists(atPath:
+                detail.appendingPathComponent(name).path), "缺少审计文件 \(name)")
+        }
+        let audit = try XCTUnwrap(outcome.audit)
+        XCTAssertTrue(audit.llmOutputs.contains { $0.role == "角色 D" })
+        XCTAssertTrue(audit.llmOutputs.contains { $0.role == "角色 E" })
+        XCTAssertTrue(audit.llmOutputs.contains { $0.role == "角色 F" })
+        XCTAssertFalse(audit.perProbe.isEmpty)
     }
 
     // MARK: ③ 抢占 → 检查点 → 续跑

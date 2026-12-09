@@ -298,6 +298,35 @@ public struct ToolResult: Sendable {
 
 // MARK: - Tool protocol
 
+/// 工具运行时可声明的副作用类别。只读模式按此集合判定，避免只靠工具名猜测。
+public enum SideEffect: String, Sendable, Hashable {
+    case workspaceWrite
+    case externalWrite
+    case modelState
+    case processExecution
+    case scheduledTask
+    case delegation
+    case mcpCall
+}
+
+/// 工具能力声明：默认空副作用 + 幂等 + 不共享模型状态，协议扩展保证现有工具
+/// 无需改写；有写副作用的工具显式覆盖。
+public struct ToolCapabilities: Sendable {
+    public let sideEffects: Set<SideEffect>
+    public let idempotent: Bool
+    public let sharesModel: Bool
+
+    public init(sideEffects: Set<SideEffect> = [],
+                idempotent: Bool = true,
+                sharesModel: Bool = false) {
+        self.sideEffects = sideEffects
+        self.idempotent = idempotent
+        self.sharesModel = sharesModel
+    }
+
+    public static let readOnly = ToolCapabilities()
+}
+
 public protocol AgentTool: AnyObject {
     var name: String { get }
     var description: String { get }
@@ -305,12 +334,18 @@ public protocol AgentTool: AnyObject {
     var parameters: JSONValue { get }
     /// 是否可能影响工作区外的系统/文件。
     var destructive: Bool { get }
+    /// 工具的默认能力；组合工具/带 op 的工具应优先使用 `capabilities(for:)`。
+    var capabilities: ToolCapabilities { get }
+    /// 按实际调用参数解析能力（如 file_tools 的 op=read 无副作用、write 有副作用）。
+    func capabilities(for args: [String: JSONValue]) -> ToolCapabilities
     func shouldConfirm(_ args: [String: JSONValue]) -> Bool
     func run(_ args: [String: JSONValue]) async throws -> ToolResult
 }
 
 public extension AgentTool {
     var destructive: Bool { false }
+    var capabilities: ToolCapabilities { .readOnly }
+    func capabilities(for args: [String: JSONValue]) -> ToolCapabilities { capabilities }
     func shouldConfirm(_ args: [String: JSONValue]) -> Bool { destructive }
     var schema: JSONValue {
         .object([
@@ -782,6 +817,16 @@ public enum AgentLog {
             FileHandle.standardError.write((line + "\n").data(using: .utf8)!)
             Self.appendToFile(line)
             if let local { local(line) } else { sink?(line) }
+        }
+    }
+
+    /// 只落盘：不写 stderr、不触发 UI sink。
+    /// 内核门控日志已经通过 KernelRuntime.log → callbacks.onLog 进 UI，
+    /// 这里补一份磁盘留痕而不重复刷屏。
+    public static func fileOnly(_ message: String) {
+        queue.sync {
+            let line = "[\(Self.timestamp())] \(message)"
+            Self.appendToFile(line)
         }
     }
 

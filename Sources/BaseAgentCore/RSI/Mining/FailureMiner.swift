@@ -7,6 +7,12 @@ import Foundation
 // 结果落 signatures/（每周期一个 JSON），供提案者与周期报告审计。
 
 public final class FailureMiner: Sendable {
+    /// 单次挖掘送入角色会话的硬预算。每侧最多 16 条轨迹，
+    /// 失败侧 18k 字符 / 通过侧 6k 字符，超出即按确定性顺序丢弃末尾轨迹。
+    public static let maxTrajectoriesPerSide = 16
+    public static let maxFailedDigestChars = 18_000
+    public static let maxPassingDigestChars = 6_000
+
     private let session: RoleSession
     private let signaturesRoot: URL
 
@@ -20,13 +26,25 @@ public final class FailureMiner: Sendable {
     /// 挖掘失败签名：取失败轨迹 → 会话 D 聚类 → 确定性过滤与排序 → 落盘。
     /// 无失败轨迹时直接返回空（不调用 LLM）。
     public func mine(_ trajectories: [Trajectory], cycle: Int) async throws -> [FailureSignature] {
-        let failed = trajectories.filter { !$0.passed }
+        let orderedFailed = trajectories.filter { !$0.passed }.sorted { lhs, rhs in
+            if lhs.check.score != rhs.check.score { return lhs.check.score < rhs.check.score }
+            if lhs.probeId != rhs.probeId { return lhs.probeId < rhs.probeId }
+            return lhs.rep < rhs.rep
+        }
+        let failed = Array(orderedFailed.prefix(Self.maxTrajectoriesPerSide))
         guard !failed.isEmpty else { return [] }
-        let passing = trajectories.filter(\.passed)
+        let orderedPassing = trajectories.filter(\.passed).sorted { lhs, rhs in
+            if lhs.check.score != rhs.check.score { return lhs.check.score > rhs.check.score }
+            if lhs.probeId != rhs.probeId { return lhs.probeId < rhs.probeId }
+            return lhs.rep < rhs.rep
+        }
+        let passing = Array(orderedPassing.prefix(Self.maxTrajectoriesPerSide))
 
         let context = ContextBundle(items: [
-            "failed_trajectories": try Self.digestJSON(failed),
-            "passing_trajectories": try Self.digestJSON(passing),
+            "failed_trajectories": try Self.digestJSON(
+                failed, maxChars: Self.maxFailedDigestChars),
+            "passing_trajectories": try Self.digestJSON(
+                passing, maxChars: Self.maxPassingDigestChars),
         ])
         let raw = try await session.run(template: RolePrompts.miner, context: context)
 
@@ -120,13 +138,41 @@ private struct TrajectoryDigest: Codable {
         self.elapsedSec = t.terminalState.elapsedSec
         self.failedAssertions = t.check.reasons
         self.score = t.check.score
-        self.toolCalls = t.toolCalls.prefix(60).enumerated().map { index, call in
+        self.toolCalls = t.toolCalls.prefix(12).enumerated().map { index, call in
             ToolCallDigest(step: index,
                            name: call.name,
                            success: call.success,
-                           error: String(call.error.prefix(200)),
-                           output: String(call.output.prefix(300)))
+                           error: String(call.error.prefix(160)),
+                           output: String(call.output.prefix(240)))
         }
+    }
+
+    init(probeId: String, harnessVersion: String, rep: Int, exit: String,
+         steps: Int, elapsedSec: Double, failedAssertions: [String], score: Double,
+         toolCalls: [ToolCallDigest]) {
+        self.probeId = probeId
+        self.harnessVersion = harnessVersion
+        self.rep = rep
+        self.exit = exit
+        self.steps = steps
+        self.elapsedSec = elapsedSec
+        self.failedAssertions = failedAssertions
+        self.score = score
+        self.toolCalls = toolCalls
+    }
+
+    /// 超出总预算时作为最后一条写入，保证 JSON 仍可解析且截断可见。
+    static func truncationMarker(dropped: Int) -> TrajectoryDigest {
+        TrajectoryDigest(
+            probeId: "__rsi_digest_truncated__",
+            harnessVersion: "budget",
+            rep: 0,
+            exit: "truncated",
+            steps: dropped,
+            elapsedSec: 0,
+            failedAssertions: ["已按确定性顺序丢弃 \(dropped) 条轨迹以控制挖掘 prompt 预算"],
+            score: 0,
+            toolCalls: [])
     }
 }
 
@@ -187,12 +233,28 @@ private struct ValidatedSignatures {
     let list: [FailureSignature]
 }
 
-private extension FailureMiner {
-    static func digestJSON(_ trajectories: [Trajectory]) throws -> String {
+extension FailureMiner {
+    /// 逐条累加并在超预算时丢弃末尾轨迹，避免 60 条轨迹 × 多条工具输出
+    /// 组合成 80k+ token 的挖掘 prompt。输出始终是合法 JSON 数组。
+    static func digestJSON(_ trajectories: [Trajectory], maxChars: Int) throws -> String {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        let digests = trajectories.map(TrajectoryDigest.init)
-        return String(decoding: try encoder.encode(digests), as: UTF8.self)
+        var selected: [TrajectoryDigest] = []
+        var dropped = 0
+        // 为截断标记预留空间，保证追加标记后仍不越界。
+        let reserve = String(decoding: try encoder.encode(
+            [TrajectoryDigest.truncationMarker(dropped: 0)]), as: UTF8.self).count
+        let effectiveMax = max(1_000, maxChars - reserve)
+        for trajectory in trajectories {
+            selected.append(TrajectoryDigest(trajectory))
+            let text = String(decoding: try encoder.encode(selected), as: UTF8.self)
+            if text.count > effectiveMax {
+                selected.removeLast()
+                dropped += 1
+            }
+        }
+        if dropped > 0 { selected.append(.truncationMarker(dropped: dropped)) }
+        return String(decoding: try encoder.encode(selected), as: UTF8.self)
     }
 }
 

@@ -22,6 +22,9 @@ public final class ShellRunTool: AgentTool {
         + "To read omitted parts, use the exact retrieval commands printed in the result "
         + "hint (shell_run sed -n 'A,Bp' by line range; file_tools only works for small logs)."
     public let destructive = true
+    public let capabilities = ToolCapabilities(
+        sideEffects: [.workspaceWrite, .externalWrite, .processExecution],
+        idempotent: false, sharesModel: false)
 
     private let config: AgentConfig
     private let callbacks: AgentCallbacks?
@@ -33,7 +36,8 @@ public final class ShellRunTool: AgentTool {
                 "command": ToolSupport.stringProperty(
                     "Shell command to execute (may include pipes, redirects, etc.)."),
                 "timeout": ToolSupport.numberProperty(
-                    "Timeout in seconds (default \(defaultTimeout))."),
+                    "Timeout in seconds (default \(defaultTimeout)).",
+                    minimum: ToolSupport.minTimeout, maximum: ToolSupport.maxTimeout),
                 "workdir": ToolSupport.stringProperty(
                     "Optional working directory inside the workspace (default: workspace root)."),
                 "shell": ToolSupport.stringProperty(
@@ -41,7 +45,7 @@ public final class ShellRunTool: AgentTool {
                 "env": ToolSupport.objectProperty(
                     "Extra environment variables for this command, e.g. {\"FOO\": \"1\"}."),
             ],
-            required: ["command"])
+            required: ["command"], additionalProperties: false)
     }
 
     public init(config: AgentConfig, callbacks: AgentCallbacks?, registry: ToolRegistry? = nil) {
@@ -76,7 +80,7 @@ public final class ShellRunTool: AgentTool {
             var isDirectory: ObjCBool = false
             guard FileManager.default.fileExists(atPath: workdir, isDirectory: &isDirectory),
                   isDirectory.boolValue else {
-                return .fail("workdir does not exist: \(workdirArg)")
+                return .fail("workdir does not exist: \(workdirArg)", kind: .permanent)
             }
 
             // 解释器选择：默认 POSIX sh（保持历史行为兼容）；模型显式要 bash
@@ -87,7 +91,8 @@ public final class ShellRunTool: AgentTool {
             case "bash", "/bin/bash": executable = "/bin/bash"
             case "sh", "/bin/sh", "": executable = "/bin/sh"
             default:
-                return .fail("Unsupported shell \"\(shellName)\"（仅支持 sh / bash）")
+                return .fail("Unsupported shell \"\(shellName)\"（仅支持 sh / bash）",
+                             kind: .permanent)
             }
 
             // 附加环境变量：合并到 ToolProcessRunner 的净化环境之上。
@@ -99,7 +104,8 @@ public final class ShellRunTool: AgentTool {
                     guard !trimmed.isEmpty, trimmed.allSatisfy({
                         $0.isLetter || $0.isNumber || $0 == "_"
                     }), !trimmed.first!.isNumber else {
-                        return .fail("Invalid env key: \(key)（仅允许字母/数字/下划线，且不以数字开头）")
+                        return .fail("Invalid env key: \(key)（仅允许字母/数字/下划线，且不以数字开头）",
+                                     kind: .permanent)
                     }
                     extraEnv[trimmed] = ToolSupport.coerceString(value)
                 }
@@ -134,7 +140,7 @@ public final class ShellRunTool: AgentTool {
 
             if let launchError = outcome.launchError {
                 log.discard()
-                return .fail(launchError)
+                return .fail(launchError, kind: .permanent)
             }
 
             let duration = Date().timeIntervalSince(startedAt)
@@ -162,23 +168,47 @@ public final class ShellRunTool: AgentTool {
                 shortError = "进程未能被回收（可能仍在运行或被信号终止）"
             }
             let succeeded = !outcome.cancelled && !outcome.timedOut && outcome.exitCode == 0
+            let failureKind: ToolErrorKind? = succeeded ? nil : {
+                if outcome.cancelled { return .needsUser }
+                if outcome.timedOut { return .executedUnknown }
+                // 没有回收到退出码时进程可能仍持有副作用，禁止按可重试处理。
+                return outcome.exitCode == nil ? .executedUnknown : .permanent
+            }()
             return ToolResult(
                 success: succeeded,
                 output: processed.rendered,
                 error: succeeded ? "" : shortError,
-                contextProcessed: true)
+                contextProcessed: true,
+                errorKind: failureKind)
         } catch {
-            return ToolSupport.failure(error)
+            return ToolSupport.failure(error, kind: ToolSupport.errorKind(for: error))
         }
     }
 
     /// sandbox-exec 的 SBPL 配置：默认放行（保持命令可用性），只收紧文件写入——
     /// 仅允许工作区、临时目录与常见设备节点写入。网络/进程/读取均沿用默认允许，
     /// 避免 profile 过严导致正常命令莫名失败。
-    private static func sandboxProfile(workspace: String) -> String {
+    static func sandboxProfile(workspace: String) -> String {
         func escape(_ path: String) -> String {
-            path.replacingOccurrences(of: "\\", with: "\\\\")
-                .replacingOccurrences(of: "\"", with: "\\\"")
+            var out = ""
+            out.reserveCapacity(path.count)
+            for scalar in path.unicodeScalars {
+                switch scalar {
+                case "\\": out += "\\\\"
+                case "\"": out += "\\\""
+                case "\n": out += "\\n"
+                case "\r": out += "\\r"
+                case "\t": out += "\\t"
+                default:
+                    // SBPL 字符串里裸控制字符会破坏 profile；用十六进制转义保留原路径语义。
+                    if scalar.value < 0x20 || scalar.value == 0x7f {
+                        out += String(format: "\\x%02x", scalar.value)
+                    } else {
+                        out.unicodeScalars.append(scalar)
+                    }
+                }
+            }
+            return out
         }
         let ws = escape(workspace)
         return """

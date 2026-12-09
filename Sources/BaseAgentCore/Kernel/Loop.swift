@@ -444,13 +444,10 @@ public final class KernelLoop {
             }
             // 请求级预算（默认全禁用）：账本只做「是否停止」判定，不参与
             // 消息渲染、不改 prompt，也不会触发 invalidateKVCache。
-            if let stop = ledger?.stopReasonIfExceeded() {
-                log("[kernel] 请求级预算命中，终止：\(stop.reason)（\(stop.detail)）")
+            if noteBudgetStopIfNeeded("请求级预算命中，终止") != nil {
                 // 与「工具主动中断」分开：下游文案/计划面板不能把工具中断
                 // 误报成「请求级预算耗尽」。
                 exitReason = .budgetExceeded
-                AgentTrace.record(turn: turnsUsed, phase: "budget_stop",
-                                  detail: "\(stop.reason): \(stop.detail)")
                 break
             }
 
@@ -472,6 +469,9 @@ public final class KernelLoop {
                     let shrunk = await hooks.consolidated(session, reason: "context-90")
                     log("[kernel] CONSOLIDATE (上下文 >90%) shrunk=\(shrunk) "
                         + session.statsDescription())
+                    gate("consolidate", action: .continue,
+                         value: "context-90 shrunk=\(shrunk)",
+                         limit: "90% context", detail: "自动收缩")
                     if shrunk {
                         runtime.invalidateKV?()
                     } else {
@@ -488,6 +488,9 @@ public final class KernelLoop {
                     if dropped > 0 { runtime.invalidateKV?() }
                     log("[kernel] CONSOLIDATE (每 \(consolidateEvery) 轮) "
                         + "dropped=\(dropped) 保留最近 2 轮 \(session.statsDescription())")
+                    gate("consolidate", action: .continue,
+                         value: "turn=\(session.currentTurn) dropped=\(dropped)",
+                         limit: "every \(consolidateEvery) turns", detail: "周期性折叠")
                 }
                 // 边界通知：刷新 system 前缀（L0/L1 变更延迟到这里生效）+ 预热 KV。
                 await hooks.didFold(session, reason: foldReason, tools: schemas())
@@ -509,6 +512,8 @@ public final class KernelLoop {
                 && !isSimpleInput(userInput) {
                 pending += planGateHint
                 planGateHintInjected = true
+                gate("plan", action: .nudge, value: "hint=1",
+                     limit: "once per segment", detail: "多步任务先建计划再动手")
             }
             var userText = session.anchorPrompt(extra: pending)
             // 动态上下文只加在 user 消息尾部：system 与历史前缀保持不变，
@@ -587,7 +592,13 @@ public final class KernelLoop {
                 // 服务端 MLX/GGUF 的取消 catch 已裁剪生成段或 invalidateKVCache，
                 // 与此处 rollbackTurn 配套，前缀仍然对齐。
                 session.rollbackTurn()
-                exitReason = .cancelled
+                // 200ms 看门狗因请求级 wall-clock 结束流时，必须归因预算而不是
+                // 用户取消：下游文案与 trace 都不会把预算耗尽误报成手动取消。
+                if noteBudgetStopIfNeeded("LLM 流式消费期间请求级预算命中") != nil {
+                    exitReason = .budgetExceeded
+                } else {
+                    exitReason = .cancelled
+                }
                 break
             }
             let turnUsage = resp.usage
@@ -714,6 +725,10 @@ public final class KernelLoop {
                     若确实完全不需要工具，请在正文中说明依据；内核还会再提醒 \(finishNudgePlanMax - finishNudge) 次。
                     """
                     log("[kernel] 计划已闭合但零实际工具调用，提醒 \(finishNudge)/\(finishNudgePlanMax)")
+                    gate("plan", action: .nudge,
+                         value: "\(finishNudge)/\(finishNudgePlanMax)",
+                         limit: "\(finishNudgePlanMax) nudges",
+                         detail: "计划闭合但零实际工具调用")
                     continue
                 }
 
@@ -758,6 +773,10 @@ public final class KernelLoop {
                         }
                         callbacks.onPlanUpdated(plan)
                         log("[kernel] 意图空转场景内核补建最小计划（不拦截工具执行）")
+                        gate("intent_stall", action: .nudge,
+                             value: "\(intentStall)/\(maxIntentStall)",
+                             limit: "\(maxIntentStall) nudges",
+                             detail: "内核补建最小计划")
                     }
                     session.finishTurn(rec, assistantText: resp.content,
                                        summary: l2Summary(resp.content),
@@ -814,6 +833,10 @@ public final class KernelLoop {
                         """
                         log("[kernel] 意图空转 \(intentStall)/\(maxIntentStall)："
                             + "跳过计划门，强制直接调用工具")
+                        gate("intent_stall", action: .nudge,
+                             value: "\(intentStall)/\(maxIntentStall)",
+                             limit: "\(maxIntentStall) nudges",
+                             detail: "跳过计划门，强制直接调用工具")
                         continue
                     }
                     // 三次强制之后模型仍不发工具调用，而用户在问「知识库里有什么」：
@@ -855,6 +878,10 @@ public final class KernelLoop {
                             """
                             log("[kernel] 意图空转耗尽：内核代发 rag_tools(status)"
                                 + "（\(first.output.count) 字符）")
+                            gate("intent_stall", action: .continue,
+                                 value: "\(intentStall)/\(maxIntentStall)",
+                                 limit: "\(maxIntentStall) nudges",
+                                 detail: "内核代发 rag_tools(status)")
                             continue
                         }
                     }
@@ -888,6 +915,10 @@ public final class KernelLoop {
                             """
                             log("[kernel] 意图空转耗尽：内核代发 long_memory 检索"
                                 + "（\(first.output.count) 字符）")
+                            gate("intent_stall", action: .continue,
+                                 value: "\(intentStall)/\(maxIntentStall)",
+                                 limit: "\(maxIntentStall) nudges",
+                                 detail: "内核代发 long_memory 检索")
                             continue
                         }
                     }
@@ -921,6 +952,10 @@ public final class KernelLoop {
                             """
                             log("[kernel] 意图空转耗尽：内核代发 web_scan 兜底抓取"
                                 + "（\(first.output.count) 字符）")
+                            gate("intent_stall", action: .continue,
+                                 value: "\(intentStall)/\(maxIntentStall)",
+                                 limit: "\(maxIntentStall) nudges",
+                                 detail: "内核代发 web_scan 兜底抓取")
                             continue
                         }
                     }
@@ -964,6 +999,10 @@ public final class KernelLoop {
                             """
                             log("[kernel] 意图空转耗尽：内核代发 web_search"
                                 + "（\(first.output.count) 字符）")
+                            gate("intent_stall", action: .continue,
+                                 value: "\(intentStall)/\(maxIntentStall)",
+                                 limit: "\(maxIntentStall) nudges",
+                                 detail: "内核代发 web_search")
                             continue
                         }
                     }
@@ -976,6 +1015,10 @@ public final class KernelLoop {
                     }
                     exitReason = .done
                     log("[kernel] 意图空转已达上限，返回明确失败说明而不是元陈述")
+                    gate("intent_stall", action: .exit,
+                         value: "\(intentStall)/\(maxIntentStall)",
+                         limit: "\(maxIntentStall) nudges",
+                         detail: "达到上限，返回明确失败说明")
                     break
                 }
 
@@ -1011,6 +1054,10 @@ public final class KernelLoop {
                                        rawContent: resp.rawContent)
                     pending = planFinishHint
                     log("[kernel] 反思门：多步任务未写计划也未动手，强制要求先 create 并开工")
+                    gate("reflection", action: .nudge,
+                         value: "\(planFinishNudge)/\(finishNudgePlanMax)",
+                         limit: "\(finishNudgePlanMax) nudges",
+                         detail: "多步任务未写计划也未动手")
                     continue
                 }
 
@@ -1065,6 +1112,10 @@ public final class KernelLoop {
                         """
                     }
                     log("[kernel] 反思门：还有 \(openSteps.count) 步未完成，提醒继续")
+                    gate("reflection", action: .nudge,
+                         value: "\(finishNudge)/\(nudgeBudget) open=\(openSteps.count)",
+                         limit: "\(nudgeBudget) nudges",
+                         detail: "计划步骤未完成")
                     continue
                 }
                 // ---- 内核决策门（complete）：收尾拦截 ----
@@ -1099,10 +1150,17 @@ public final class KernelLoop {
                         """
                         log("[kernel] 决策门：拦截收尾 "
                             + "\(decisionFinishBlocks)/\(config.kernelDecisionGateMaxFinishBlocks)（信息不足）")
+                        gate("decision_finish", action: .nudge,
+                             value: "\(decisionFinishBlocks)/\(config.kernelDecisionGateMaxFinishBlocks)",
+                             limit: "\(config.kernelDecisionGateMaxFinishBlocks) blocks",
+                             detail: "信息不足，拦截收尾")
                         continue
                     }
                     if sufficient == true {
                         log("[kernel] 决策门：信息足够，放行收尾")
+                        gate("decision_finish", action: .continue,
+                             value: "sufficient=true",
+                             limit: "\(config.kernelDecisionGateMaxFinishBlocks) blocks")
                     }
                 }
 
@@ -1123,6 +1181,9 @@ public final class KernelLoop {
                                            rawContent: resp.rawContent)
                         pending = Self.expertReviewHint(round: 1, max: reviewMax)
                         log("[kernel] 成果核验反思 1/\(reviewMax)：专家视角审视结果")
+                        gate("outcome_review", action: .nudge,
+                             value: "1/\(reviewMax)", limit: "\(reviewMax) rounds",
+                             detail: "专家视角审视结果")
                         continue
                     }
                     if Self.isReviewPass(resp.content)
@@ -1134,11 +1195,20 @@ public final class KernelLoop {
                         if !Self.isReviewPass(resp.content) {
                             log("[kernel] 成果核验：模型只输出元标记，收下候选")
                         }
+                        gate("outcome_review", action: .continue,
+                             value: "\(reviewRounds)/\(reviewMax)",
+                             limit: "\(reviewMax) rounds",
+                             detail: Self.isReviewPass(resp.content)
+                                 ? "核验通过，收下候选" : "仅元标记，收下候选")
                     } else if Self.isNoImprovement(reviewCandidate, resp.content) {
                         // 反思没带来实质改进（只是把候选重复堆叠），收下干净的
                         // 单次候选，不再为「完善」而反复刷屏。
                         finalText = reviewCandidate
                         log("[kernel] 成果核验：反思未带来实质改进，收下候选")
+                        gate("outcome_review", action: .continue,
+                             value: "\(reviewRounds)/\(reviewMax)",
+                             limit: "\(reviewMax) rounds",
+                             detail: "无实质改进，收下候选")
                     } else if reviewRounds < reviewMax {
                         // 专家给出完善后的答复，再核验一轮。
                         reviewCandidate = resp.content
@@ -1149,10 +1219,18 @@ public final class KernelLoop {
                         pending = Self.expertReviewHint(round: reviewRounds,
                                                         max: reviewMax)
                         log("[kernel] 成果核验反思 \(reviewRounds)/\(reviewMax)：继续完善")
+                        gate("outcome_review", action: .nudge,
+                             value: "\(reviewRounds)/\(reviewMax)",
+                             limit: "\(reviewMax) rounds",
+                             detail: "继续完善")
                         continue
                     } else {
                         // 达到上限：收下本轮答复。
                         finalText = resp.content
+                        gate("outcome_review", action: .exit,
+                             value: "\(reviewRounds)/\(reviewMax)",
+                             limit: "\(reviewMax) rounds",
+                             detail: "反思预算用尽，收下本轮答复")
                     }
                 } else {
                     finalText = resp.content
@@ -1281,6 +1359,12 @@ public final class KernelLoop {
             }
             ragSearchCount = liveCount
 
+            // 长工具执行前检查请求级 wall-clock：命中则不再把整批调用交给
+            // dispatcher（避免超时后再启动 300s MCP / 渲染等长任务）。
+            if noteBudgetStopIfNeeded("工具执行前请求级预算命中") != nil {
+                exitReason = .budgetExceeded
+                break
+            }
             let rawResults: [ToolResult]
             let toolsStarted = Date()
             do {
@@ -1365,6 +1449,12 @@ public final class KernelLoop {
                     successSigs.insert(callSig(tc))
                 }
             }
+            // 长工具执行后复查：底层可能在等待期间耗尽请求预算，harness 层
+            // 立刻退出并归因 .budgetExceeded，不把结果再喂给下一轮 LLM。
+            if noteBudgetStopIfNeeded("工具执行后请求级预算命中") != nil {
+                exitReason = .budgetExceeded
+                break
+            }
             // rag_search 已确认找到匹配材料时视为达成完成度，生成前门与收尾门
             // 都不再判定（即使本批工具混有 update_plan 等非检索调用）：
             // - 向量检索：召回最高相似度 > 0.5，或判定确认存在相关切片（任一即可）；
@@ -1432,8 +1522,15 @@ public final class KernelLoop {
                         用 update_plan(op="patch") 或重新 create 更新后继续执行。若确认该步骤必要，忽略本提示。
                         """
                         log("[kernel] 决策门：计划评审发现 \(unnecessary.count) 个可能不必要的步骤")
+                        gate("decision_plan", action: .nudge,
+                             value: "unnecessary=\(unnecessary.count)/\(plan.steps.count)",
+                             limit: "\(config.kernelDecisionGateMaxPlanReviews) reviews",
+                             detail: "计划评审发现不必要步骤")
                     } else {
                         log("[kernel] 决策门：计划评审通过（\(plan.steps.count) 步均必要）")
+                        gate("decision_plan", action: .continue,
+                             value: "steps=\(plan.steps.count)",
+                             limit: "\(config.kernelDecisionGateMaxPlanReviews) reviews")
                     }
                 }
             }
@@ -1566,10 +1663,17 @@ public final class KernelLoop {
                 if ragHighConfidence {
                     decisionPrechecked = true
                     log("[kernel] 决策门（生成前）：rag_search 已确认检索到匹配材料，直接放行")
+                    gate("decision_pregen", action: .continue,
+                         value: "ragHighConfidence=true",
+                         limit: "\(config.kernelDecisionGateMaxFinishBlocks) blocks",
+                         detail: "RAG 确认命中，直接放行")
                 } else if retrievalOnly {
                     if kbStructureAnswered {
                         decisionPrechecked = true
                         log("[kernel] 决策门（生成前）：rag_tools(op=status/outline) 清单/大纲结果直接放行")
+                        gate("decision_pregen", action: .continue,
+                             value: "kbStructure=true",
+                             limit: "\(config.kernelDecisionGateMaxFinishBlocks) blocks")
                     } else if decisionFinishBlocks < config.kernelDecisionGateMaxFinishBlocks,
                               let judge = decisionJudge {
                         let sufficient = await judge.informationSufficient(
@@ -1584,14 +1688,25 @@ public final class KernelLoop {
                             """)
                             log("[kernel] 决策门（生成前）：拦截 "
                                 + "\(decisionFinishBlocks)/\(config.kernelDecisionGateMaxFinishBlocks)（信息不足）")
+                            gate("decision_pregen", action: .nudge,
+                                 value: "\(decisionFinishBlocks)/\(config.kernelDecisionGateMaxFinishBlocks)",
+                                 limit: "\(config.kernelDecisionGateMaxFinishBlocks) blocks",
+                                 detail: "信息不足，拦截生成")
                         } else if sufficient == true {
                             decisionPrechecked = true
                             log("[kernel] 决策门（生成前）：信息足够，放行生成")
+                            gate("decision_pregen", action: .continue,
+                                 value: "sufficient=true",
+                                 limit: "\(config.kernelDecisionGateMaxFinishBlocks) blocks")
                         } else {
                             // nil = 判定不可用（模型缺失/超时）：静默放行，本轮任务
                             // 不再重复判定，避免每次收尾都白等一次超时。
                             decisionPrechecked = true
                             log("[kernel] 决策门（生成前）：判定不可用，跳过后续判定")
+                            gate("decision_pregen", action: .continue,
+                                 value: "judge=nil",
+                                 limit: "\(config.kernelDecisionGateMaxFinishBlocks) blocks",
+                                 detail: "判定不可用，静默放行")
                         }
                     }
                 }
@@ -2334,6 +2449,9 @@ public final class KernelLoop {
                 continue
             }
             if ok { continue }
+            // 用户取消 / 需要用户介入的结果不是工具能力失败：不计入
+            // failStreak、失败签名与“换方案”恢复提示，避免旧取消污染后续轮。
+            if res.errorKind == .needsUser { continue }
             batch.failed.append((tc.name, err))
             failStreak += 1
             failedTotal += 1
@@ -2994,11 +3112,46 @@ public final class KernelLoop {
 
     private func cancelled() -> Bool {
         // 注入的 shouldCancel 是主通道；同时兼容直接把回调交给内核的用法。
+        // 请求级账本也参与：LLM 流式看门狗 / 工具前后轮询都会经由此处，
+        // 使 wall-clock 在段中途就能终止消费侧流，而不是等下一轮边界。
         runtime.shouldCancel() || callbacks.isCancelled()
+            || ledger?.stopReasonIfExceeded() != nil
     }
+
+    /// 需要落盘的内核关键日志标记（门控 / 反思 / 空转 / CONSOLIDATE）。
+    /// 只把这些写入 AgentLog 文件，避免把每条 UI 日志重复刷进磁盘与界面。
+    private static let persistedLogMarkers: [String] = [
+        "CONSOLIDATE", "反思门", "意图空转", "空正文重试耗尽",
+        "计划门", "计划已闭合", "计划纠正", "决策门", "成果核验",
+        "请求级预算命中", "收到取消请求",
+    ]
 
     private func log(_ message: String) {
         runtime.log(message)
+        let shouldPersist = !message.hasPrefix("WARN ")
+            && !message.hasPrefix("ERROR ")
+            && Self.persistedLogMarkers.contains { message.contains($0) }
+        if shouldPersist { AgentLog.fileOnly(message) }
+    }
+
+    /// 统一记录门控命中：trace 写 `phase=gate`，字段含门名/动作/计数/上限。
+    private func gate(_ name: String, action: GateAction,
+                      value: String? = nil, limit: String? = nil,
+                      detail: String? = nil) {
+        AgentTrace.recordGate(turn: turnsUsed, gate: name, action: action,
+                              value: value, limit: limit, detail: detail)
+    }
+
+    /// 段中途命中请求级预算时，统一写 gate/trace 并给调用方返回终止原因。
+    @discardableResult
+    private func noteBudgetStopIfNeeded(_ context: String) -> RequestLedger.Stop? {
+        guard let stop = ledger?.stopReasonIfExceeded() else { return nil }
+        log("[kernel] \(context)：\(stop.reason)（\(stop.detail)）")
+        AgentTrace.record(turn: turnsUsed, phase: "budget_stop",
+                          detail: "\(context) \(stop.reason): \(stop.detail)")
+        gate("request_budget", action: .exit, value: stop.reason,
+             limit: stop.detail, detail: context)
+        return stop
     }
 
     /// 瞬时 HTTP 状态（408 超时 / 429 限流）：允许退避重试。
@@ -3052,6 +3205,9 @@ public final class KernelLoop {
     /// 不该重复注入；只有 Agent 开启新用户输入时才允许重新注入。
     public func beginUserRequest() {
         dynamicContextInjected = false
+        // 决策门的“连续超时禁用”是请求内降级，不允许跨请求粘住：
+        // 每个新请求都从可用状态重新计数。
+        decisionJudge?.reset()
         // 决策门记账必须按「用户请求」重置：这些变量是 KernelLoop 实例级状态，
         // 若只在「清空对话」时重置，一次判定放行（decisionPrechecked=true）
         // 会让后续所有无关请求永久跳过生成前门/收尾门/计划评审。

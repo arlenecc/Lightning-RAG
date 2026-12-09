@@ -26,6 +26,9 @@ public final class CodeRunTool: AgentTool {
         + "printed in the result hint (shell_run sed -n 'A,Bp' by line range; "
         + "file_tools only works for small logs)."
     public let destructive = true
+    public let capabilities = ToolCapabilities(
+        sideEffects: [.workspaceWrite, .externalWrite, .processExecution],
+        idempotent: false, sharesModel: false)
 
     private let config: AgentConfig
     private let callbacks: AgentCallbacks?
@@ -40,9 +43,10 @@ public final class CodeRunTool: AgentTool {
                     enumValues: ["python", "swift", "bash", "sh", "zsh",
                                  "node", "ruby", "perl", "php"]),
                 "timeout": ToolSupport.numberProperty(
-                    "Timeout in seconds (default \(defaultTimeout))."),
+                    "Timeout in seconds (default \(defaultTimeout)).",
+                    minimum: ToolSupport.minTimeout, maximum: ToolSupport.maxTimeout),
             ],
-            required: ["code"])
+            required: ["code"], additionalProperties: false)
     }
 
     public init(config: AgentConfig, callbacks: AgentCallbacks?, registry: ToolRegistry? = nil) {
@@ -73,7 +77,8 @@ public final class CodeRunTool: AgentTool {
             guard let spec = languageSpec(language) else {
                 return .fail(
                     "Unsupported language: \(language). Supported: "
-                    + "python, swift, bash, sh, zsh, node, ruby, perl, php")
+                    + "python, swift, bash, sh, zsh, node, ruby, perl, php",
+                    kind: .permanent)
             }
 
             let timeout = ToolSupport.clampTimeout(
@@ -83,7 +88,7 @@ public final class CodeRunTool: AgentTool {
             _ = config.ensureWorkspace()
             let workspace = ToolSupport.realPath(config.workspace)
             guard FileManager.default.fileExists(atPath: workspace) else {
-                return .fail("workspace does not exist: \(config.workspace)")
+                return .fail("workspace does not exist: \(config.workspace)", kind: .permanent)
             }
 
             // 临时脚本放在系统临时目录：不污染 workspace，退出时删除。
@@ -132,7 +137,7 @@ public final class CodeRunTool: AgentTool {
 
             if let launchError = outcome.launchError {
                 log.discard()
-                return .fail(launchError)
+                return .fail(launchError, kind: .permanent)
             }
 
             let duration = Date().timeIntervalSince(startedAt)
@@ -175,11 +180,16 @@ public final class CodeRunTool: AgentTool {
             } else {
                 shortError = "进程未能被回收（可能仍在运行或被信号终止）"
             }
+            let failureKind: ToolErrorKind? = succeeded ? nil : {
+                if outcome.cancelled { return .needsUser }
+                if outcome.timedOut { return .executedUnknown }
+                return outcome.exitCode == nil ? .executedUnknown : .permanent
+            }()
             return ToolResult(success: succeeded, output: processed.rendered,
                               error: succeeded ? "" : shortError,
-                              contextProcessed: true)
+                              contextProcessed: true, errorKind: failureKind)
         } catch {
-            return ToolSupport.failure(error)
+            return ToolSupport.failure(error, kind: ToolSupport.errorKind(for: error))
         }
     }
 

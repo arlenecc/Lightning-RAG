@@ -10,52 +10,93 @@ import Foundation
 // 共同探针的分数差（cand − base）剔除零差后，负差个数占比显著
 // （双侧二项 p < pThreshold）且均值方向为负 ⇒ 回归。
 
+/// 单个分集的逐探针配对符号检验明细（落周期审计用）。
+public struct SignTestResult: Codable, Sendable, Equatable {
+    public var split: String
+    public var pairs: Int
+    public var negative: Int
+    public var p: Double
+    public var meanDelta: Double
+
+    public init(split: String, pairs: Int, negative: Int, p: Double, meanDelta: Double) {
+        self.split = split
+        self.pairs = pairs
+        self.negative = negative
+        self.p = p
+        self.meanDelta = meanDelta
+    }
+}
+
 public final class NonRegressionGate: Sendable {
     private let minDelta: Double
     private let pThreshold: Double
+    /// 显式放宽：仅当双方都缺 held-in、且都具备 held-out 时，
+    /// 才允许按 held-out 单独判定；默认 false 保持原有双分集语义。
+    private let allowMissingHeldIn: Bool
 
-    public init(minDelta: Double = 0.0, pThreshold: Double = 0.05) {
+    public init(minDelta: Double = 0.0, pThreshold: Double = 0.05,
+                allowMissingHeldIn: Bool = false) {
         self.minDelta = minDelta
         self.pThreshold = pThreshold
+        self.allowMissingHeldIn = allowMissingHeldIn
     }
 
     public func decide(base: EvalReport, cand: EvalReport) -> AcceptanceDecision {
-        guard let baseIn = base.mean(.heldIn), let candIn = cand.mean(.heldIn),
-              let baseOut = base.mean(.heldOut), let candOut = cand.mean(.heldOut) else {
+        let baseOut = base.mean(.heldOut)
+        let candOut = cand.mean(.heldOut)
+        let baseIn = base.mean(.heldIn)
+        let candIn = cand.mean(.heldIn)
+        let heldOutOnly = allowMissingHeldIn
+            && baseIn == nil && candIn == nil
+            && baseOut != nil && candOut != nil
+        guard heldOutOnly || (baseIn != nil && candIn != nil && baseOut != nil && candOut != nil) else {
             return AcceptanceDecision(accepted: false, deltaIn: 0, deltaOut: 0,
                                       significantRegression: false,
-                                      reason: "分集数据缺失：held-in/held-out 聚合分必须齐全")
+                                      reason: "分集数据缺失：held-in/held-out 聚合分必须齐全"
+                                        + (allowMissingHeldIn
+                                           ? "（无 held-in 显式模式要求双方均无 held-in 且 held-out 齐全）"
+                                           : ""))
         }
-        let di = candIn - baseIn
-        let dho = candOut - baseOut
+        let di = heldOutOnly ? 0 : (candIn! - baseIn!)
+        let dho = candOut! - baseOut!
+        let prefix = heldOutOnly
+            ? "无 held-in，按 held-out 单独判定（显式模式）；" : ""
 
         if significantRegression(base: base, cand: cand) {
             return AcceptanceDecision(
                 accepted: false, deltaIn: di, deltaOut: dho,
                 significantRegression: true,
-                reason: String(format: "显著负向回归（逐探针符号检验 p < %.3f）", pThreshold))
+                reason: prefix + String(format: "显著负向回归（逐探针符号检验 p < %.3f）", pThreshold))
         }
-        guard di >= minDelta, dho >= minDelta else {
+        guard heldOutOnly ? dho >= minDelta : (di >= minDelta && dho >= minDelta) else {
             return AcceptanceDecision(
                 accepted: false, deltaIn: di, deltaOut: dho,
                 significantRegression: false,
-                reason: String(format: "聚合分差不足：di=%.3f, dho=%.3f，需均 ≥ %.3f",
-                               di, dho, minDelta))
+                reason: prefix + String(format: "聚合分差不足：di=%.3f, dho=%.3f，需均 ≥ %.3f",
+                                        di, dho, minDelta))
         }
-        guard max(di, dho) > minDelta else {
+        guard dho > minDelta || (!heldOutOnly && di > minDelta) else {
             return AcceptanceDecision(accepted: false, deltaIn: di, deltaOut: dho,
                                       significantRegression: false,
-                                      reason: "无净提升（max(di, dho) 未超过阈值）")
+                                      reason: prefix + "无净提升（max(di, dho) 未超过阈值）")
         }
         return AcceptanceDecision(accepted: true, deltaIn: di, deltaOut: dho,
                                   significantRegression: false,
-                                  reason: String(format: "通过：di=%.3f, dho=%.3f", di, dho))
+                                  reason: prefix + String(format: "通过：di=%.3f, dho=%.3f", di, dho))
     }
 
     /// 逐探针配对符号检验（held-in 与 held-out 各自独立判定，任一显著即回归）。
     /// 「方向为负」= 显著一侧是负差占多数（k > n−k）；正差占多数的显著尾是
     /// 改进而非回归。聚合均值是否下降由 decide 的 di/dho 条件另行把关。
     public func significantRegression(base: EvalReport, cand: EvalReport) -> Bool {
+        signTests(base: base, cand: cand).contains { test in
+            test.p < pThreshold && test.negative > test.pairs - test.negative
+        }
+    }
+
+    /// 符号检验明细（审计落盘 + 回归判定共用同一份计算）。
+    public func signTests(base: EvalReport, cand: EvalReport) -> [SignTestResult] {
+        var out: [SignTestResult] = []
         for split in Split.allCases {
             guard let baseScores = base.splitScores[split.rawValue],
                   let candScores = cand.splitScores[split.rawValue] else { continue }
@@ -68,10 +109,11 @@ public final class NonRegressionGate: Sendable {
             guard !deltas.isEmpty else { continue }
             let n = deltas.count
             let k = deltas.filter { $0 < 0 }.count
-            let p = Self.twoSidedBinomialP(n: n, k: k)
-            if p < pThreshold && k > n - k { return true }
+            out.append(SignTestResult(split: split.rawValue, pairs: n, negative: k,
+                                      p: Self.twoSidedBinomialP(n: n, k: k),
+                                      meanDelta: deltas.reduce(0, +) / Double(n)))
         }
-        return false
+        return out
     }
 
     // MARK: 二项符号检验（纯 Swift）

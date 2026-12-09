@@ -133,7 +133,7 @@ public enum UserTrajectorySource {
     }
 
     /// 便捷入口：从日志读回近两天用户会话记录并聚合为轨迹。
-    public static func recentTrajectories(limit: Int = 2000) -> [Trajectory] {
+    public static func recentTrajectories(limit: Int = 200) -> [Trajectory] {
         aggregate(ToolCallLog.userRecords(limit: limit))
     }
 

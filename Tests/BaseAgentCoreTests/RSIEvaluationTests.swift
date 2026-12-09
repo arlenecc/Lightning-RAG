@@ -240,6 +240,24 @@ final class NonRegressionGateTests: XCTestCase {
         XCTAssertFalse(decision.accepted, "di=0.05 < minDelta=0.1 必须拒绝")
     }
 
+    func testHeldOutOnlyRequiresExplicitMode() {
+        let base = report(version: "base", heldIn: [:], heldOut: heldOut(3, value: 0.5))
+        let cand = report(version: "cand", heldIn: [:], heldOut: heldOut(3, value: 0.7))
+        let strict = NonRegressionGate().decide(base: base, cand: cand)
+        XCTAssertFalse(strict.accepted, "默认仍需双分集")
+        let relaxed = NonRegressionGate(allowMissingHeldIn: true).decide(base: base, cand: cand)
+        XCTAssertTrue(relaxed.accepted, relaxed.reason)
+        XCTAssertTrue(relaxed.reason.contains("按 held-out 单独判定"))
+        // 显式模式不绕过回归检查。
+        var regressed = heldOut(10, value: 0.49)
+        regressed["p10"] = 0.9
+        let blocked = NonRegressionGate(allowMissingHeldIn: true).decide(
+            base: report(version: "base", heldIn: [:], heldOut: heldOut(10, value: 0.5)),
+            cand: report(version: "cand", heldIn: [:], heldOut: regressed))
+        XCTAssertFalse(blocked.accepted)
+        XCTAssertTrue(blocked.significantRegression)
+    }
+
     func testTwoSidedBinomialP() {
         // P 双侧 = 2×P(X≥9 | Bin(10, 0.5)) = 2×11/1024。
         XCTAssertEqual(NonRegressionGate.twoSidedBinomialP(n: 10, k: 9),
@@ -318,23 +336,25 @@ final class PredictionBackcheckerTests: XCTestCase {
         XCTAssertEqual(results[0].action, "rollback")
     }
 
-    func testVacuousManifestKeeps() {
+    func testVacuousManifestIsUndetermined() {
         let backchecker = PredictionBackchecker(components: components)
         let results = backchecker.backcheck(
             [("ep-1", Manifest(failurePattern: "模式"))],
             current: suite([traj("p1", passed: false)]))
-        XCTAssertTrue(results[0].predictedFixVerified)
-        XCTAssertEqual(results[0].action, "keep")
+        XCTAssertFalse(results[0].predictedFixVerified)
+        XCTAssertEqual(results[0].fixStatus, .undetermined)
+        XCTAssertEqual(results[0].action, "undetermined", "空 fixProbes 不得自动 keep")
     }
 
-    func testAbsentProbeIsNeutral() {
-        // p3 已饱和退役、不在本周期评测中 ⇒ 中性证据，不触发回滚。
+    func testAbsentProbeIsUndetermined() {
+        // p3 已饱和退役、不在本周期评测中 ⇒ 无可回验证据，不宣称兑现也不自动 keep。
         let backchecker = PredictionBackchecker(components: components)
         let results = backchecker.backcheck(
             [("ep-1", Manifest(failurePattern: "模式", predictedFixes: ["p3"]))],
             current: suite([traj("p1", passed: true)]))
-        XCTAssertTrue(results[0].predictedFixVerified)
-        XCTAssertEqual(results[0].action, "keep")
+        XCTAssertFalse(results[0].predictedFixVerified)
+        XCTAssertEqual(results[0].fixStatus, .undetermined)
+        XCTAssertEqual(results[0].action, "undetermined")
     }
 
     func testStrictAllRepsMustPass() {
@@ -474,6 +494,30 @@ final class ProposalMergerTests: XCTestCase {
         // 合并记录落盘。
         let recordFile = root.appendingPathComponent("proposals/merge_cycle_0001.json")
         XCTAssertTrue(FileManager.default.fileExists(atPath: recordFile.path))
+    }
+
+    func testMergeRecordKeepsPerProposalManifests() throws {
+        try components.ensureDefaultTree()
+        let skill = HarnessEdit(component: .c6Skills,
+                                filePath: "skills/verify/SKILL.md", op: .create,
+                                diff: "新增技能",
+                                content: "---\nname: verify\n---\n收尾前校验。")
+        let guidance = HarnessEdit(component: .c4ToolGuidance,
+                                   filePath: "tool_guidance.md", op: .modify,
+                                   diff: "触发技能",
+                                   content: "# 工具使用指引\n\n收尾触发 verify\n")
+        let record = try merger.merge(
+            [makeProposal("ep-1", edits: [skill], fixes: ["f1"]),
+             makeProposal("ep-2", edits: [guidance], fixes: ["f2"], regressions: ["r2"])],
+            decisions: [:], cycle: 2)
+        XCTAssertEqual(record.manifestsByProposal["ep-1"]?.predictedFixes, ["f1"])
+        XCTAssertEqual(record.manifestsByProposal["ep-2"]?.predictedRegressions, ["r2"])
+        // 落盘读回仍保持逐提案归因（不是并集复制）。
+        let url = root.appendingPathComponent("proposals/merge_cycle_0002.json")
+        let decoded = try JSONDecoder().decode(ProposalMerger.MergeRecord.self,
+                                              from: Data(contentsOf: url))
+        XCTAssertEqual(decoded.manifestsByProposal["ep-1"]?.predictedFixes, ["f1"])
+        XCTAssertEqual(decoded.manifestsByProposal["ep-2"]?.predictedFixes, ["f2"])
     }
 
     func testConflictOnSameFileThrows() throws {

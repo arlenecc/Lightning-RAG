@@ -85,10 +85,12 @@ public final class HarnessComponents: Sendable {
 
     private let fileManager: FileManager
     private let root: URL
+    private let anchorGuard: FrozenAnchorGuard
 
-    public init(root: URL = RSIWorkspace.root) {
+    public init(root: URL = RSIWorkspace.root, anchorGuard: FrozenAnchorGuard? = nil) {
         self.fileManager = FileManager.default
         self.root = root
+        self.anchorGuard = anchorGuard ?? FrozenAnchorGuard(root: root)
     }
 
     // MARK: 路径（全部基于注入 root，测试可隔离）
@@ -185,11 +187,28 @@ public final class HarnessComponents: Sendable {
         return try ensureDefaultTree()
     }
 
-    /// 更新 current 符号链接指向指定版本（原子替换）。
+    /// 更新 current 符号链接指向指定版本（先过冻结锚守卫，再原子替换）。
     public func updateCurrentLink(to version: String) throws {
+        try anchorGuard.assertWritable("components/current")
+        guard !version.isEmpty, !version.contains("/"), !version.contains("..") else {
+            throw HarnessValidationError("非法版本号：\(version)")
+        }
         try? fileManager.removeItem(at: currentLink)
         try fileManager.createSymbolicLink(at: currentLink,
                                            withDestinationURL: versionDir(version))
+    }
+
+    /// 启动时一致性校验：current 链接与谱系当前节点不一致时，以谱系为准修复。
+    /// （append 与链接更新分两步落盘，崩溃窗口由这里兜底。）
+    public func reconcileCurrentLink(with lineage: Lineage) throws {
+        guard let node = try lineage.current() else { return }
+        let linked = (try? fileManager.destinationOfSymbolicLink(atPath: currentLink.path))
+            .flatMap { URL(fileURLWithPath: $0).lastPathComponent }
+            .flatMap { $0.hasPrefix("v") ? String($0.dropFirst()) : nil }
+        if linked != node.version {
+            guard fileManager.fileExists(atPath: versionDir(node.version).path) else { return }
+            try updateCurrentLink(to: node.version)
+        }
     }
 
     /// 版本目录路径（不存在则抛错）。
@@ -315,6 +334,8 @@ public final class HarnessComponents: Sendable {
         for edit in edits {
             try surface.validate(edit)
             try validatePath(edit.filePath)
+            // 冻结锚守卫：拒绝借 .. 从组件树逃逸到 config/lineage 等受保护路径。
+            try anchorGuard.assertComponentWrite(edit.filePath)
             let target = staging.appendingPathComponent(edit.filePath)
             switch edit.op {
             case .create, .modify:
