@@ -323,6 +323,12 @@ final class RSIFoundationTests: XCTestCase {
 
     // MARK: 探针轨迹日志
 
+    /// 测试进程必须在未显式覆写目录时禁止写真实账本（防止测试探针污染生产 ledger）。
+    func testLogsDetectTestProcessForIsolation() {
+        XCTAssertTrue(TrajectoryLog.isTestProcess)
+        XCTAssertTrue(ToolCallLog.isTestProcess)
+    }
+
     func testTrajectoryLogPersistsCompleteTrajectories() throws {
         let record = ToolCallRecord(ts: "2026-12-08T00:00:00Z", name: "file_tools",
                                     arguments: "{}", success: true, output: "ok")

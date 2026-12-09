@@ -42,8 +42,23 @@ public final class TrajectoryLog: @unchecked Sendable {
         return _directoryOverride ?? RSIWorkspace.ledger
     }
 
+    /// XCTest 进程检测：测试未显式设置目录覆盖时，绝不能写入用户的真实账本。
+    /// 之前 RSI 集成测试会以真实 RSIWorkspace 为根执行探针，导致 `fp-a`、
+    /// `p-in` 等测试探针轨迹混入生产 ledger，污染评估与失败挖掘。
+    static var isTestProcess: Bool {
+        ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+            || NSClassFromString("XCTestCase") != nil
+    }
+
+    private static var hasDirectoryOverride: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return _directoryOverride != nil
+    }
+
     /// 追加一条探针轨迹（旁路观测；失败静默）。
     public static func append(_ trajectory: Trajectory) {
+        // 测试隔离默认值：未覆写目录 + XCTest 进程 ⇒ 不落盘。
+        guard hasDirectoryOverride || !isTestProcess else { return }
         let bounded = boundedCopy(trajectory)
         queue.async {
             let day = dayFormatter.string(from: Date())

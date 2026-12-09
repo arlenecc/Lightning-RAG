@@ -60,13 +60,39 @@ public struct SPARConfig: Codable, Sendable, Equatable {
         public var novelHoldoutRatio: Double
         /// 连续该周期数 100% 通过 ⇒ 定向探针退役。
         public var saturationCycles: Int
+        /// 探针预算缩放（1.0 = 原始预算；钳制 0.5…5.0）。
+        /// 本机模型较慢时调大，避免大量超时把基线压成恒 0、改进无法体现。
+        public var budgetScale: Double
+
+        enum CodingKeys: String, CodingKey {
+            case targetedPerCycle, novelPerCycle, novelHoldoutRatio,
+                 saturationCycles, budgetScale
+        }
 
         public init(targetedPerCycle: Int = 8, novelPerCycle: Int = 4,
-                    novelHoldoutRatio: Double = 0.5, saturationCycles: Int = 3) {
+                    novelHoldoutRatio: Double = 0.5, saturationCycles: Int = 3,
+                    budgetScale: Double = 2.0) {
             self.targetedPerCycle = targetedPerCycle
             self.novelPerCycle = novelPerCycle
             self.novelHoldoutRatio = novelHoldoutRatio
             self.saturationCycles = saturationCycles
+            self.budgetScale = budgetScale
+        }
+
+        /// 旧配置无 budgetScale 时回落到默认缩放，避免解码失败。
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            targetedPerCycle = try c.decodeIfPresent(Int.self,
+                                                     forKey: .targetedPerCycle) ?? 8
+            novelPerCycle = try c.decodeIfPresent(Int.self,
+                                                  forKey: .novelPerCycle) ?? 4
+            novelHoldoutRatio = try c.decodeIfPresent(Double.self,
+                                                      forKey: .novelHoldoutRatio) ?? 0.5
+            saturationCycles = try c.decodeIfPresent(Int.self,
+                                                     forKey: .saturationCycles) ?? 3
+            let scale = try c.decodeIfPresent(Double.self,
+                                              forKey: .budgetScale) ?? 2.0
+            budgetScale = min(5.0, max(0.5, scale))
         }
     }
 

@@ -28,6 +28,17 @@ public final class ToolCallLog: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         return directoryOverride ?? RSIWorkspace.ledger
     }
+
+    /// XCTest 进程检测：测试未显式设置目录覆盖时，绝不写入用户真实账本。
+    static var isTestProcess: Bool {
+        ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+            || NSClassFromString("XCTestCase") != nil
+    }
+
+    private static var hasDirectoryOverride: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return directoryOverride != nil
+    }
     private static let iso: ISO8601DateFormatter = {
         let f = ISO8601DateFormatter()
         f.formatOptions = [.withInternetDateTime]
@@ -157,6 +168,8 @@ public final class ToolCallLog: @unchecked Sendable {
         // 写盘前统一脱敏；探针/内核拿到的原始 ToolResult 不受影响。
         let safe = redacted(record)
         queue.async {
+            // 测试隔离默认值：未覆写目录 + XCTest 进程 ⇒ 不落盘。
+            guard hasDirectoryOverride || !isTestProcess else { return }
             let now = Date()
             let day = dayFormatter.string(from: now)
             guard let data = try? encoder.encode(safe) else { return }

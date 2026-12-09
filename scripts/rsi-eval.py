@@ -109,7 +109,7 @@ def layer2(root):
     registry = read_json(os.path.join(root, "ledger", "probe_registry.json")) or []
     holdout = {p.get("probeId"): p.get("holdout", False) for p in registry}
 
-    per_probe = defaultdict(lambda: [0, 0, 0.0])  # n, passed, score_sum
+    per_probe = defaultdict(lambda: [0, 0, 0.0, 0])  # n, passed, score_sum, timeouts
     for f in files:
         for t in read_jsonl(f):
             a = per_probe[t.get("probeId", "?")]
@@ -117,17 +117,27 @@ def layer2(root):
             check = t.get("check", {})
             a[1] += 1 if check.get("passed") else 0
             a[2] += check.get("score", 0.0)
+            if (t.get("terminalState", {}) or {}).get("exit") in (
+                    "timed_out", "budget_exhausted"):
+                a[3] += 1
 
-    print(f"  {'探针':<12} {'tier':>8} {'次数':>4} {'通过率':>8} {'均分':>6}")
+    print(f"  {'探针':<12} {'tier':>8} {'次数':>4} {'通过率':>8} {'均分':>6} {'超时':>4}")
     seen_scores, hold_scores = [], []
+    total_timeouts = 0
     for pid in sorted(per_probe):
-        n, passed, ssum = per_probe[pid]
+        n, passed, ssum, timeouts = per_probe[pid]
+        total_timeouts += timeouts
         is_hold = holdout.get(pid, False)
         (hold_scores if is_hold else seen_scores).append(ssum / n)
         tier = "holdout" if is_hold else "seen"
         flag = " ⚠恒过" if passed == n else (" ⚠恒挂" if passed == 0 else "")
         print(f"  {pid:<12} {tier:>8} {n:>4} {fmt_pct(passed / n):>8} "
-              f"{ssum / n:>6.2f}{flag}")
+              f"{ssum / n:>6.2f} {timeouts:>4}{flag}")
+    total_runs = sum(v[0] for v in per_probe.values())
+    if total_runs and total_timeouts / total_runs > 0.2:
+        print(f"\n  ⚠ 超时占比 {fmt_pct(total_timeouts / total_runs)}：探针预算相对"
+              "本机模型过紧，基线会被超时压平、改进无法体现。"
+              "可调大 RSI config.json 的 probes.budgetScale（默认 2.0）。")
 
     if seen_scores and hold_scores:
         seen_mean = sum(seen_scores) / len(seen_scores)

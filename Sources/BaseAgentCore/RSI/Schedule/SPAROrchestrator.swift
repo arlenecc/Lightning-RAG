@@ -186,7 +186,11 @@ public final class SPAROrchestrator: Sendable {
             designed = try await designProbes(cycle: cycle, violations: &violations,
                                               extraTrajectories: extraTrajectories)
         }
-        let evalProbes = Self.activeProbes(fixed: fixedProbes, designed: designed)
+        let baseProbes = Self.activeProbes(fixed: fixedProbes, designed: designed)
+        // 探针预算按机器速度缩放：本机模型较慢时若沿用 90~200s 的原始预算，
+        // 大量探针会因超时记 0 分，基线恒为 0，任何改进都无法体现在非回归门。
+        let evalProbes = Self.scaledProbes(baseProbes,
+                                           factor: config.probes.budgetScale)
         let current = try components.currentVersion()
         let executor = ProbeExecutor(runner: runner)
         let reps = max(config.proposals.reps, 1)
@@ -572,6 +576,22 @@ public final class SPAROrchestrator: Sendable {
     private static func activeProbes(fixed: [FixedProbe],
                                      designed: [FixedProbe]) -> [FixedProbe] {
         fixed + designed
+    }
+
+    /// 按倍率缩放探针预算（clamp 0.5…5.0；单项秒数上限 900s，防止极端配置）。
+    /// 缩放只影响执行预算，不改变任务规格与检查器。
+    static func scaledProbes(_ probes: [FixedProbe], factor: Double) -> [FixedProbe] {
+        let f = min(5.0, max(0.5, factor))
+        guard abs(f - 1.0) > 0.001 else { return probes }
+        return probes.map { probe in
+            var spec = probe.spec
+            spec.budget = ProbeBudget(
+                maxTurns: max(1, Int(Double(spec.budget.maxTurns) * f)),
+                maxSeconds: min(900, max(30, Int(Double(spec.budget.maxSeconds) * f))),
+                maxToolCalls: max(1, Int(Double(spec.budget.maxToolCalls) * f)))
+            return FixedProbe(spec: spec, fixtureFiles: probe.fixtureFiles,
+                              checker: probe.checker)
+        }
     }
 
     // MARK: 检查点

@@ -259,8 +259,47 @@ final class SPAROrchestratorTests: XCTestCase {
         XCTAssertFalse(audit.perProbe.isEmpty)
     }
 
-    // MARK: ③ 抢占 → 检查点 → 续跑
+    // MARK: ②b 探针预算缩放（避免本机慢模型大量超时压平基线）
 
+    func testScaledProbesMultipliesBudgetAndClamps() {
+        let probe = FixedProbe(
+            spec: ProbeSpec(probeId: "fp-scale", tier: .fixed, domain: "办公",
+                            taskSpec: "生成 out.txt", successCriteria: ["out.txt 存在"],
+                            expectedArtifacts: ["out.txt"],
+                            budget: ProbeBudget(maxTurns: 20, maxSeconds: 100,
+                                                maxToolCalls: 40)),
+            fixtureFiles: [:],
+            checker: { ctx in ProbeCheck().bind(ctx).artifactExists("out.txt").result() })
+
+        let doubled = SPAROrchestrator.scaledProbes([probe], factor: 2.0)[0]
+        XCTAssertEqual(doubled.spec.budget.maxTurns, 40)
+        XCTAssertEqual(doubled.spec.budget.maxSeconds, 200)
+        XCTAssertEqual(doubled.spec.budget.maxToolCalls, 80)
+        XCTAssertEqual(doubled.spec.taskSpec, probe.spec.taskSpec, "缩放不应改写任务定义")
+
+        // 超过上限按 5.0 钳制。
+        let clamped = SPAROrchestrator.scaledProbes([probe], factor: 99)[0]
+        XCTAssertEqual(clamped.spec.budget.maxTurns, 100)
+        XCTAssertEqual(clamped.spec.budget.maxSeconds, 500)
+        XCTAssertEqual(clamped.spec.budget.maxToolCalls, 200)
+
+        // 秒数硬上限 900：300 × 5 = 1500 → 900。
+        let longProbe = FixedProbe(
+            spec: ProbeSpec(probeId: "fp-long", tier: .fixed, domain: "办公",
+                            taskSpec: "生成 out.txt", successCriteria: ["out.txt 存在"],
+                            expectedArtifacts: ["out.txt"],
+                            budget: ProbeBudget(maxTurns: 10, maxSeconds: 300,
+                                                maxToolCalls: 10)),
+            fixtureFiles: [:], checker: probe.checker)
+        let longScaled = SPAROrchestrator.scaledProbes([longProbe], factor: 5.0)[0]
+        XCTAssertEqual(longScaled.spec.budget.maxSeconds, 900)
+
+        // factor == 1.0 原样返回，避免无意义重建。
+        XCTAssertEqual(SPAROrchestrator.scaledProbes([probe], factor: 1.0)[0].spec.budget,
+                       probe.spec.budget)
+    }
+
+    // MARK: ③ 抢占 → 检查点 → 续跑
     func testInterruptionCheckpointAndResume() async throws {
         let (cfg, fixed) = config(fixed: [probe("fp-in", holdout: false)])
         let llm = RoleScriptedLLM { _ in "[]" }
