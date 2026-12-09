@@ -1089,10 +1089,24 @@ public final class MLXLLMService: LLMService, PreloadableLLMService,
         // 只预填前缀段：缓存推进长度精确等于 keepCount，快照与正式请求
         // 的前缀逐 token 对齐，无需任何 trim。
         let prefixTokens = Array(tokens.prefix(keepCount))
-        let iterator = try TokenIterator(
-            input: LMInput(tokens: MLXArray(prefixTokens)),
-            model: model, cache: cache, state: nil, parameters: parameters)
-        let wrapped = StatefulTokenIterator(iterator: iterator)
+        // 【GPU 错误兜底】聊天路径已用 withError 保护 TokenIterator.prepare 里的裸
+        // asyncEval，预热此前漏了：Metal 命令缓冲超时（GPU Timeout Error）经
+        // _mlx_error 会落到全局 fatalError → SIGTRAP 直接杀进程。转成 Swift 错误
+        // 后由上层按「预热失败」退化成冷缓存，而不是崩溃。
+        let wrapped: StatefulTokenIterator
+        do {
+            wrapped = try withError { errorBox in
+                let iterator = try TokenIterator(
+                    input: LMInput(tokens: MLXArray(prefixTokens)),
+                    model: model, cache: cache, state: nil, parameters: parameters)
+                // 底层报错后不能继续 eval 已失效的 KV 数组。
+                try errorBox.check()
+                return StatefulTokenIterator(iterator: iterator)
+            }
+        } catch {
+            AgentLog.error("[mlx-warmup] prefill 失败：\(error.localizedDescription)")
+            throw error
+        }
 
         // MLX 惰性求值：TokenIterator.prepare()/next() 内部只用 asyncEval（异步提交），
         // cache.copy() 也只是惰性切片。若此时就返回，状态栏会提前显示「预热结束」，
@@ -1100,7 +1114,7 @@ public final class MLXLLMService: LLMService, PreloadableLLMService,
         // （实测首句额外 20~30s，Metal 缓存到启动后 85s 才落盘）。
         // 因此预热必须把 GPU 工作真正做完再返回。
         // 1) 强制求值：让「已 prefill」的 KV 状态不再是欠条。
-        eval(cache.flatMap { $0.state })
+        try withError { eval(cache.flatMap { $0.state }) }
         stage("prefill-eval", label: "模型预热中… 计算 system 前缀 2/3（最耗时）")
 
         // 2) 牺牲性 decode：从「已 prefill 的 system 前缀缓存」复制一份，追加
@@ -1119,13 +1133,18 @@ public final class MLXLLMService: LLMService, PreloadableLLMService,
                 promptBatchSize: promptBatchSize, kvInt8: kvInt8)
             let decodeCache = cache.map { $0.copy() }
             let extra = Array(tokens.prefix(min(32, tokens.count)))
-            var scratch = try TokenIterator(
-                input: LMInput(tokens: MLXArray(extra)),
-                model: model, cache: decodeCache, state: nil,
-                parameters: inferParameters)
-            var steps = 0
-            while steps < extra.count + 2, scratch.next() != nil { steps += 1 }
-            eval(decodeCache.flatMap { $0.state })
+            // kernel 预热同样会走 asyncEval；包进 withError 后底层错误由下面
+            // 已有的 catch 吞掉（预热失败不连累主前缀缓存），避免全局 fatalError。
+            let steps = try withError {
+                var scratch = try TokenIterator(
+                    input: LMInput(tokens: MLXArray(extra)),
+                    model: model, cache: decodeCache, state: nil,
+                    parameters: inferParameters)
+                var steps = 0
+                while steps < extra.count + 2, scratch.next() != nil { steps += 1 }
+                eval(decodeCache.flatMap { $0.state })
+                return steps
+            }
             AgentLog.info("[mlx-warmup] decode kernel 预热 shape=\(extra.count) "
                 + "steps=\(steps)")
             progress?("模型预热中… 编译解码 kernel 3/3")
@@ -1135,7 +1154,7 @@ public final class MLXLLMService: LLMService, PreloadableLLMService,
         }
 
         // 3) 等 GPU 队列排空（shader 编译、权重换入全部完成），状态栏才是真就绪。
-        Stream.defaultStream.synchronize()
+        try withError { Stream.defaultStream.synchronize() }
         try Task.checkCancellation()
 
         // 保留一份未推进的前缀快照；历史折叠/滑窗需要重建时从它复制，

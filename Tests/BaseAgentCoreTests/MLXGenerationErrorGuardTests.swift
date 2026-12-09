@@ -37,4 +37,17 @@ final class MLXGenerationErrorGuardTests: XCTestCase {
         XCTAssertTrue((recorded ?? "").contains("broadcast"),
                       "错误信息不应为空或泛化：\(String(describing: recorded))")
     }
+
+    /// 预热路径的 TokenIterator.prepare 走同步裸 asyncEval，现在同样包在
+    /// withError 里：底层错误必须转成 Swift throw，不能落到全局 fatalError
+    ///（GPU Timeout Error → SIGTRAP 的根因）。
+    func testWarmupStyleSynchronousErrorIsConvertedToThrow() throws {
+        XCTAssertThrowsError(try withError { errorBox in
+            triggerMLXError()
+            try errorBox.check()
+        }) { error in
+            XCTAssertTrue(error.localizedDescription.hasPrefix("MLX Error:"),
+                          "预热底层错误应转成 MLXError.caught：\(error)")
+        }
+    }
 }

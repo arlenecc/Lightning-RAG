@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import Darwin
 import BaseAgentCore
 import UniformTypeIdentifiers
 
@@ -40,7 +41,16 @@ final class BaseAgentAppDelegate: NSObject, NSApplicationDelegate {
             }
             let exited = await Agent.waitForTaskExit(finishTask, timeoutNanos: 10_000_000_000)
             if !exited {
-                AgentLog.warning("[app] 退出收尾超过 10s 未完成，强制放行退出")
+                // 超时只说明收尾没跑完，最常见的是 warmup 大 prefill 仍在 GPU 队列
+                // 里（实测 30~450s）。此时若走 reply(true) 的正常 teardown，Swift/C++
+                // 静态析构会销毁 Metal command encoder，而后台 asyncEval 仍持有它，
+                // 触发 get_command_encoder 空指针 SIGSEGV（2026-12-09 三次崩溃里
+                // 的两次）。GPU 工作无法中途取消，只能跳过用户态析构：_exit 让内核
+                // 直接结束所有线程，退出码 0，不产生崩溃报告。
+                finishTask.cancel()
+                AgentLog.warning("[app] 退出收尾超过 10s，GPU 队列仍在排空，硬退出避免 Metal 崩溃")
+                AgentLog.info("[app] 进程强制结束")
+                _exit(0)
             }
             AgentLog.info("[app] 收尾完成，退出进程")
             NSApp.reply(toApplicationShouldTerminate: true)
