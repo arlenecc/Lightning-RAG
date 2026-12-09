@@ -46,6 +46,33 @@ final class CandidateEvaluatorTests: XCTestCase {
         }
     }
 
+    /// 记录同时在跑数量的 runner：验证并发上限确实生效。
+    private final class ConcurrencyProbeRunner: HeadlessAgentRunner, @unchecked Sendable {
+        private let lock = NSLock()
+        private var current = 0
+        private(set) var peak = 0
+        private(set) var runs = 0
+
+        func run(taskSpec: String, workspace: URL, harnessVersion: String,
+                 budget: ProbeBudget) async throws -> HeadlessResult {
+            lock.lock()
+            current += 1
+            runs += 1
+            peak = max(peak, current)
+            lock.unlock()
+            try? await Task.sleep(nanoseconds: 20_000_000)
+            lock.lock()
+            current -= 1
+            lock.unlock()
+            try? "done".data(using: .utf8)!
+                .write(to: workspace.appendingPathComponent("out.txt"))
+            return HeadlessResult(toolCalls: [],
+                                  terminalState: TerminalState(steps: 1,
+                                                               elapsedSec: 0.02,
+                                                               exit: "completed"))
+        }
+    }
+
     private func makeEvaluator(_ runner: HeadlessAgentRunner) -> CandidateEvaluator {
         CandidateEvaluator(executor: ProbeExecutor(runner: runner),
                            registry: ProbeRegistry(root: root),
@@ -82,8 +109,27 @@ final class CandidateEvaluatorTests: XCTestCase {
         XCTAssertTrue(suite.violations.isEmpty)
     }
 
-    func testEvaluateRepsMeanScoring() async throws {
-        let evaluator = makeEvaluator(DeliverableRunner())
+    /// 并发上限：maxParallel=1 时 reps 必须串行；不限（0）时保持旧行为全部并发。
+    func testEvaluateRespectsMaxParallel() async throws {
+        let check: @Sendable (ProbeContext) -> CheckResult = { ctx in
+            ProbeCheck().bind(ctx).fileExists("out.txt").result()
+        }
+        let serial = ConcurrencyProbeRunner()
+        let serialSuite = try await makeEvaluator(serial)
+            .evaluate(harnessVersion: "0", probes: [probe("p-serial", checker: check)],
+                      reps: 3, maxParallel: 1)
+        XCTAssertEqual(serial.runs, 3)
+        XCTAssertEqual(serial.peak, 1, "maxParallel=1 必须串行")
+        XCTAssertEqual(serialSuite.trajectories.count, 3, "并发上限不得少跑 rep")
+
+        let parallel = ConcurrencyProbeRunner()
+        _ = try await makeEvaluator(parallel)
+            .evaluate(harnessVersion: "0", probes: [probe("p-par", checker: check)],
+                      reps: 3, maxParallel: 0)
+        XCTAssertEqual(parallel.peak, 3, "maxParallel=0 保持旧行为（全部并发）")
+    }
+
+    func testEvaluateRepsMeanScoring() async throws {        let evaluator = makeEvaluator(DeliverableRunner())
         // rep1 得 1.0，rep2 得 0.5 ⇒ 探针均值 0.75。
         let checker: @Sendable (ProbeContext) -> CheckResult = { ctx in
             CheckResult(passed: true, score: ctx.trajectory.rep == 1 ? 1.0 : 0.5)
@@ -367,8 +413,25 @@ final class PredictionBackcheckerTests: XCTestCase {
         XCTAssertEqual(results[0].action, "rollback")
     }
 
-    func testRollbackMovesCurrentToParentVersion() throws {
+    /// current 链接切换必须原子且不留临时文件：连续切换两次后仍只有一个 current，
+    /// 且没有 current.tmp-* 残留（rename 覆盖语义）。
+    func testUpdateCurrentLinkIsAtomicAndLeavesNoTemp() throws {
         try components.ensureDefaultTree()
+        let edit = HarnessEdit(component: .c4ToolGuidance,
+                               filePath: "tool_guidance.md", op: .modify,
+                               diff: "加规则", content: "# 工具使用指引\n\n新规则\n")
+        let v1 = try components.applyEdits([edit], from: "0")
+        try components.updateCurrentLink(to: v1)
+        try components.updateCurrentLink(to: "0")
+        XCTAssertEqual(try components.currentVersion(), "0")
+        let dir = root.appendingPathComponent("components")
+        let leftovers = (try? FileManager.default.contentsOfDirectory(atPath: dir.path))?
+            .filter { $0.hasPrefix("current.tmp-") } ?? []
+        XCTAssertTrue(leftovers.isEmpty, "临时链接必须被 rename 消费：\(leftovers)")
+        XCTAssertEqual(components.readableCurrentVersion(), "0")
+    }
+
+    func testRollbackMovesCurrentToParentVersion() throws {        try components.ensureDefaultTree()
         // 真实初始化：谱系首节点为初始版本 v0。
         try lineage.append(LineageNode(version: "0", parent: nil, cycle: 0,
                                        appliedProposals: [],

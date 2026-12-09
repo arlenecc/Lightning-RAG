@@ -42,6 +42,45 @@ final class AgentHarnessSmokeTests: XCTestCase {
         XCTAssertEqual(rag.stopReasonIfExceeded()?.reason, "rag_search_budget")
     }
 
+    func testLedgerNearingLimitWarnsOnlyWhenConfigured() {
+        let off = RequestLedger(limits: RequestLedger.Limits())
+        for _ in 0..<50 {
+            off.noteTurn()
+            off.noteToolBatch(count: 5)
+        }
+        XCTAssertNil(off.nearingLimit(), "限额全禁用时不得产生任何预警（零行为变化）")
+
+        let turns = RequestLedger(limits: .init(maxTotalTurns: 10))
+        turns.noteTurn(); turns.noteTurn()
+        XCTAssertNil(turns.nearingLimit(), "未到 80% 不预警")
+        for _ in 0..<6 { turns.noteTurn() }
+        XCTAssertEqual(turns.nearingLimit()?.reason, "max_total_turns")
+
+        let tools = RequestLedger(limits: .init(maxToolCalls: 5))
+        tools.noteToolBatch(count: 4)
+        XCTAssertEqual(tools.nearingLimit()?.reason, "max_tool_calls")
+        XCTAssertNil(tools.stopReasonIfExceeded(), "预警不得等于停止")
+    }
+
+    func testSubAgentToolCallObeysRequestBudget() async {
+        let slow = SlowTool(name: "web_search", seconds: 5)
+        let call = ToolCall(id: "1", name: "web_search",
+                            arguments: ["query": .string("x")])
+        let text = await DelegateTaskTool.execute(
+            call, tools: [slow], config: AgentConfig(), callbacks: nil,
+            budget: ToolExecutionBudget(timeoutSeconds: 0.05, operation: "subagent"),
+            isCancelled: { false })
+        XCTAssertTrue(text.hasPrefix("ERROR"), text)
+        XCTAssertTrue(text.contains("超时"), text)
+
+        // 不注入预算（兼容旧入口）时行为不变：正常拿结果。
+        let fast = StubTool(name: "web_search", output: "ok")
+        let plain = await DelegateTaskTool.execute(
+            call, tools: [fast], config: AgentConfig(), callbacks: nil,
+            budget: nil, isCancelled: { false })
+        XCTAssertEqual(plain, "ok")
+    }
+
     func testFinishReasonParsingAndLengthTruncationContract() {
         XCTAssertEqual(LLMStreamEvent.FinishReason(raw: "stop"), .stop)
         XCTAssertEqual(LLMStreamEvent.FinishReason(raw: "tool_calls"), .toolCalls)
@@ -431,5 +470,25 @@ private final class StubTool: AgentTool {
     func run(_ args: [String: JSONValue]) async throws -> ToolResult {
         runs += 1
         return .ok(output)
+    }
+}
+
+/// 故意慢的桩工具：验证旁路执行路径也受统一预算约束。
+private final class SlowTool: AgentTool {
+    let name: String
+    let description = ""
+    var parameters: JSONValue {
+        .object(["type": .string("object"), "properties": .object([:])])
+    }
+    private let seconds: Double
+
+    init(name: String, seconds: Double) {
+        self.name = name
+        self.seconds = seconds
+    }
+
+    func run(_ args: [String: JSONValue]) async throws -> ToolResult {
+        try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+        return .ok("slow")
     }
 }

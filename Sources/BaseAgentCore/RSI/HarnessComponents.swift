@@ -187,15 +187,50 @@ public final class HarnessComponents: Sendable {
         return try ensureDefaultTree()
     }
 
+    /// 只读解析当前生效版本：`components/current` 链接指向的版本目录必须真实存在；
+    /// 链接缺失时回退谱系当前节点（同样要求目录存在）。都不满足返回 nil。
+    ///
+    /// 与 `currentVersion()` 的区别：绝不落盘（不创建默认树、不写链接），
+    /// 供产品 Agent 启动挂载使用 —— 用户只是打开了 RSI 开关时，不得在
+    /// Application Support 里凭空造出一棵组件树。
+    public func readableCurrentVersion() -> String? {
+        if let dest = try? fileManager.destinationOfSymbolicLink(atPath: currentLink.path) {
+            let name = URL(fileURLWithPath: dest).lastPathComponent
+            if name.hasPrefix("v") {
+                let version = String(name.dropFirst())
+                if !version.isEmpty,
+                   fileManager.fileExists(atPath: versionDir(version).path) {
+                    return version
+                }
+            }
+        }
+        if let node = try? Lineage(root: root).current(),
+           !node.version.isEmpty,
+           fileManager.fileExists(atPath: versionDir(node.version).path) {
+            return node.version
+        }
+        return nil
+    }
+
     /// 更新 current 符号链接指向指定版本（先过冻结锚守卫，再原子替换）。
     public func updateCurrentLink(to version: String) throws {
         try anchorGuard.assertWritable("components/current")
         guard !version.isEmpty, !version.contains("/"), !version.contains("..") else {
             throw HarnessValidationError("非法版本号：\(version)")
         }
-        try? fileManager.removeItem(at: currentLink)
-        try fileManager.createSymbolicLink(at: currentLink,
+        // 原子切换：先建临时链接，再 rename 覆盖。旧实现「先删后建」在两步之间
+        // 崩溃会让 current 整段缺失，主应用挂载只能回退谱系（能自愈，但期间
+        // 版本解析与 reconcile 都要走兜底路径）。rename 对符号链接是原子替换。
+        let tmp = currentLink.deletingLastPathComponent()
+            .appendingPathComponent("current.tmp-\(UUID().uuidString.prefix(8))")
+        try? fileManager.removeItem(at: tmp)
+        try fileManager.createSymbolicLink(at: tmp,
                                            withDestinationURL: versionDir(version))
+        if rename(tmp.path, currentLink.path) != 0 {
+            let reason = String(cString: strerror(errno))
+            try? fileManager.removeItem(at: tmp)
+            throw HarnessValidationError("切换 current 链接失败：\(reason)")
+        }
     }
 
     /// 启动时一致性校验：current 链接与谱系当前节点不一致时，以谱系为准修复。

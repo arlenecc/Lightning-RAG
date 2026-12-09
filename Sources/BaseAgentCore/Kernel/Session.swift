@@ -175,7 +175,9 @@ public final class Session: @unchecked Sendable {
                     assistantText: rec.assistantText, rawContent: rec.rawContent,
                     toolCalls: rec.toolCalls,
                     toolResults: rec.toolResults.map {
-                        SessionToolResultSnapshot(id: $0.id, name: $0.name, content: $0.content)
+                        SessionToolResultSnapshot(id: $0.id, name: $0.name,
+                                                  content: $0.content,
+                                                  kernelNote: $0.kernelNote)
                     },
                     summary: rec.summary, tokens: rec.tokens, images: rec.images)
             },
@@ -213,7 +215,8 @@ public final class Session: @unchecked Sendable {
                 assistantText: s.assistantText, rawContent: s.rawContent,
                 toolCalls: s.toolCalls,
                 toolResults: s.toolResults.map {
-                    ToolResultRecord(id: $0.id, name: $0.name, content: $0.content)
+                    ToolResultRecord(id: $0.id, name: $0.name, content: $0.content,
+                                     kernelNote: $0.kernelNote)
                 },
                 summary: s.summary, tokens: s.tokens, images: s.images)
         }
@@ -732,8 +735,15 @@ public final class Session: @unchecked Sendable {
                 byID[r.id] = r
             }
             for tc in turn.toolCalls {
-                let content = byID[tc.id]?.content ?? "(no result)"
-                out.append(ChatMessage(role: .tool, content: content,
+                let record = byID[tc.id]
+                let content = record?.content ?? "(no result)"
+                // 数据边界：只在渲染层包裹，records 保持原文（预算/账本/核验
+                // 继续读原始内容）。内核尾注（截断回读句柄）渲染在边界之外。
+                // 见 `ToolDataBoundary`。
+                out.append(ChatMessage(role: .tool,
+                                       content: ToolDataBoundary.wrap(
+                                           name: tc.name, content: content,
+                                           note: record?.kernelNote),
                                        name: tc.name, toolCallID: tc.id))
             }
         }

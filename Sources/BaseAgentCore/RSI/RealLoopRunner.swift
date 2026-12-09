@@ -8,8 +8,8 @@ import Foundation
 // - 共享主 LLM 实例：probe Agent 关闭时 `close(closeLLM: false)`，绝不卸载主模型；
 // - 工具调用轨迹不另起采集通道：dispatch 已全量写入 ToolCallLog（P0），
 //   运行结束后按 RSIRun.context（probeId+rep）读回，自观测闭环；
-// - harness 版本生效：把版本树中的 always-on 文本（C1/C2/C3/C4/C8）拼入
-//   系统提示词追加段；sub_agents/skills/scripts 的运行时挂载留待后续；
+// - harness 版本生效：把版本树中的全部可编辑组件（C1-C8）拼入系统提示词
+//   追加段（子代理/技能/脚本以声明式文本挂载，不执行代码）；
 // - 抢占与预算：interactionGate 与执行时限通过 callbacks.isCancelled 协作式中止。
 
 /// headless 探针回调：自动确认（沙盒一次性丢弃，确认弹窗无意义）、
@@ -54,41 +54,156 @@ private final class HeadlessProbeCallbacks: AgentCallbacks {
 
 // MARK: - Harness 版本挂载
 
-/// 把 harness 版本树中的 always-on 文本拼成系统提示词追加段。
-/// C5 sub_agents / C6 skills / C7 scripts 需要运行时框架承载，
-/// 当前灰度阶段仅挂载文本面（C1/C2/C3/C4/C8）。
+/// 把 harness 版本树中的全部可编辑组件（C1-C8）拼成系统提示词追加段。
+///
+/// 挂载顺序固定为 C1 → C8，目录组件内按相对路径字典序，保证同版本树
+/// 生成的追加段逐字稳定（探针评测与产品 Agent 看到同一段文本）：
+///   C1 systemprompt.md → C2 guardrails.md → C3 LongTermMEMORY.md
+///   → C4 tool_guidance.md → C5 sub_agents/<name>/AGENT.md
+///   → C6 skills/<name>/SKILL.md → C7 scripts/<name> → C8 plugin/<name>.md
+///
+/// 预算与安全：
+/// - 单文件字符预算（默认 `defaultMaxCharsPerFile`）与总字符预算
+///   （默认 `defaultMaxTotalChars`），超限截断并留可检索的截断标记；
+/// - 目录/文件缺失、非法 UTF-8、含 NUL 的二进制文件一律静默跳过；
+/// - 全部内容缺失时返回空串（调用方据此判定「无可挂载内容」）。
 public struct HarnessMount: Sendable {
 
-    /// 追加段顺序：系统提示补充 → 护栏 → 长期记忆 → 工具指引 → 插件规则。
-    private static let alwaysOnFiles = [
-        "systemprompt.md", "guardrails.md", "LongTermMEMORY.md", "tool_guidance.md",
+    /// 单文件字符预算：超出部分截断并追加标记。
+    public static let defaultMaxCharsPerFile = 6_000
+    /// 整段追加字符预算：超出后剩余组件整体省略（并列出被省略的路径）。
+    public static let defaultMaxTotalChars = 24_000
+
+    /// 截断标记（测试与日志可据此检索）。
+    public static let truncationMarker = "RSI 挂载截断"
+
+    /// 追加段预算。
+    public struct Budget: Sendable, Equatable {
+        public var maxCharsPerFile: Int
+        public var maxTotalChars: Int
+
+        public init(maxCharsPerFile: Int = HarnessMount.defaultMaxCharsPerFile,
+                    maxTotalChars: Int = HarnessMount.defaultMaxTotalChars) {
+            self.maxCharsPerFile = max(0, maxCharsPerFile)
+            self.maxTotalChars = max(0, maxTotalChars)
+        }
+
+        public static let `default` = Budget()
+    }
+
+    /// 一个待挂载的组件文件。
+    private struct Spec {
+        /// 组件标签（C1…C8）。
+        let label: String
+        /// 相对版本目录的路径。
+        let path: String
+        /// 是否用代码围栏包裹（scripts 是代码，避免被当成指令执行）。
+        let fenced: Bool
+    }
+
+    /// 追加段顺序：系统提示补充 → 护栏 → 长期记忆 → 工具指引
+    /// → 子代理 → 技能 → 脚本 → 插件规则。
+    private static let alwaysOnFiles: [(label: String, path: String)] = [
+        ("C1 systemprompt", "systemprompt.md"),
+        ("C2 guardrails", "guardrails.md"),
+        ("C3 LongTermMEMORY", "LongTermMEMORY.md"),
+        ("C4 tool_guidance", "tool_guidance.md"),
     ]
 
-    /// 生成版本树的系统提示词追加段；读取失败的文件静默跳过（返回空串表示
-    /// 该版本无可挂载内容）。sub_agents/skills/scripts 目录不参与拼接。
+    /// 生成版本树的系统提示词追加段；读取失败/空文件/二进制静默跳过
+    /// （返回空串表示该版本无可挂载内容）。
     public static func prompt(version: String,
-                              components: HarnessComponents) -> String {
-        var sections: [String] = []
-        for file in alwaysOnFiles {
-            guard let text = try? components.readFile(file, version: version),
-                  !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                continue
-            }
-            sections.append(text)
+                              components: HarnessComponents,
+                              budget: Budget = .default) -> String {
+        let files = (try? components.listFiles(version: version)) ?? []
+        var specs: [Spec] = alwaysOnFiles.map {
+            Spec(label: $0.label, path: $0.path, fenced: false)
         }
-        // 插件规则：plugin/*.md 全部拼入（声明式文本，不执行代码）。
-        let pluginFiles = ((try? components.listFiles(version: version)) ?? [])
-            .filter { $0.hasPrefix("plugin/") && $0.hasSuffix(".md") }
-        for file in pluginFiles {
-            guard let text = try? components.readFile(file, version: version),
-                  !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        // C5 子代理：sub_agents/<name>/AGENT.md
+        specs += files.filter { $0.hasPrefix("sub_agents/") && $0.hasSuffix("/AGENT.md") }
+            .sorted()
+            .map { Spec(label: "C5 sub_agents", path: $0, fenced: false) }
+        // C6 技能：skills/<name>/SKILL.md
+        specs += files.filter { $0.hasPrefix("skills/") && $0.hasSuffix("/SKILL.md") }
+            .sorted()
+            .map { Spec(label: "C6 skills", path: $0, fenced: false) }
+        // C7 脚本：scripts/ 下全部常规文件（代码围栏包裹）。
+        specs += files.filter { $0.hasPrefix("scripts/") }
+            .sorted()
+            .map { Spec(label: "C7 scripts", path: $0, fenced: true) }
+        // C8 插件规则：plugin/*.md（声明式文本，不执行代码）。
+        specs += files.filter { $0.hasPrefix("plugin/") && $0.hasSuffix(".md") }
+            .sorted()
+            .map { Spec(label: "C8 plugin", path: $0, fenced: false) }
+
+        var sections: [String] = []
+        var omitted: [String] = []
+        var remaining = budget.maxTotalChars
+        for spec in specs {
+            guard let raw = try? components.readFile(spec.path, version: version) else {
                 continue
             }
-            sections.append(text)
+            let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            // 空文件与二进制（NUL / 控制字符占多数）不挂载。
+            guard !text.isEmpty, !looksBinary(text) else { continue }
+            let header = "<!-- RSI 组件 \(spec.label)：\(spec.path) -->"
+            guard remaining > header.count else {
+                omitted.append(spec.path)
+                continue
+            }
+            let allowance = min(budget.maxCharsPerFile, remaining - header.count)
+            guard allowance > 0 else {
+                omitted.append(spec.path)
+                continue
+            }
+            let (body, dropped) = truncate(text, to: allowance)
+            remaining -= header.count + body.count
+            sections.append(header + "\n" + (spec.fenced ? fenced(body) : body))
+            if dropped > 0 {
+                sections.append("<!-- \(truncationMarker)：\(spec.path) 超出单文件预算，"
+                                + "剩余 \(dropped) 字符未挂载 -->")
+            }
         }
         guard !sections.isEmpty else { return "" }
-        return "\n\n<!-- RSI harness v\(version) 自动挂载段（可编辑组件树）-->\n"
+        var out = "\n\n<!-- RSI harness v\(version) 自动挂载段（可编辑组件树）-->\n"
             + sections.joined(separator: "\n\n")
+        if !omitted.isEmpty {
+            out += "\n\n<!-- \(truncationMarker)：总预算 \(budget.maxTotalChars) 字符已用尽，"
+                + "未挂载 \(omitted.joined(separator: "、")) -->"
+        }
+        return out
+    }
+
+    /// 按字符预算截断，返回（保留文本, 被丢弃字符数）。
+    private static func truncate(_ text: String, to limit: Int) -> (String, Int) {
+        guard text.count > limit else { return (text, 0) }
+        return (String(text.prefix(limit)), text.count - limit)
+    }
+
+    /// 二进制探测：含 NUL，或控制字符占比过高。
+    private static func looksBinary(_ text: String) -> Bool {
+        if text.contains("\0") { return true }
+        var control = 0
+        var total = 0
+        for scalar in text.unicodeScalars {
+            total += 1
+            if scalar.value < 0x20, scalar != "\n", scalar != "\t", scalar != "\r" {
+                control += 1
+            }
+        }
+        guard total > 0 else { return true }
+        return Double(control) / Double(total) > 0.05
+    }
+
+    /// 代码围栏：围栏长度取内容中出现的最长反引号串 + 1，避免内容提前闭合围栏。
+    private static func fenced(_ body: String) -> String {
+        var longest = 0
+        var current = 0
+        for ch in body {
+            if ch == "`" { current += 1; longest = max(longest, current) } else { current = 0 }
+        }
+        let fence = String(repeating: "`", count: max(3, longest + 1))
+        return "\(fence)\n\(body)\n\(fence)"
     }
 }
 
@@ -221,6 +336,13 @@ public final class RealLoopRunner: HeadlessAgentRunner, @unchecked Sendable {
         probeConfig.rsiEnabled = false
         probeConfig.agentTraceEnabled = false
         probeConfig.maxIterations = max(1, budget.maxTurns)
+        // 工具调用实时硬顶：此前只有 ProbeExecutor 的事后裁决（跑完才发现超限），
+        // 失控探针会先把整段 GPU 时间烧完再记 0 分。给内核账本设 maxToolCalls+1：
+        // 多留 1 次是为了不把「刚好用满预算、还能正常收尾」的探针提前截断，
+        // 事后裁决口径（> maxToolCalls 判 budget_exhausted）保持不变。
+        if budget.maxToolCalls > 0 {
+            probeConfig.requestMaxToolCalls = budget.maxToolCalls + 1
+        }
 
         // harness 版本挂载：版本树 always-on 文本拼入系统提示词。
         let mounted = HarnessMount.prompt(version: harnessVersion,
@@ -230,7 +352,8 @@ public final class RealLoopRunner: HeadlessAgentRunner, @unchecked Sendable {
             interactionGate: interactionGate, probeTag: probeTag,
             onLogLine: { [log] line in log(line) })
         let agent = Agent(llm: llm, config: probeConfig, callbacks: callbacks,
-                          baseSystemPrompt: baseSystemPrompt + mounted)
+                          baseSystemPrompt: baseSystemPrompt + mounted,
+                          harnessVersion: harnessVersion)
         defer { agent.close(closeLLM: false) }
 
         let start = Date()

@@ -125,11 +125,15 @@ public struct ToolResultRecord: Sendable, Equatable {
     public var id: String
     public var name: String
     public var content: String
+    /// 内核尾注（如截断回读句柄）：不属于工具返回的数据，渲染时落在数据
+    /// 边界之外；预算估算、失败账本、成果核验继续只看 `content`。
+    public var kernelNote: String?
 
-    public init(id: String, name: String, content: String) {
+    public init(id: String, name: String, content: String, kernelNote: String? = nil) {
         self.id = id
         self.name = name
         self.content = content
+        self.kernelNote = kernelNote
     }
 }
 

@@ -155,6 +155,180 @@ final class RSIIntegrationTests: XCTestCase {
                                            components: components), "")
     }
 
+    /// C5/C6/C7/C8 目录组件必须真正进入探针与产品的系统提示，
+    /// 否则这些组件上的提案对行为没有任何影响。
+    func testHarnessMountCoversSubAgentsSkillsScriptsAndPlugin() throws {
+        let root = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("rsi-mount-all-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let components = HarnessComponents(root: root)
+        let version = try components.ensureDefaultTree()
+        let dir = try components.versionDirectory(version)
+
+        func write(_ relative: String, _ text: String) throws {
+            let target = dir.appendingPathComponent(relative)
+            try FileManager.default.createDirectory(at: target.deletingLastPathComponent(),
+                                                    withIntermediateDirectories: true)
+            try text.data(using: .utf8)!.write(to: target)
+        }
+        try write("sub_agents/researcher/AGENT.md", "子代理：先检索再作答。")
+        try write("skills/writer/SKILL.md", "---\nname: writer\n---\n技能：结构化写作。")
+        try write("scripts/collect.py", "print('collect')")
+        try write("plugin/evidence.md", "插件：所有结论给出依据。")
+        // 二进制脚本不得整份塞进 prompt。
+        try write("scripts/blob.bin", "PNG\u{0}\u{0}\u{0}binary")
+
+        let prompt = HarnessMount.prompt(version: version, components: components)
+        XCTAssertTrue(prompt.contains("子代理：先检索再作答。"), "缺 C5 sub_agents")
+        XCTAssertTrue(prompt.contains("技能：结构化写作。"), "缺 C6 skills")
+        XCTAssertTrue(prompt.contains("print('collect')"), "缺 C7 scripts")
+        XCTAssertTrue(prompt.contains("插件：所有结论给出依据。"), "缺 C8 plugin")
+        XCTAssertFalse(prompt.contains("binary"), "二进制脚本不得挂载")
+        XCTAssertFalse(prompt.contains("scripts/blob.bin"), "二进制脚本不得挂载")
+
+        // 挂载顺序固定 C1 → C8，目录内按路径字典序。
+        let marks = ["C1 systemprompt", "C2 guardrails", "C3 LongTermMEMORY",
+                     "C4 tool_guidance", "C5 sub_agents", "C6 skills",
+                     "C7 scripts", "C8 plugin"]
+        var last = prompt.startIndex
+        for mark in marks {
+            guard let range = prompt.range(of: "<!-- RSI 组件 \(mark)：",
+                                           range: last..<prompt.endIndex) else {
+                return XCTFail("缺组件标记 \(mark)")
+            }
+            last = range.upperBound
+        }
+
+        // 同版本树两次生成的追加段逐字一致（确定性）。
+        XCTAssertEqual(prompt,
+                       HarnessMount.prompt(version: version, components: components))
+    }
+
+    /// 组件目录/文件缺失必须容忍：不抛错、不产生空段。
+    func testHarnessMountToleratesMissingComponents() throws {
+        let root = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("rsi-mount-missing-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let components = HarnessComponents(root: root)
+        let version = try components.ensureDefaultTree()
+        // 默认树的四个目录组件为空；再删掉两个 always-on 文件。
+        let dir = try components.versionDirectory(version)
+        try FileManager.default.removeItem(at: dir.appendingPathComponent("guardrails.md"))
+        try FileManager.default.removeItem(at: dir.appendingPathComponent("tool_guidance.md"))
+
+        let prompt = HarnessMount.prompt(version: version, components: components)
+        XCTAssertTrue(prompt.contains("RSI harness v\(version)"))
+        XCTAssertTrue(prompt.contains("系统提示补充段"), "剩余组件仍应挂载")
+        XCTAssertFalse(prompt.contains("C2 guardrails"), "已删除的组件不应出现")
+        XCTAssertFalse(prompt.contains("C5 sub_agents"), "空目录不应产生段落")
+        XCTAssertFalse(prompt.contains("C7 scripts"), "空目录不应产生段落")
+
+        // 整个 components/ 目录都不存在：空串，不抛错、不落盘。
+        let emptyRoot = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("rsi-mount-empty-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: emptyRoot) }
+        let empty = HarnessComponents(root: emptyRoot)
+        XCTAssertEqual(HarnessMount.prompt(version: "0", components: empty), "")
+    }
+
+    /// 单文件预算：超长文件截断并带标记。
+    func testHarnessMountTruncatesOversizedFile() throws {
+        let root = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("rsi-mount-file-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let components = HarnessComponents(root: root)
+        let version = try components.ensureDefaultTree()
+        let dir = try components.versionDirectory(version)
+        let big = String(repeating: "长", count: 5_000)
+        try big.data(using: .utf8)!
+            .write(to: dir.appendingPathComponent("plugin/big.md"))
+
+        let budget = HarnessMount.Budget(maxCharsPerFile: 100, maxTotalChars: 100_000)
+        let prompt = HarnessMount.prompt(version: version, components: components,
+                                         budget: budget)
+        XCTAssertTrue(prompt.contains(HarnessMount.truncationMarker), "缺单文件截断标记")
+        XCTAssertTrue(prompt.contains("plugin/big.md"))
+        XCTAssertFalse(prompt.contains(String(repeating: "长", count: 101)),
+                       "超出单文件预算的内容不得挂载")
+    }
+
+    /// 总预算：超出后剩余组件整体省略并列出路径。
+    func testHarnessMountStopsAtTotalBudget() throws {
+        let root = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("rsi-mount-total-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let components = HarnessComponents(root: root)
+        let version = try components.ensureDefaultTree()
+        let dir = try components.versionDirectory(version)
+        let pluginDir = dir.appendingPathComponent("plugin")
+        try FileManager.default.createDirectory(at: pluginDir,
+                                                withIntermediateDirectories: true)
+        try "插件规则：给出依据。".data(using: .utf8)!
+            .write(to: pluginDir.appendingPathComponent("evidence.md"))
+
+        let budget = HarnessMount.Budget(maxCharsPerFile: 10_000, maxTotalChars: 60)
+        let prompt = HarnessMount.prompt(version: version, components: components,
+                                         budget: budget)
+        XCTAssertTrue(prompt.contains(HarnessMount.truncationMarker), "缺总预算截断标记")
+        XCTAssertTrue(prompt.contains("总预算"), "应说明是总预算用尽")
+        XCTAssertFalse(prompt.contains("插件规则：给出依据。"),
+                       "总预算用尽后的组件不得挂载")
+    }
+
+    // MARK: 产品 Agent 挂载（纯函数）
+
+    func testProductHarnessMountSkipsWhenRSIDisabled() throws {
+        let root = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("rsi-product-off-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let components = HarnessComponents(root: root)
+        _ = try components.ensureDefaultTree()
+
+        let result = ProductHarnessMount.systemPrompt(base: "BASE",
+                                                     rsiEnabled: false,
+                                                     components: components)
+        XCTAssertEqual(result.systemPrompt, "BASE", "RSI 关闭时不得追加")
+        XCTAssertNil(result.mountedVersion)
+        XCTAssertFalse(result.isMounted)
+    }
+
+    func testProductHarnessMountAppendsCurrentVersionWhenEnabled() throws {
+        let root = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("rsi-product-on-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let components = HarnessComponents(root: root)
+        let version = try components.ensureDefaultTree()
+
+        let result = ProductHarnessMount.systemPrompt(base: "BASE",
+                                                     rsiEnabled: true,
+                                                     components: components)
+        XCTAssertEqual(result.mountedVersion, version, "应挂载 components/current 指向的版本")
+        XCTAssertTrue(result.isMounted)
+        XCTAssertTrue(result.systemPrompt.hasPrefix("BASE"), "原始 base prompt 必须保留在前")
+        XCTAssertTrue(result.systemPrompt.contains("RSI harness v\(version)"),
+                      "缺版本标记")
+        XCTAssertTrue(result.systemPrompt.contains("系统提示补充段"),
+                      "缺 C1 组件内容")
+    }
+
+    /// 只读解析：只是打开 RSI 开关不得在磁盘上造出组件树。
+    func testProductHarnessMountDoesNotCreateTreeWhenUnreadable() throws {
+        let root = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("rsi-product-empty-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let components = HarnessComponents(root: root)
+
+        let result = ProductHarnessMount.systemPrompt(base: "BASE",
+                                                     rsiEnabled: true,
+                                                     components: components)
+        XCTAssertEqual(result.systemPrompt, "BASE", "current 不可读时不得追加")
+        XCTAssertNil(result.mountedVersion)
+        XCTAssertFalse(FileManager.default.fileExists(
+            atPath: root.appendingPathComponent("components").path),
+            "挂载路径必须只读，不得创建默认组件树")
+    }
+
     // MARK: RealLoopRunner 端到端（脚本化 LLM）
 
     func testRealLoopRunnerRunsProbeAndReadsBackTrajectory() async throws {

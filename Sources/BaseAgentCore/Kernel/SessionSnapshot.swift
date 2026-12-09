@@ -9,6 +9,8 @@ public struct SessionToolResultSnapshot: Codable, Sendable, Equatable {
     public var id: String
     public var name: String
     public var content: String
+    /// 内核尾注（如截断回读句柄）。可选：旧快照缺该字段时解码为 nil。
+    public var kernelNote: String?
 }
 
 public struct SessionTurnSnapshot: Codable, Sendable, Equatable {

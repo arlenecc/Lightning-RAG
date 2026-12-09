@@ -116,4 +116,43 @@ public final class RequestLedger: @unchecked Sendable {
         }
         return nil
     }
+
+    /// 预算即将耗尽的预警：任一**已启用**限额用到 `ratio`（默认 80%）即返回原因。
+    /// 供内核在轮边界提前提醒模型收尾——命中即停是最后手段，提前收尾才能把
+    /// 已取得的结果交付出去。限额全为 0（默认）时恒返回 nil，行为零变化。
+    public func nearingLimit(ratio: Double = 0.8) -> Stop? {
+        lock.lock()
+        defer { lock.unlock() }
+        let elapsed = Date().timeIntervalSince(started)
+        if limits.wallClockSeconds > 0, elapsed >= limits.wallClockSeconds * ratio {
+            return Stop(reason: "wall_clock",
+                        detail: "已用 \(Int(elapsed))s / 上限 \(Int(limits.wallClockSeconds))s")
+        }
+        if limits.maxTotalTurns > 0,
+           Double(turns) >= Double(limits.maxTotalTurns) * ratio {
+            return Stop(reason: "max_total_turns",
+                        detail: "已用 \(turns) / 上限 \(limits.maxTotalTurns) 轮")
+        }
+        if limits.maxToolCalls > 0,
+           Double(toolCalls) >= Double(limits.maxToolCalls) * ratio {
+            return Stop(reason: "max_tool_calls",
+                        detail: "已用 \(toolCalls) / 上限 \(limits.maxToolCalls) 次工具调用")
+        }
+        if limits.maxCumulativeTokens > 0,
+           Double(cumulativeTokens) >= Double(limits.maxCumulativeTokens) * ratio {
+            return Stop(reason: "max_cumulative_tokens",
+                        detail: "已用 \(cumulativeTokens) / 上限 \(limits.maxCumulativeTokens) token")
+        }
+        if limits.maxConsecutiveFailures > 0,
+           Double(consecutiveFailures) >= Double(limits.maxConsecutiveFailures) * ratio {
+            return Stop(reason: "consecutive_failures",
+                        detail: "已连续 \(consecutiveFailures) / 上限 \(limits.maxConsecutiveFailures) 轮失败")
+        }
+        if limits.maxRagSearches > 0,
+           Double(ragSearches) >= Double(limits.maxRagSearches) * ratio {
+            return Stop(reason: "rag_search_budget",
+                        detail: "已用 \(ragSearches) / 上限 \(limits.maxRagSearches) 次检索")
+        }
+        return nil
+    }
 }

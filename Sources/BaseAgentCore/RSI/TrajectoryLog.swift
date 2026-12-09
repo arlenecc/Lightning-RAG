@@ -62,7 +62,11 @@ public final class TrajectoryLog: @unchecked Sendable {
         let bounded = boundedCopy(trajectory)
         queue.async {
             let day = dayFormatter.string(from: Date())
-            guard let data = try? encoder.encode(bounded) else { return }
+            guard let data = try? encoder.encode(bounded) else {
+                RSIObservability.noteWriteFailure(sink: "trajectories",
+                                                  message: "轨迹编码失败")
+                return
+            }
             var line = Data(data)
             line.append(0x0A)
             let file = logDirectory.appendingPathComponent("trajectories/\(day).jsonl")
@@ -79,7 +83,8 @@ public final class TrajectoryLog: @unchecked Sendable {
                 try handle.seekToEnd()
                 try handle.write(contentsOf: line)
             } catch {
-                // 落盘失败静默：轨迹日志是旁路，不影响周期推进。
+                // 落盘失败不影响周期推进，但必须留痕（挖掘/回验依赖轨迹）。
+                RSIObservability.noteWriteFailure(sink: "trajectories", error: error)
             }
         }
     }

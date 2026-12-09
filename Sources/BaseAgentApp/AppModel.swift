@@ -858,8 +858,21 @@ final class AppViewModel: ObservableObject {
         }
         let llm = LocalModelFactory.shared.makeLLM(config: config)
         let callbacks = UICallbacks(model: self, cancel: cancelFlag, unattended: unattendedFlag)
+        // RSI 组件树挂载：产品 Agent 必须与探针 Agent 看到同一套 always-on 组件，
+        // 否则合并进 components/current 的改进只对探针生效、对用户会话无影响。
+        // `baseSystemPrompt` 属性保持原始（未挂载）版本：协调器把原始串交给
+        // RealLoopRunner，由它按周期指定的 harnessVersion 自行挂载，避免重复挂载。
+        let mount = ProductHarnessMount.systemPrompt(
+            base: baseSystemPrompt, rsiEnabled: config.rsiEnabled,
+            components: HarnessComponents())
+        if let version = mount.mountedVersion {
+            appendLog("[rsi] 产品 Agent 已挂载 harness v\(version)（当前组件树）")
+        } else if config.rsiEnabled {
+            appendLog("[rsi] 已启用但 components/current 不可读，产品 Agent 未挂载组件树")
+        }
         let newAgent = Agent(llm: llm, config: config, callbacks: callbacks,
-                             baseSystemPrompt: baseSystemPrompt)
+                             baseSystemPrompt: mount.systemPrompt,
+                             harnessVersion: mount.mountedVersion)
         // 主模型失败降级：按开关预生成备用配置（真正构造模型延迟到首次失败，
         // 避免启动时同时加载两份本地模型）。
         if config.llmFallbackEnabled,
@@ -944,7 +957,7 @@ final class AppViewModel: ObservableObject {
         } else {
             coordinator = RSIAppCoordinator(
                 llm: agent.llm, config: config, baseSystemPrompt: baseSystemPrompt,
-                isBusy: { [weak self] in self?.isRunning ?? false },
+                isBusy: { [weak self] in !(self?.isRSIIdle ?? false) },
                 mainModelReady: { [weak self] in self?.mainModelLoaded ?? false },
                 log: { [weak self] line in
                     Task { @MainActor [weak self] in self?.appendLog(line) }
@@ -1917,6 +1930,22 @@ final class AppViewModel: ObservableObject {
     private var canStartIdleWork: Bool {
         !isRunning && !isModelLoading && !isWarmingUp && !isSyncing
             && !isDeduplicating && !isBuildingANN
+            && summaryStopTask == nil
+            && (agent?.isBackgroundIdle() ?? true)
+    }
+
+    /// RSI 周期的空闲判定（协调器 isBusy 闭包）：比 `canStartIdleWork` 更严。
+    /// 探针周期会独占主模型跑几十次任务，任何与它争 GPU 的后台流程都必须先让路：
+    /// 无在途对话、无模型加载/预热、无同步/去重/ANN（含检索阅读模式）/KG/实体消歧/
+    /// 向量回填、无闲时摘要会话，且 agent 后台任务空闲。
+    /// 主模型 ready 条件由协调器的 mainModelReady 单独把关，这里不重复。
+    private var isRSIIdle: Bool {
+        !isRunning && !isModelLoading && !isWarmingUp
+            && !isSyncing && !isStoppingSync && !isDeduplicating
+            && !isBuildingANN && !isBuildingColbertANN
+            && !isBuildingKG && !isResolvingEntities
+            && !isBackfillingVectors
+            && summarySessionTask == nil && summaryCoordinator == nil
             && summaryStopTask == nil
             && (agent?.isBackgroundIdle() ?? true)
     }

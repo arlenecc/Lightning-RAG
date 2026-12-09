@@ -172,7 +172,12 @@ public final class ToolCallLog: @unchecked Sendable {
             guard hasDirectoryOverride || !isTestProcess else { return }
             let now = Date()
             let day = dayFormatter.string(from: now)
-            guard let data = try? encoder.encode(safe) else { return }
+            guard let data = try? encoder.encode(safe) else {
+                RSIObservability.noteWriteFailure(
+                    sink: "toolcalls",
+                    message: "记录编码失败（字段可能超出 Codable 契约）")
+                return
+            }
             var line = Data(data)
             line.append(0x0A)
             do {
@@ -185,6 +190,8 @@ public final class ToolCallLog: @unchecked Sendable {
             } catch {
                 try? cachedHandle?.close()
                 cachedHandle = nil
+                RSIObservability.noteWriteFailure(sink: "toolcalls",
+                                                  error: error)
             }
         }
     }
@@ -235,5 +242,39 @@ public final class ToolCallLog: @unchecked Sendable {
                   date < cutoff else { continue }
             try? fm.removeItem(at: file)
         }
+    }
+}
+
+// MARK: - 旁路观测写盘失败的可观测性
+
+/// 工具日志 / 轨迹日志写盘失败时的诊断出口（节流：每个 sink 10 分钟最多一条）。
+///
+/// 写盘失败**仍然不影响主流程**（旁路观测的既有约定不变），但不能完全静默：
+/// 失败挖掘、预测回验、离线评估都依赖这些日志，长期写不进去会让 RSI
+/// 「看起来在跑、实际没有素材」，而且没有任何线索可查。
+enum RSIObservability {
+    /// 同一 sink 的告警最小间隔（秒）。
+    static let throttleSeconds: Double = 600
+
+    private static let lock = NSLock()
+    private static var lastWarned: [String: Date] = [:]
+
+    static func noteWriteFailure(sink: String, error: Error) {
+        noteWriteFailure(sink: sink, message: error.localizedDescription)
+    }
+
+    static func noteWriteFailure(sink: String, message: String) {
+        lock.lock()
+        let now = Date()
+        if let last = lastWarned[sink], now.timeIntervalSince(last) < throttleSeconds {
+            lock.unlock()
+            return
+        }
+        lastWarned[sink] = now
+        lock.unlock()
+        let detail = "\(sink) 写盘失败：\(message)"
+        AgentTrace.record(phase: "rsi_log_write_failed", detail: detail)
+        AgentLog.warning("[rsi] \(detail)（旁路观测，不影响主流程；但失败挖掘与"
+            + "预测回验会缺少素材，请检查磁盘空间与目录权限）")
     }
 }

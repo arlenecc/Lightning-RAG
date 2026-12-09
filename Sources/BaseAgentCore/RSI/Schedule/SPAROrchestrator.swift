@@ -240,6 +240,32 @@ public final class SPAROrchestrator: Sendable {
             preempted = true
         }
 
+        // 探针异常（exit=crashed）此前只写进单条轨迹，没有任何周期级信号：
+        // 环境坏掉（模型加载失败 / 沙盒异常）时基线会被静默压低，看起来像
+        // 「harness 变差」，甚至让候选版本靠「比坏掉的基线好」通过非回归门。
+        let crashedRuns = trajectories.filter { $0.terminalState.exit == "crashed" }
+        if !crashedRuns.isEmpty {
+            let sample = crashedRuns.prefix(5)
+                .map { "\($0.probeId)#\($0.rep)" }.joined(separator: ",")
+            violations.append("探针异常：\(crashedRuns.count)/\(trajectories.count) 次 crashed"
+                + "（\(sample)）；基线可能被环境故障压低")
+        }
+        // 全部崩 ⇒ 本周期降级：不做挖掘/提案/评测/合并，只落报告。
+        // 用坏掉的基线去判定候选，等于给自改进装上随机数发生器。
+        let allCrashed = !trajectories.isEmpty && crashedRuns.count == trajectories.count
+        if allCrashed {
+            try saveCheckpoint(cycle: cycle, trajectories: trajectories,
+                               completed: completed)
+            scheduler.markCycleEnded()
+            scheduler.persist()
+            let report = CycleReport(cycle: cycle, probesRun: trajectories.count,
+                                     hBefore: current, hAfter: current,
+                                     violations: violations, interrupted: false)
+            try persistReport(report)
+            return CycleOutcome(report: report, acceptedProposals: [],
+                                acceptedDecisions: [:], verdicts: [])
+        }
+
         if preempted {
             try saveCheckpoint(cycle: cycle, trajectories: trajectories,
                                completed: completed)
@@ -346,7 +372,8 @@ public final class SPAROrchestrator: Sendable {
         for item in candidates {
             let suite = try await evaluator.evaluate(harnessVersion: item.version,
                                                      probes: evaluatedProbes,
-                                                     reps: reps)
+                                                     reps: reps,
+                                                     maxParallel: config.idle.parallelProbeRuns)
             candSuites[item.proposal.proposalId] = suite
             signTests[item.proposal.proposalId] = nrGate.signTests(base: baseSuite.report,
                                                                    cand: suite.report)

@@ -20,8 +20,10 @@ public final class CandidateEvaluator: Sendable {
 
     /// 全量评测：分集按 spec.holdout 划分；同探针的 reps 次重复并行执行（独立沙盒）。
     /// 单次 run 抛错（沙盒/环境异常）记入 violations 并按 0 分处理，不中断整体。
+    /// `maxParallel` 限制同时在跑的 rep 数（<=0 = 不限，保持旧行为）：同一模型实例上
+    /// 堆并发会互相拖慢并放大显存压力，串行化到配置值才能让评测时间可预期。
     public func evaluate(harnessVersion: String, probes: [FixedProbe],
-                         reps: Int) async throws -> SuiteResult {
+                         reps: Int, maxParallel: Int = 0) async throws -> SuiteResult {
         // 退役探针不参与评测（上层选择探针集时已过滤；此处再查注册表兜底）。
         var active: [FixedProbe] = []
         for probe in probes {
@@ -40,7 +42,13 @@ public final class CandidateEvaluator: Sendable {
             var repScores: [Double] = []
             var repTrajectories: [Trajectory] = []
             try await withThrowingTaskGroup(of: (Trajectory?, String?).self) { group in
-                for rep in 1...max(reps, 1) {
+                // 并发上限：先塞满窗口，每完成一个再补一个（保持「独立沙盒并行」，
+                // 只是不再一次性把所有 rep 压到同一个模型实例上）。
+                let limit = maxParallel > 0 ? maxParallel : Int.max
+                var pending = Array(1...max(reps, 1))
+                func addNext(_ group: inout ThrowingTaskGroup<(Trajectory?, String?), Error>) {
+                    guard let rep = pending.first else { return }
+                    pending.removeFirst()
                     group.addTask {
                         do {
                             let t = try await self.executor.run(
@@ -54,15 +62,19 @@ public final class CandidateEvaluator: Sendable {
                         }
                     }
                 }
+                for _ in 0..<min(limit, pending.count) {
+                    addNext(&group)
+                }
                 for try await (trajectory, error) in group {
                     if let error {
                         violations.append(error)
                         repScores.append(0)
-                        continue
+                    } else {
+                        repTrajectories.append(trajectory!)
+                        TrajectoryLog.append(trajectory!)
+                        repScores.append(trajectory!.check.score)
                     }
-                    repTrajectories.append(trajectory!)
-                    TrajectoryLog.append(trajectory!)
-                    repScores.append(trajectory!.check.score)
+                    addNext(&group)
                 }
             }
             trajectories.append(contentsOf: repTrajectories)

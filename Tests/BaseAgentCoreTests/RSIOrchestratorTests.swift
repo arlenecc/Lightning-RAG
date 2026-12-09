@@ -91,6 +91,16 @@ final class InterruptingRunner: HeadlessAgentRunner {
     }
 }
 
+/// 每次运行都以 crashed 终态收场（模拟模型加载失败 / 沙盒异常）。
+final class CrashingRunner: HeadlessAgentRunner {
+    func run(taskSpec: String, workspace: URL, harnessVersion: String,
+             budget: ProbeBudget) async throws -> HeadlessResult {
+        HeadlessResult(toolCalls: [],
+                       terminalState: TerminalState(steps: 0, elapsedSec: 0.1,
+                                                    exit: "crashed"))
+    }
+}
+
 final class SPAROrchestratorTests: XCTestCase {
     private var root: URL!
     private var sandboxes: URL!
@@ -167,6 +177,28 @@ final class SPAROrchestratorTests: XCTestCase {
     }
 
     // MARK: ① 空周期（无探针、无失败、无提案）
+
+    /// 全部探针 crashed（模型/沙盒环境故障）时必须降级：不挖掘、不提案、不合并，
+    /// 且在报告里留下周期级告警 —— 否则坏掉的基线会被当成「harness 变差」，
+    /// 候选版本还能靠「比坏基线好」混过非回归门。
+    func testAllProbesCrashedDegradesCycle() async throws {
+        let (cfg, fixed) = config(fixed: [probe("fp-in", holdout: false)])
+        let llm = RoleScriptedLLM { _ in "不应被调用" }
+        let runner = CrashingRunner()
+        let orch = orchestrator(config: cfg, llm: llm, runner: runner, fixed: fixed)
+        let outcome = try await orch.runCycle(1)
+
+        XCTAssertEqual(outcome.report.probesRun, 1)
+        XCTAssertEqual(outcome.report.proposals, 0, "降级周期不得产出提案")
+        XCTAssertEqual(outcome.report.accepted, 0)
+        XCTAssertEqual(outcome.report.hAfter, outcome.report.hBefore, "不得合并出版本")
+        XCTAssertEqual(llm.callCount, 0, "挖掘/提案/反思角色会话都不应被调用")
+        XCTAssertTrue(outcome.report.violations.contains {
+            $0.contains("crashed")
+        }, "必须有周期级 crashed 告警：\(outcome.report.violations)")
+        XCTAssertNotNil(try CycleCheckpointStore.load(cycle: 1, root: root),
+                        "降级周期保留检查点，便于环境修复后续跑")
+    }
 
     func testMinimalCycleWithoutFailures() async throws {
         let (cfg, fixed) = config()

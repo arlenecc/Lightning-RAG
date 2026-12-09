@@ -17,6 +17,8 @@ public final class AgentToolDispatcher: @unchecked Sendable {
     private let cacheLock = NSLock()
     /// 本请求的工具执行截止时间（nil = 不限）。由 beginRequest 设置。
     private var requestDeadline: Date?
+    /// 单次工具调用的独立超时（秒）；0 = 不设（保持既有行为）。
+    private var perCallTimeout: TimeInterval = 0
     /// 本请求的额外取消源（如 RequestLedger wall-clock / 决策门降级）。
     /// 与截止时间一起构成 ToolExecutionBudget 的 shouldCancel。
     private var requestShouldCancel: (@Sendable () -> Bool)?
@@ -63,6 +65,8 @@ public final class AgentToolDispatcher: @unchecked Sendable {
             return calls.map { _ in .fail("agent 已释放") }
         }
         var results = [Int: ToolResult]()
+        /// 每条调用的真实耗时（毫秒）：未执行（缓存命中/幂等复用/被拦）为 0。
+        var durations = [Int: Int]()
         var parallelJobs: [(Int, ToolCall)] = []
         // 本请求的统一执行预算（截止时间 + 取消源 + 操作标签）。
         let budget = currentBudget(operation: "tools.dispatch", agent: agent)
@@ -95,7 +99,13 @@ public final class AgentToolDispatcher: @unchecked Sendable {
             if call.arguments["__parse_error__"] != nil {
                 let raw = call.arguments["__raw__"]?.stringValue ?? ""
                 agent.callbacks.onToolStart(call.name, ["_raw_arguments": .string(raw)])
-                let result = ToolResult.fail("工具参数解析失败: \(call.rawArguments.prefix(500))")
+                // 结构化解析失败：给出原因 + 该工具 schema 的最小示例，避免模型
+                // 下一轮又发出同样不合法的 JSON。
+                let result = ToolResult.fail(
+                    ToolArgumentValidator.parseFailureMessage(
+                        tool: call.name, rawArguments: call.rawArguments,
+                        schema: agent.tools.get(call.name)?.parameters),
+                    kind: .permanent)
                 agent.callbacks.onToolEnd(call.name, result)
                 results[index] = result
                 continue
@@ -123,10 +133,34 @@ public final class AgentToolDispatcher: @unchecked Sendable {
 
             guard let tool = agent.tools.get(call.name) else {
                 agent.callbacks.onToolStart(call.name, call.arguments)
-                let result = ToolResult.fail("unknown tool: \(call.name)")
+                let result = ToolResult.fail(
+                    ToolArgumentValidator.unknownToolMessage(
+                        name: call.name, available: agent.tools.allTools.map(\.name)),
+                    kind: .permanent)
                 agent.callbacks.onToolEnd(call.name, result)
                 results[index] = result
                 continue
+            }
+
+            // 入参集中校验：默认只诊断（工具失败时把字段路径/期望类型/合法值/
+            // 最小示例并入错误文本，并写 trace）；严格模式（配置开关或工具声明
+            // `StrictArgumentTool`）才在执行前拦截。见 `ToolArgumentValidator`。
+            let argReport = ToolArgumentValidator.validate(call.arguments,
+                                                          schema: tool.parameters)
+            if !argReport.isClean {
+                AgentTrace.record(phase: "tool_arg_violation",
+                                  detail: "\(call.name) \(argReport.violations.count) 处："
+                                    + argReport.violations.prefix(3)
+                                        .map { "\($0.path)=\($0.kind.rawValue)" }
+                                        .joined(separator: ","))
+                if let blocked = Self.strictArgumentBlock(tool: tool, report: argReport,
+                                                          config: agent.config) {
+                    agent.log("[tool] \(call.name) 入参未通过 schema 校验（严格模式），未执行")
+                    agent.callbacks.onToolStart(call.name, call.arguments)
+                    agent.callbacks.onToolEnd(call.name, blocked)
+                    results[index] = blocked
+                    continue
+                }
             }
 
             // 硬策略层：只读模式 / deny-list / 灾难性命令，先于确认弹窗判定。
@@ -147,7 +181,8 @@ public final class AgentToolDispatcher: @unchecked Sendable {
                     // 它之前的只读调用，再作废请求级缓存与批内签名。
                     if !parallelJobs.isEmpty {
                         await self.runParallel(parallelJobs, agent: agent,
-                                               budget: budget, into: &results)
+                                               budget: budget, into: &results,
+                                               durations: &durations)
                         parallelJobs.removeAll(keepingCapacity: true)
                     }
                     invalidateReadCache()
@@ -163,9 +198,14 @@ public final class AgentToolDispatcher: @unchecked Sendable {
                     continue
                 }
                 agent.callbacks.onToolStart(call.name, call.arguments)
-                let result = await AgentToolDispatcher.runWithRetry(
-                    tool, call, allowRetry: readOnly,
-                    budget: budget.withOperation(call.name))
+                let started = Date()
+                let result = Self.withDiagnostics(
+                    await AgentToolDispatcher.runWithRetry(
+                        tool, call, allowRetry: readOnly,
+                        budget: budget.withOperation(call.name)),
+                    tool: tool, report: argReport)
+                durations[index] = Self.noteDuration(call.name, started: started,
+                                                     budget: budget)
                 if readOnly { storeCache(result, for: signature) }
                 agent.logToolResult(call.name, result)
                 agent.callbacks.onToolEnd(call.name, result)
@@ -183,16 +223,22 @@ public final class AgentToolDispatcher: @unchecked Sendable {
             // 后续同参只读必须重新读取，不能回放陈旧结果。
             if !parallelJobs.isEmpty {
                 await self.runParallel(parallelJobs, agent: agent,
-                                       budget: budget, into: &results)
+                                       budget: budget, into: &results,
+                                       durations: &durations)
                 parallelJobs.removeAll(keepingCapacity: true)
             }
             invalidateReadCache()
             batchSignatures.removeAll(keepingCapacity: true)
 
             agent.callbacks.onToolStart(call.name, call.arguments)
-            let result = await AgentToolDispatcher.runWithRetry(
-                tool, call, allowRetry: false,
-                budget: budget.withOperation(call.name))
+            let started = Date()
+            let result = Self.withDiagnostics(
+                await AgentToolDispatcher.runWithRetry(
+                    tool, call, allowRetry: false,
+                    budget: budget.withOperation(call.name)),
+                tool: tool, report: argReport)
+            durations[index] = Self.noteDuration(call.name, started: started,
+                                                 budget: budget)
             agent.logToolResult(call.name, result)
             agent.callbacks.onToolEnd(call.name, result)
             results[index] = result
@@ -200,7 +246,7 @@ public final class AgentToolDispatcher: @unchecked Sendable {
 
         if !parallelJobs.isEmpty {
             await runParallel(parallelJobs, agent: agent, budget: budget,
-                              into: &results)
+                              into: &results, durations: &durations)
         }
         // 幂等复用的 tool_call 也必须成对发开始/结束回调，否则 UI 工具活动
         // 与 Session 历史（内核为每条 tool_call 都写结果）不一致。
@@ -219,8 +265,28 @@ public final class AgentToolDispatcher: @unchecked Sendable {
         }
         // RSI 旁路观测：所有工具调用（含参数/完整输出/错误分类）统一落盘，
         // 供空闲自改进的失败挖掘与探针轨迹复用；写盘失败静默忽略，不影响主循环。
-        ToolCallLog.recordBatch(calls, results: finalResults)
+        // 耗时取真实执行的那一条（幂等复用的调用复用首条耗时）。
+        let durationList = (0..<calls.count).map { index in
+            durations[duplicates[index] ?? index] ?? 0
+        }
+        ToolCallLog.recordBatch(calls, results: finalResults, durationsMs: durationList)
         return finalResults
+    }
+
+    /// 单次调用耗时超过该值且**没有配置任何超时**时，写一条诊断（纯观测）：
+    /// 请求级 wall-clock 与单次超时默认都是 0 = 不限，一旦工具挂死会无限占用。
+    private static let slowToolCallMs = 180_000
+
+    /// 记录真实耗时（毫秒）并在「无超时保护的长调用」时留痕。
+    private static func noteDuration(_ name: String, started: Date,
+                                     budget: ToolExecutionBudget) -> Int {
+        let ms = Int(Date().timeIntervalSince(started) * 1000)
+        guard ms >= slowToolCallMs, budget.timeoutSeconds <= 0 else { return ms }
+        let detail = "tool=\(name) duration=\(ms)ms timeout=未配置"
+        AgentTrace.record(phase: "tool_slow", detail: detail)
+        AgentLog.warning("[budget] \(detail)：工具挂死会无限占用本轮，"
+            + "可配置 requestWallClockSeconds 或 toolCallTimeoutSeconds 兜底")
+        return ms
     }
 
     /// 批内幂等签名：工具名 + 规范化实参 JSON（jsonString 使用 sortedKeys，
@@ -231,7 +297,8 @@ public final class AgentToolDispatcher: @unchecked Sendable {
 
     private func runParallel(_ jobs: [(Int, ToolCall)], agent: Agent,
                              budget: ToolExecutionBudget,
-                             into results: inout [Int: ToolResult]) async {
+                             into results: inout [Int: ToolResult],
+                             durations: inout [Int: Int]) async {
         let workerCount = min(maxParallel, jobs.count)
         var offset = 0
         // 用户取消与请求级预算用不同 errorKind：后者禁止自动重试。
@@ -256,8 +323,8 @@ public final class AgentToolDispatcher: @unchecked Sendable {
             for (_, call) in slice {
                 agent.callbacks.onToolStart(call.name, call.arguments)
             }
-            let collected = await withTaskGroup(of: (Int, String, ToolResult).self,
-                                                returning: [(Int, String, ToolResult)].self) { group in
+            let collected = await withTaskGroup(of: (Int, String, ToolResult, Int).self,
+                                                returning: [(Int, String, ToolResult, Int)].self) { group in
                 for (index, call) in slice {
                     let tool = agent.tools.get(call.name)
                     let signature = Self.batchCallSignature(call)
@@ -267,25 +334,41 @@ public final class AgentToolDispatcher: @unchecked Sendable {
                             let skipped: ToolResult = agent.callbacks.isCancelled()
                                 ? .fail("用户取消了对话，工具未执行", kind: .needsUser)
                                 : .fail("请求级预算耗尽，工具未执行", kind: .executedUnknown)
-                            return (index, call.name, skipped)
+                            return (index, call.name, skipped, 0)
                         }
                         if let tool {
+                            let report = ToolArgumentValidator.validate(call.arguments,
+                                                                       schema: tool.parameters)
+                            if let blocked = AgentToolDispatcher.strictArgumentBlock(
+                                tool: tool, report: report, config: agent.config) {
+                                return (index, call.name, blocked, 0)
+                            }
+                            let started = Date()
                             let result = await AgentToolDispatcher.runWithRetry(
                                 tool, call, allowRetry: true, budget: callBudget)
-                            self?.storeCache(result, for: signature)
-                            return (index, call.name, result)
+                            let annotated = AgentToolDispatcher.withDiagnostics(
+                                result, tool: tool, report: report)
+                            self?.storeCache(annotated, for: signature)
+                            return (index, call.name, annotated,
+                                    Self.noteDuration(call.name, started: started,
+                                                      budget: callBudget))
                         }
-                        return (index, call.name, ToolResult.fail("unknown tool: \(call.name)"))
+                        return (index, call.name, ToolResult.fail(
+                            ToolArgumentValidator.unknownToolMessage(
+                                name: call.name,
+                                available: agent.tools.allTools.map(\.name)),
+                            kind: .permanent), 0)
                     }
                 }
-                var output: [(Int, String, ToolResult)] = []
+                var output: [(Int, String, ToolResult, Int)] = []
                 for await item in group { output.append(item) }
                 return output
             }
-            for (index, name, result) in collected {
+            for (index, name, result, ms) in collected {
                 agent.logToolResult(name, result)
                 agent.callbacks.onToolEnd(name, result)
                 results[index] = result
+                durations[index] = ms
             }
             // 长工具执行后复查预算：命中则后面的批次不再启动。
             offset += slice.count
@@ -311,17 +394,48 @@ public final class AgentToolDispatcher: @unchecked Sendable {
         }
     }
 
+    /// 严格模式下的前置拦截：配置开关或工具声明 `StrictArgumentTool` 时，
+    /// schema 违规的调用不执行。返回 nil = 放行（默认行为）。
+    static func strictArgumentBlock(tool: AgentTool,
+                                    report: ToolArgumentValidator.Report,
+                                    config: AgentConfig) -> ToolResult? {
+        guard !report.isClean else { return nil }
+        let strict = config.toolArgumentStrictValidation
+            || (tool as? StrictArgumentTool)?.strictArguments == true
+        guard strict else { return nil }
+        let diagnostics = ToolArgumentValidator.diagnostics(
+            tool: tool.name, schema: tool.parameters, report: report)
+        return .fail("入参未通过 schema 校验，工具未执行。\n" + diagnostics,
+                     kind: .permanent)
+    }
+
+    /// 失败结果并入结构化入参诊断（成功结果与无违规结果原样返回）。
+    static func withDiagnostics(_ result: ToolResult, tool: AgentTool,
+                                report: ToolArgumentValidator.Report) -> ToolResult {
+        guard !result.success, !report.isClean else { return result }
+        let diagnostics = ToolArgumentValidator.diagnostics(
+            tool: tool.name, schema: tool.parameters, report: report)
+        guard !diagnostics.isEmpty else { return result }
+        var out = result
+        out.error = result.error.isEmpty ? diagnostics : result.error + "\n" + diagnostics
+        return out
+    }
+
     // MARK: - 请求级只读缓存
 
     /// 新用户请求开始时清空只读缓存（由 Agent.runInternal 调用）。
     /// `deadlineSeconds` > 0 时给本请求内所有工具执行加统一截止时间
     /// （补上「请求级预算只在轮边界检查」的空档：长工具不会无限占用）。
+    /// `perCallTimeoutSeconds` > 0 时给**单次**工具调用加独立上限：请求级
+    /// wall-clock 未配置（默认 0）时也能防住「一个工具挂死拖垮整轮」。
     public func beginRequest(deadlineSeconds: Double = 0,
+                             perCallTimeoutSeconds: Double = 0,
                              shouldCancel: (@Sendable () -> Bool)? = nil) {
         cacheLock.lock()
         readCache.removeAll(keepingCapacity: true)
         requestDeadline = deadlineSeconds > 0
             ? Date().addingTimeInterval(deadlineSeconds) : nil
+        perCallTimeout = perCallTimeoutSeconds > 0 ? perCallTimeoutSeconds : 0
         requestShouldCancel = shouldCancel
         cacheLock.unlock()
     }
@@ -336,15 +450,30 @@ public final class AgentToolDispatcher: @unchecked Sendable {
         cacheLock.lock()
         let deadline = requestDeadline
         let extraCancel = requestShouldCancel
+        let perCall = perCallTimeout
         cacheLock.unlock()
-        let remaining = deadline?.timeIntervalSinceNow ?? 0
+        let remaining = max(0, deadline?.timeIntervalSinceNow ?? 0)
+        // 单次上限与请求剩余时间取较小者；两者都未配置时保持 0 = 不限。
+        let timeout: TimeInterval
+        if perCall > 0 {
+            timeout = remaining > 0 ? min(remaining, perCall) : perCall
+        } else {
+            timeout = remaining
+        }
         return ToolExecutionBudget(
-            timeoutSeconds: max(0, remaining),
+            timeoutSeconds: timeout,
             shouldCancel: { [weak agent] in
                 guard let agent else { return true }
                 return (extraCancel?() ?? false) || agent.callbacks.isCancelled()
             },
             operation: operation)
+    }
+
+    /// 供旁路执行路径（子代理等）复用本请求的统一预算：截止时间 + 取消源。
+    /// 不新建取消源、不触碰只读缓存；agent 已释放时退化为无界预算。
+    public func budget(operation: String) -> ToolExecutionBudget {
+        guard let agent else { return .unbounded(operation: operation) }
+        return currentBudget(operation: operation, agent: agent)
     }
 
     private func cachedResult(for key: String) -> ToolResult? {
@@ -525,6 +654,13 @@ public final class Agent: @unchecked Sendable {
     /// 协议主体（BASE）system prompt。默认内置常量；应用启动时可由
     /// `<workspace>/assets/system_prompt.txt` 替换，见 `SystemPromptFile`。
     public let baseSystemPrompt: String
+    /// 实际拼进 `baseSystemPrompt` 的 harness 组件树版本（nil = 未挂载）。
+    /// 只用于 trace/日志留痕：一次请求到底跑的是哪一版 harness 必须可查，
+    /// 否则 RSI 合并出的新版本「有没有真的生效」只能靠猜。
+    public let harnessVersion: String?
+    /// harness 版本只打一次日志（每次请求都写 trace，避免刷屏）。
+    private var harnessVersionLogged = false
+    private let harnessLogLock = NSLock()
     /// 多级记忆目录（L0–L4）。与 `.agent/` 下既有 GraphMemory 并存。
     public let memoryDirectory: MemoryDirectory
     public let rawSessionStore: RawSessionStore
@@ -610,8 +746,10 @@ public final class Agent: @unchecked Sendable {
                 toolRegistry: ToolRegistry? = nil,
                 skills: SkillManager? = nil,
                 skillJudgeOverride: SkillDecisionJudge? = nil,
-                baseSystemPrompt: String = BASE_SYSTEM_PROMPT) {
+                baseSystemPrompt: String = BASE_SYSTEM_PROMPT,
+                harnessVersion: String? = nil) {
         self.baseSystemPrompt = baseSystemPrompt
+        self.harnessVersion = harnessVersion
         self.config = config
         config.ensureWorkspace()
         self.llm = llm
@@ -1503,8 +1641,11 @@ public final class Agent: @unchecked Sendable {
 
     // MARK: 主入口
 
+    /// - Parameter acceptance: 本次请求的确定性验收断言（收尾前核对文件/轨迹）。
+    ///   nil（默认）= 不启用验收，内核行为与接入前完全一致。
     @discardableResult
-    public func run(_ userInput: String, images: [Data] = []) async -> String {
+    public func run(_ userInput: String, images: [Data] = [],
+                    acceptance: AcceptanceSpec? = nil) async -> String {
         // 底层组件（MLX/GGUF/RAG/解析）的 AgentLog 输出按本次请求路由到自己的
         // callbacks，而不是进程级全局 sink：并发会话/测试之间不会互相串日志。
         // detached 后台任务不继承 taskSink，仍由全局 sink 兜底。
@@ -1512,7 +1653,7 @@ public final class Agent: @unchecked Sendable {
             await AgentLog.withTaskSink({ [weak self] line in
                 self?.callbacks.onLog(line)
             }) {
-                await self.runInternal(userInput, images: images)
+                await self.runInternal(userInput, images: images, acceptance: acceptance)
             }
         }
     }
@@ -1555,7 +1696,32 @@ public final class Agent: @unchecked Sendable {
         return await run(userInput)
     }
 
-    private func runInternal(_ userInput: String, images: [Data]) async -> String {
+    /// 旁路执行路径（子代理等）的工具记账：与主循环共用同一份请求级账本，
+    /// 子代理的调用不再对请求级预算「隐形」。限额默认全 0 = 禁用，故默认零影响。
+    public func noteAuxiliaryToolCalls(_ count: Int, ragSearchCount: Int = 0) {
+        kernel.ledger?.noteToolBatch(count: count, ragSearchCount: ragSearchCount)
+    }
+
+    /// 本次请求实际生效的 harness 版本留痕：trace 每次请求都写（按 traceId
+    /// 可把「这次回答用了哪版组件树」与结果对齐），日志只在首次打一行。
+    /// 纯旁路：不改 prompt、不动 KV 前缀、不触发 invalidateKVCache。
+    private func noteHarnessVersion() {
+        let detail = harnessVersion.map { "version=\($0)" } ?? "mounted=false"
+        AgentTrace.record(phase: "harness_mount", detail: detail)
+        harnessLogLock.lock()
+        let first = !harnessVersionLogged
+        harnessVersionLogged = true
+        harnessLogLock.unlock()
+        guard first else { return }
+        if let version = harnessVersion {
+            log("[harness] 本会话挂载 harness 组件树 version=\(version)")
+        } else {
+            log("[harness] 本会话未挂载 harness 组件树")
+        }
+    }
+
+    private func runInternal(_ userInput: String, images: [Data],
+                             acceptance: AcceptanceSpec? = nil) async -> String {
         // 前台请求优先：上一轮的后台摘要/事实抽取还在跑时，先取消并等它退出，
         // 否则 2B 辅助模型会和主模型抢 GPU（实测主模型会从 ~15 tps 掉到 ~5 tps）。
         await cancelBackgroundWork()
@@ -1565,6 +1731,7 @@ public final class Agent: @unchecked Sendable {
         // 并按 requestWallClockSeconds 给工具执行设置统一截止时间。
         dispatcher.beginRequest(
             deadlineSeconds: Double(config.requestWallClockSeconds),
+            perCallTimeoutSeconds: Double(config.toolCallTimeoutSeconds),
             shouldCancel: { [weak self] in
                 guard let self else { return true }
                 return self.callbacks.isCancelled()
@@ -1572,6 +1739,9 @@ public final class Agent: @unchecked Sendable {
             })
         // 新用户请求：动态上下文重新注入一次（内容由本行之后的缓存重建）。
         kernel.beginUserRequest()
+        // 验收断言按请求注入：nil 会清掉上一次请求的规格，绝不跨请求残留。
+        kernel.acceptanceSpec = acceptance
+        noteHarnessVersion()
         clearFinishedTurnSnapshot()
         freezeRequestSystemPrompt()  // 段内冻结 system 前缀；落盘也写这一份
         lastUserText = userInput

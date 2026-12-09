@@ -281,6 +281,10 @@ public struct AgentConfig: Sendable {
     // 等价设置，其余维度默认禁用；只做「是否停止」判定，不参与消息渲染，
     // 不会触发 KV 重建。
     public var requestWallClockSeconds: Int = 0
+    /// 单次工具调用的独立超时（秒）；0 = 不设（保持既有行为）。
+    /// 请求级 wall-clock 默认关闭时，用它兜住「一个工具挂死拖垮整轮」；
+    /// 生效时与请求剩余时间取较小者。
+    public var toolCallTimeoutSeconds: Int = 0
     /// MCP tools/call 独立超时（秒）；0 = 不设独立超时，仅跟随请求预算。
     /// 默认 300 与旧硬编码等价，可通过配置放宽/收紧。
     public var mcpToolCallTimeoutSeconds: Int = 300
@@ -308,6 +312,10 @@ public struct AgentConfig: Sendable {
     /// 逗号分隔的禁用工具名。
     public var toolDenyList: String = ""
     public var toolHardDenyEnabled: Bool = false
+    /// 入参严格校验：开启后，schema 违规的工具调用在执行前被拦截。
+    /// 默认关闭 —— 工具层长期容忍模型的「不标准」入参（缺 op 推断、标量互转），
+    /// 默认只在工具失败时并入结构化诊断，见 `ToolArgumentValidator`。
+    public var toolArgumentStrictValidation: Bool = false
     /// shell_run 可选沙箱（默认关闭）：开启且系统提供 /usr/bin/sandbox-exec 时，
     /// 以「工作区/临时目录可写、其余只读、网络放行」的 profile 执行命令。
     public var shellSandboxEnabled: Bool = false
@@ -565,6 +573,10 @@ public struct AgentConfig: Sendable {
     public var kernelDecisionGateMaxFinishBlocks: Int = 2
     /// 每个计划创建后评审提示的最大次数。
     public var kernelDecisionGateMaxPlanReviews: Int = 1
+    /// 确定性验收门（收尾前）的最多打回次数。仅在调用方显式提供验收断言
+    /// （`Agent.run(_:images:acceptance:)`）时生效；未提供断言时本值不参与任何
+    /// 判定，内核行为与接入前一致。0 = 只判定不干预（放行收尾）。
+    public var kernelAcceptanceMaxNudges: Int = 2
     /// 技能加载判定：技能检索结果在加载使用前，由决策模型根据问句/对话状态
     /// 判定选哪一个（多技能）或是否合适（单技能）；不合适禁止加载。
     /// 判定失败/超时静默放行。
@@ -898,6 +910,9 @@ public struct AgentConfig: Sendable {
         if let v = bool("tool_read_only_mode") { toolReadOnlyMode = v }
         if let v = string("tool_deny_list") { toolDenyList = v }
         if let v = bool("tool_hard_deny_enabled") { toolHardDenyEnabled = v }
+        if let v = bool("tool_argument_strict_validation") {
+            toolArgumentStrictValidation = v
+        }
         if let v = bool("shell_sandbox_enabled") { shellSandboxEnabled = v }
         if let v = bool("session_snapshot_enabled") { sessionSnapshotEnabled = v }
         if let v = bool("memory_auto_recall_at_fold_boundary") { memoryAutoRecallAtFoldBoundary = v }
@@ -1484,6 +1499,7 @@ public struct AgentConfig: Sendable {
             "tool_read_only_mode": toolReadOnlyMode,
             "tool_deny_list": toolDenyList,
             "tool_hard_deny_enabled": toolHardDenyEnabled,
+            "tool_argument_strict_validation": toolArgumentStrictValidation,
             "shell_sandbox_enabled": shellSandboxEnabled,
             "session_snapshot_enabled": sessionSnapshotEnabled,
             "memory_auto_recall_at_fold_boundary": memoryAutoRecallAtFoldBoundary,

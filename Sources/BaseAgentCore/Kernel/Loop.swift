@@ -273,6 +273,22 @@ public final class KernelLoop {
     /// 模型常「拿到 web_scan 结果却原样重发刷屏」，用它在 preset 阶段直接
     /// 拦截，强令基于已有结果作答或换参数，而不是等 4 次重复才终止。
     private var successSigs: Set<String> = []
+    /// 被内核截断且已落盘的结果：调用签名 → 回读尾注。用于两处：
+    /// ① 给历史里的 ToolResultRecord 挂 `kernelNote`（渲染在数据边界之外）；
+    /// ② 相同调用被 successSigs 拦截时，把「怎么拿回被裁掉的部分」一起告诉模型。
+    private var spillNotesBySig: [String: String] = [:]
+    // ---- 确定性验收门（收尾前）----
+    /// 验收断言规格。nil = 未启用：内核行为与接入前完全一致（零 prompt 变化、
+    /// 零额外 IO）。由上层按请求注入，不写进配置默认值。
+    public var acceptanceSpec: AcceptanceSpec?
+    /// 本请求已打回次数（预算 = config.kernelAcceptanceMaxNudges）。
+    /// 按「用户请求」重置，自动续跑各段共享同一份预算。
+    private var acceptanceNudges = 0
+    /// 本请求已发生的工具调用（成功标记只有 ACT 阶段拿得到）：
+    /// 验收的 used_tool / tool_calls_at_most / 无完成幻觉断言依赖它。
+    private var acceptanceCalls: [AcceptanceToolCall] = []
+    /// 请求级预算「即将耗尽」提醒是否已注入（本请求只提醒一次）。
+    private var budgetWrapUpHinted = false
     private var toolCallCounter = 0
     /// 当前检索预算已用次数；只在 beginRequest（每次 run()）清零，
     /// rag_tools(op="outline") 不再重置，避免反复 outline 无限刷新预算。
@@ -392,6 +408,7 @@ public final class KernelLoop {
         repeatStreak = 0
         lastCallSigs = []
         successSigs.removeAll()
+        spillNotesBySig.removeAll()
         reviewRounds = 0
         reviewCandidate = ""
         ragSearchCount = 0
@@ -449,6 +466,16 @@ public final class KernelLoop {
                 // 误报成「请求级预算耗尽」。
                 exitReason = .budgetExceeded
                 break
+            }
+            // 请求级预算即将耗尽：提前一次性提醒模型收尾。命中即停只能把
+            // 「已取得的工具结果」丢在半路，提前收尾才能交付出去。
+            // 限额默认全 0 = 禁用，未配置时本分支恒不触发（prompt 零变化）。
+            if !budgetWrapUpHinted, let warn = ledger?.nearingLimit() {
+                budgetWrapUpHinted = true
+                pending += "\n\n" + Self.budgetWrapUpHint(warn)
+                log("[kernel] 请求级预算即将耗尽：\(warn.reason)（\(warn.detail)），提醒收尾")
+                gate("request_budget", action: .nudge, value: warn.reason,
+                     limit: warn.detail, detail: "预算即将耗尽，提醒收尾")
             }
 
             // ---- CONSOLIDATE ----
@@ -860,6 +887,7 @@ public final class KernelLoop {
                         } catch {
                             log("[kernel] 知识库状态兜底查询失败：\(describe(error))")
                         }
+                        noteFallbackTool("rag_tools", stats.first)
                         if let first = stats.first, first.success {
                             didWork = true
                             fallbackToolText = first.output
@@ -874,7 +902,9 @@ public final class KernelLoop {
                             真实结果用中文回答用户问题（\(answerHint)），
                             没有数据就明确说明，不要编造。
 
-                            \(head)
+                            \(ToolDataBoundary.notice)
+
+                            \(ToolDataBoundary.wrap(name: "rag_tools", content: head))
                             """
                             log("[kernel] 意图空转耗尽：内核代发 rag_tools(status)"
                                 + "（\(first.output.count) 字符）")
@@ -901,6 +931,7 @@ public final class KernelLoop {
                         } catch {
                             log("[kernel] 长期记忆兜底检索失败：\(describe(error))")
                         }
+                        noteFallbackTool("long_memory", recalled.first)
                         if let first = recalled.first, first.success {
                             didWork = true
                             fallbackToolText = first.output
@@ -911,7 +942,9 @@ public final class KernelLoop {
                             直接基于下面的长期记忆结果用中文回答；没有命中就明确说
                             「没有找到相关记忆」，不要编造。
 
-                            \(head)
+                            \(ToolDataBoundary.notice)
+
+                            \(ToolDataBoundary.wrap(name: "long_memory", content: head))
                             """
                             log("[kernel] 意图空转耗尽：内核代发 long_memory 检索"
                                 + "（\(first.output.count) 字符）")
@@ -937,6 +970,7 @@ public final class KernelLoop {
                         } catch {
                             log("[kernel] 兜底抓取失败：\(describe(error))")
                         }
+                        noteFallbackTool("web_scan", fetched.first)
                         if let first = fetched.first, first.success,
                            !first.output.isEmpty {
                             fallbackToolText = first.output
@@ -948,7 +982,9 @@ public final class KernelLoop {
                             直接基于下面的真实内容，用中文写一份分点的最新新闻总结作为最终答复。
                             只写真实出现的内容，不要编造标题或数字。
 
-                            \(head)
+                            \(ToolDataBoundary.notice)
+
+                            \(ToolDataBoundary.wrap(name: "web_scan", content: head))
                             """
                             log("[kernel] 意图空转耗尽：内核代发 web_scan 兜底抓取"
                                 + "（\(first.output.count) 字符）")
@@ -984,6 +1020,7 @@ public final class KernelLoop {
                         } catch {
                             log("[kernel] 兜底搜索失败：\(describe(error))")
                         }
+                        noteFallbackTool("web_search", searched.first)
                         if let first = searched.first, first.success,
                            !first.output.isEmpty {
                             fallbackToolText = first.output
@@ -995,7 +1032,9 @@ public final class KernelLoop {
                             直接基于下面的搜索结果用中文回答；需要正文时从结果中取真实 URL 再 web_scan。
                             没有命中就明确说「没有找到相关信息」，不要编造。
 
-                            \(head)
+                            \(ToolDataBoundary.notice)
+
+                            \(ToolDataBoundary.wrap(name: "web_search", content: head))
                             """
                             log("[kernel] 意图空转耗尽：内核代发 web_search"
                                 + "（\(first.output.count) 字符）")
@@ -1117,6 +1156,42 @@ public final class KernelLoop {
                          limit: "\(nudgeBudget) nudges",
                          detail: "计划步骤未完成")
                     continue
+                }
+                // ---- 确定性验收门（收尾前，先于决策门）----
+                // 只在调用方显式给了验收断言时生效（默认 nil = 零行为变化）。
+                // 判定完全确定性（复用 RSI 的 ProbeCheck 断言 DSL，不调 LLM）：
+                // 模型一句「已完成」骗不过「文件到底存不存在」。未通过时把失败
+                // 断言原样回灌并要求真正修复，次数有界，耗尽后照常收尾。
+                if toolsEnabled, let spec = acceptanceSpec,
+                   acceptanceNudges < config.kernelAcceptanceMaxNudges {
+                    let verdict = AcceptanceEvaluator.evaluate(
+                        spec: spec,
+                        request: acceptanceRequest(candidate: resp.content,
+                                                   userInput: userInput),
+                        workspace: config.workspace)
+                    if !verdict.passed {
+                        acceptanceNudges += 1
+                        // 同反思门：提交本轮保持 KV cache 与 Session 历史前缀一致。
+                        session.finishTurn(rec, assistantText: resp.content,
+                                           summary: l2Summary(resp.content),
+                                           rawContent: resp.rawContent)
+                        pending = Self.acceptanceHint(
+                            verdict: verdict, round: acceptanceNudges,
+                            max: config.kernelAcceptanceMaxNudges)
+                        log("[kernel] 验收门：\(verdict.failures.count)/\(verdict.checked) "
+                            + "条断言未通过，打回 "
+                            + "\(acceptanceNudges)/\(config.kernelAcceptanceMaxNudges)")
+                        gate("acceptance", action: .nudge,
+                             value: "\(acceptanceNudges)/\(config.kernelAcceptanceMaxNudges)",
+                             limit: "\(config.kernelAcceptanceMaxNudges) nudges",
+                             detail: verdict.failures.prefix(3)
+                                 .joined(separator: "; "))
+                        continue
+                    }
+                    gate("acceptance", action: .continue,
+                         value: "passed=true",
+                         limit: "\(config.kernelAcceptanceMaxNudges) nudges",
+                         detail: "验收通过，放行收尾")
                 }
                 // ---- 内核决策门（complete）：收尾拦截 ----
                 // 模拟实验显示决策模型对「已收集信息是否足以完整回答」判定
@@ -1312,11 +1387,20 @@ public final class KernelLoop {
                 // 会更新计划状态，重复执行是必要的，不能被「成功过」拦掉。
                 if successSigs.contains(sig),
                    !isRagOutline, tc.name != "update_plan" {
-                    preset[i] = .fail(
-                        "该调用此前已成功返回过结果（内容见上一轮历史）。完全相同参数"
-                        + "再调一次不会带来任何新信息——请直接基于已获得的结果作答、"
-                        + "给出最终总结；若确需其它内容，请换参数 / 换工具（如翻页、"
-                        + "换 URL、用 rag_tools(op=\"search\") / ask_user 等），不要原样重发。")
+                    if let note = spillNotesBySig[sig] {
+                        // 结果被截断过：光说「不要原样重发」是死路，必须把回读
+                        // 句柄一起给出，否则模型拿不到被裁掉的那部分。
+                        preset[i] = .fail(
+                            "该调用此前已成功返回过结果，但结果被内核截断，原样重发"
+                            + "不会带来任何新内容。被省略的部分已落盘，请按句柄回读：\n"
+                            + note)
+                    } else {
+                        preset[i] = .fail(
+                            "该调用此前已成功返回过结果（内容见上一轮历史）。完全相同参数"
+                            + "再调一次不会带来任何新信息——请直接基于已获得的结果作答、"
+                            + "给出最终总结；若确需其它内容，请换参数 / 换工具（如翻页、"
+                            + "换 URL、用 rag_tools(op=\"search\") / ask_user 等），不要原样重发。")
+                    }
                     continue
                 }
                 // 知识库内容问句：历史已有 RAG 命中时禁止过早转 web_search。
@@ -1449,6 +1533,13 @@ public final class KernelLoop {
                     successSigs.insert(callSig(tc))
                 }
             }
+            // 验收轨迹：成功标记只在这里拿得到（Session 的 ToolResultRecord 不带），
+            // 收尾前的确定性验收靠它判 used_tool / 调用次数 / 无完成幻觉。
+            for (i, tc) in toolCalls.enumerated() where i < rawResults.count {
+                acceptanceCalls.append(AcceptanceToolCall(
+                    name: tc.name, success: rawResults[i].success,
+                    output: String(rawResults[i].output.prefix(2_000))))
+            }
             // 长工具执行后复查：底层可能在等待期间耗尽请求预算，harness 层
             // 立刻退出并归因 .budgetExceeded，不把结果再喂给下一轮 LLM。
             if noteBudgetStopIfNeeded("工具执行后请求级预算命中") != nil {
@@ -1573,8 +1664,14 @@ public final class KernelLoop {
             }
 
             let outcomes = toOutcomes(toolCalls, rawResults)
-            let toolResults = zip(toolCalls, outcomes).map { tc, outcome in
-                var rec = ToolResultRecord(id: tc.id, name: tc.name, content: outcome.data)
+            let toolResults = zip(toolCalls, outcomes).enumerated().map { index, pair in
+                let (tc, outcome) = pair
+                // 被 preset 预置失败的调用，结果文本里已经带了回读句柄，
+                // 不再重复挂内核尾注。
+                var rec = ToolResultRecord(id: tc.id, name: tc.name,
+                                           content: outcome.data,
+                                           kernelNote: preset[index] == nil
+                                               ? spillNotesBySig[callSig(tc)] : nil)
                 // RAG 结果 bulky：进历史 / KV 前缀前按 `ragHistoryChars` 单独收紧，
                 // 只保留最相关头部，避免几千字符的大返回把历史撑大、拖慢后续每轮生成。
                 // 不影响 `outcomes` —— nextPrompt / shouldExit 已基于完整数据算过。
@@ -2404,9 +2501,20 @@ public final class KernelLoop {
                 continue
             }
             // L0：先兜住病态长度；L1：再按 RAW 区余额裁到真正要注入的长度。
-            let captured = l0Capture(res.toMessage(), hardCap: l0HardCap)
-            out.append(Self.outcome(data: l1Trim(captured, maxChars: maxChars),
-                                    result: res))
+            let rawText = res.toMessage()
+            let captured = l0Capture(rawText, hardCap: l0HardCap)
+            let data = l1Trim(captured, maxChars: maxChars)
+            // 非 shell/code 工具被裁掉的部分没有 log_id 可回查，而「原样重调」
+            // 又会被 successSigs 拦掉 —— 模型只剩残缺正文。完整原文落盘并给出
+            // 回读尾注（渲染在数据边界之外），把死路变成一次 file_tools(read)。
+            // 落盘失败或裁掉的内容太少时返回 nil，行为与改动前一致。
+            if res.success,
+               let note = ToolOutputSpill.noteIfTruncated(
+                   name: tc.name, raw: rawText, trimmed: data,
+                   workspace: config.workspace) {
+                spillNotesBySig[callSig(tc)] = note
+            }
+            out.append(Self.outcome(data: data, result: res))
         }
         return out
     }
@@ -2972,6 +3080,53 @@ public final class KernelLoop {
         return blocks.joined()
     }
 
+    /// 收尾前验收用的只读快照：候选答复剥掉协议标签，轨迹用 ACT 阶段累积的
+    /// 真实成功标记（不读 Session 记录，避免把「预置失败」当成真实执行）。
+    private func acceptanceRequest(candidate: String, userInput: String) -> AcceptanceRequest {
+        AcceptanceRequest(userInput: userInput,
+                          candidate: stripSummaryTags(candidate),
+                          turns: turnsUsed,
+                          toolCalls: acceptanceCalls)
+    }
+
+    /// 验收未通过时回灌给模型的纠正提示：只陈述内核核对出的事实，
+    /// 不替模型编造修法，也不透露断言的实现细节。
+    static func acceptanceHint(verdict: AcceptanceVerdict,
+                               round: Int, max: Int) -> String {
+        let failures = verdict.failures.prefix(8)
+            .map { "- \($0)" }.joined(separator: "\n")
+        return """
+        [System] 收尾前的确定性验收未通过（第 \(round)/\(max) 次打回）。以下断言由内核直接核对文件与工具轨迹得出，不是猜测：
+        \(failures)
+        请先用工具把这些问题真正修好（产出或修改对应文件 / 内容），再给出最终答复；不要只在文字里声称已完成。
+        若某条断言确实无法满足，请在答复中明确说明原因与依据，不要编造。
+        """
+    }
+
+    /// 请求级预算即将耗尽时的一次性收尾提醒（只在配置了限额时注入）。
+    static func budgetWrapUpHint(_ warn: RequestLedger.Stop) -> String {
+        """
+        [System] 本次请求的预算即将耗尽（\(warn.reason)：\(warn.detail)）。到达上限后内核会立即停止本轮，届时已取得的结果无法再整理。
+        请现在就基于已有工具结果给出最终答复（<summary>…</summary> 加正文）；确实无法完成的部分，在答复里说明原因即可，不要再发起新的长流程。
+        """
+    }
+
+    /// 内核代发工具的轨迹留痕。这些调用**刻意不写进 Session turns**
+    /// （保持「Session 历史 == KV 缓存 token 序列」不被破坏），但必须进 trace：
+    /// 否则「这一轮答案的依据是哪来的」在离线排查与失败挖掘里完全不可见。
+    private func noteFallbackTool(_ name: String, _ result: ToolResult?) {
+        guard let result else {
+            AgentTrace.record(turn: turnsUsed, phase: "kernel_fallback_tool",
+                              detail: "\(name) 无结果")
+            return
+        }
+        let error = result.error.isEmpty
+            ? "" : " error=\(String(result.error.prefix(120)))"
+        AgentTrace.record(turn: turnsUsed, phase: "kernel_fallback_tool",
+                          detail: "\(name) success=\(result.success) "
+                            + "chars=\(result.output.count)\(error)")
+    }
+
     /// 生成连续失败/轮次耗尽时把未完成步骤标 blocked 并落盘：让失败可见、
     /// 可恢复，而不是让计划静默卡死，或被「纯文字收尾自动标 done」假装完成。
     /// `includePending=false` 用于「轮次耗尽待续」：只收 doing（当前步停在哪），
@@ -3212,6 +3367,11 @@ public final class KernelLoop {
         // 若只在「清空对话」时重置，一次判定放行（decisionPrechecked=true）
         // 会让后续所有无关请求永久跳过生成前门/收尾门/计划评审。
         resetDecisionGateState()
+        // 验收门与预算预警同样按「用户请求」计账：打回次数、工具轨迹与收尾
+        // 提醒都不允许跨请求粘住，否则上一个任务的断言会打回下一个无关任务。
+        acceptanceNudges = 0
+        acceptanceCalls.removeAll()
+        budgetWrapUpHinted = false
     }
 
     private func resetDecisionGateState() {
@@ -3258,6 +3418,9 @@ public final class KernelLoop {
         dynamicContextInjected = false
         repeatStreak = 0
         lastCallSigs.removeAll()
+        acceptanceNudges = 0
+        acceptanceCalls.removeAll()
+        budgetWrapUpHinted = false
         resetDecisionGateState()
         pendingSeed = nil
         resume = false

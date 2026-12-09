@@ -69,6 +69,12 @@ final class RSIAppCoordinator {
     private var scheduler: IdleScheduler?
     private var pollTask: Task<Void, Never>?
     private var cycleTask: Task<Void, Never>?
+    /// 在途周期的身份令牌（每次启动递增；0 = 无在途周期）。
+    /// 周期收尾只允许清掉自己那一个 cycleTask：stop() 先置 nil 并 cancel 后，
+    /// 被取消的周期仍可能迟到执行 defer，若此时新一轮周期已赋值，
+    /// 无条件置 nil 会把新周期的标记抹掉 → hasActiveCycle 误报空闲、两个周期并发抢 GPU。
+    private var activeCycleToken = 0
+    private var cycleTokenSeq = 0
     private var enabled = false
     private let stateLock = NSLock()
 
@@ -149,6 +155,7 @@ final class RSIAppCoordinator {
         cycleTask?.cancel()
         pollTask = nil
         cycleTask = nil
+        activeCycleToken = 0
         scheduler = nil
         stateLock.unlock()
     }
@@ -177,6 +184,7 @@ final class RSIAppCoordinator {
         cycleTask?.cancel()
         pollTask = nil
         cycleTask = nil
+        activeCycleToken = 0
         scheduler = nil
         return cycle
     }
@@ -199,7 +207,8 @@ final class RSIAppCoordinator {
     private func eligible() async -> Bool {
         let (on, scheduler, cycleRunning) = snapshotState()
         guard on, !cycleRunning, let scheduler else { return false }
-        // 主线程读取 UI 状态：无在途对话 + 主模型已加载。
+        // 主线程读取 UI 状态：AppModel 的空闲闭包覆盖在途对话、模型加载/预热、
+        // 同步/去重/ANN/KG/实体消歧/向量回填、闲时摘要与 agent 后台任务。
         let busy = await MainActor.run { self.isBusy() }
         guard !busy else { return false }
         let ready = await MainActor.run { self.mainModelReady() }
@@ -223,12 +232,17 @@ final class RSIAppCoordinator {
                                     baseSystemPrompt: baseSystemPrompt,
                                     interactionGate: gate,
                                     log: { [weak self] line in self?.log(line) })
+        // 令牌与 Task 都在持锁期间完成取值/赋值：performCycle 的 defer 收尾
+        // （clearCycleTask）同样要持锁，因此不会早于赋值发生（无丢失清标记竞态）。
+        cycleTokenSeq += 1
+        let token = cycleTokenSeq
         let task = Task<Void, Never> { [weak self] in
             guard let self else { return }
-            await self.performCycle(cycle: cycle, spar: spar,
+            await self.performCycle(cycle: cycle, token: token, spar: spar,
                                     scheduler: scheduler, runner: runner)
         }
         cycleTask = task
+        activeCycleToken = token
     }
 
     /// 同步读取调度状态快照（异步上下文中经同步方法持锁，规避 NSLock 异步限制）。
@@ -241,9 +255,10 @@ final class RSIAppCoordinator {
     }
 
     /// 同步清除在途周期标记（异步上下文中经同步方法持锁，规避 NSLock 异步限制）。
-    private func clearCycleTask() {
+    /// 只清自己那个周期：迟到的旧周期收尾不得抹掉新一轮周期的标记。
+    private func clearCycleTask(token: Int) {
         stateLock.lock()
-        cycleTask = nil
+        if activeCycleToken == token { cycleTask = nil; activeCycleToken = 0 }
         stateLock.unlock()
     }
 
@@ -262,9 +277,9 @@ final class RSIAppCoordinator {
         return maxCycle + 1
     }
 
-    private func performCycle(cycle: Int, spar: SPARConfig, scheduler: IdleScheduler,
-                              runner: RealLoopRunner) async {
-        defer { clearCycleTask() }
+    private func performCycle(cycle: Int, token: Int, spar: SPARConfig,
+                              scheduler: IdleScheduler, runner: RealLoopRunner) async {
+        defer { clearCycleTask(token: token) }
         log("[rsi] 周期 \(cycle) 开始（探针预算 \(spar.idle.maxProbeRunsPerCycle) 次，"
             + "canary stage \(spar.canaryStage)：\(Self.stageDescription(spar.canaryStage))）")
         do {

@@ -20,7 +20,7 @@ __pycache__/
 .test-work/
 
 # 本地工具构建产物与 IDE 配置（约 970MB，非 App 依赖）
-tools/*/.build/
+/tools/
 .trae/
 debug-app-startup-hang.md
 
