@@ -33,6 +33,8 @@ struct SettingsView: View {
     @State private var guidedToolArguments = true
     /// 启用 RSI：空闲后台自探测自改进 harness（默认关闭）。
     @State private var rsiEnabled = false
+    /// RSI 灰度阶段：0 观察 / 1 提案 dryRun / 2 允许合并 / 3 允许晋升。
+    @State private var rsiCanaryStage = 0
     @State private var mainPromptBatch = 512
     @State private var mainThinking = true
     @State private var mainKVReuse = true
@@ -497,6 +499,23 @@ struct SettingsView: View {
                 .help(L("空闲时后台自探测自改进 harness：会话结束且无交互一段时间后，")
                     + L("自动运行改进周期（探针自测 → 失败模式挖掘 → 有界编辑提案 → 回归验收）。")
                     + L("全部角色共用当前主模型，不依赖外部模型；改进合入后下一会话生效，可随时关闭"))
+            HStack(spacing: 8) {
+                Text(L("RSI 改进阶段"))
+                Picker("", selection: $rsiCanaryStage) {
+                    Text(L("0 观察（只评测）")).tag(0)
+                    Text(L("1 提案 dryRun")).tag(1)
+                    Text(L("2 允许合并")).tag(2)
+                    Text(L("3 合并+经验晋升")).tag(3)
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .frame(width: 190)
+                .disabled(!rsiEnabled)
+            }
+            .help(L("0 只跑固定探针评测与失败挖掘，不改 harness；")
+                + L("1 允许设计探针与生成提案但不落盘；")
+                + L("2 提案通过确定性门+非回归门后合并进组件树（下一会话生效）；")
+                + L("3 额外允许经验晋升。合并/晋升均有审计记录，回验未兑现会自动回滚"))
             Spacer(minLength: 8)
             Button(L("应用配置")) { applyAPIConfig() }
                 .disabled(model.isSyncing || model.isDeduplicating || model.isBuildingANN
@@ -1749,6 +1768,7 @@ struct SettingsView: View {
         memoryHierarchyInSystemPrompt = config.memoryHierarchyInSystemPrompt
         guidedToolArguments = config.guidedToolArguments
         rsiEnabled = config.rsiEnabled
+        rsiCanaryStage = min(3, max(0, config.rsiCanaryStage))
         mainPromptBatch = config.promptBatchSize
         mainThinking = config.localLLMEnableThinking
         mainKVReuse = config.llmKVReuse
@@ -2133,6 +2153,7 @@ struct SettingsView: View {
         config.memoryHierarchyInSystemPrompt = memoryHierarchyInSystemPrompt
         config.guidedToolArguments = guidedToolArguments
         config.rsiEnabled = rsiEnabled
+        config.rsiCanaryStage = min(3, max(0, rsiCanaryStage))
         config.mlxCacheLimitMB = min(max(256, mlxCacheLimitMB), 2_048)
         config.mlxMemoryLimitMB = max(0, mlxMemoryLimitMB)
         config.promptBatchSize = max(0, mainPromptBatch)
