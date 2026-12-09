@@ -37,6 +37,22 @@ enum CheckpointStore {
         return record.text
     }
 
+    /// 简单请求（寒暄/能力问询等）不应载回或写入跨会话便签：否则用户只是问
+    /// 「你能干什么」，上一次任务残留的 CNN 便签会被当成当前任务继续执行。
+    /// 明确要求「继续/上次/之前…」的续接请求不受限制；空文本（内部调用、
+    /// 单测直接驱动工具）放行，保持既有行为。
+    static func allowsPersistentState(for requestText: String) -> Bool {
+        guard !requestText.isEmpty, SkillManager.isTrivialRequest(requestText) else {
+            return true
+        }
+        let lower = requestText.lowercased()
+        let continuation = [
+            "继续", "接着", "上次", "之前", "先前", "刚才", "昨天", "未完成",
+            "resume", "continue",
+        ]
+        return continuation.contains { lower.contains($0) }
+    }
+
     static func readRecord(_ config: AgentConfig) -> (text: String, persist: Bool)? {
         guard let data = FileManager.default.contents(atPath: path(config)),
               let raw = try? JSONDecoder().decode(JSONValue.self, from: data),
@@ -106,7 +122,10 @@ public final class UpdateWorkingCheckpointTool: AgentTool {
     public func run(_ args: [String: JSONValue]) async throws -> ToolResult {
         do {
             let keyInfo = try ToolSupport.requireString(args, "key_info")
-            let persist = ToolSupport.optionalBool(args, "persist") ?? false
+            let requestedPersist = ToolSupport.optionalBool(args, "persist") ?? false
+            let persistAllowed = CheckpointStore.allowsPersistentState(
+                for: registry?.currentUserText ?? "")
+            let persist = requestedPersist && persistAllowed
             var text = keyInfo.trimmingCharacters(in: .whitespacesAndNewlines)
             if text.count > CheckpointStore.maxKeyInfo {
                 // 超长不直接截断丢信息：先请辅助模型压缩一次；压缩失败或
@@ -133,7 +152,9 @@ public final class UpdateWorkingCheckpointTool: AgentTool {
             }
             let hint = session.currentTurn <= 2
                 ? " (tip: skip re-calling unless new non-obvious facts appear)" : ""
-            return .ok("working checkpoint updated (\(text.count) chars)\(hint)")
+            let persistHint = requestedPersist && !persistAllowed
+                ? " (persist skipped for simple request)" : ""
+            return .ok("working checkpoint updated (\(text.count) chars)\(hint)\(persistHint)")
         } catch {
             return ToolSupport.failure(error)
         }

@@ -120,6 +120,86 @@ final class IntentStallLoopTests: XCTestCase {
         XCTAssertFalse(KernelLoop.looksLikeIntentOnly(""))
     }
 
+    /// 2026-12-09「你都能干什么」事故：能力清单列举了工具名和动作词，
+    /// 旧兜底规则把它判成意图空转，内核强制发工具调用，模型转而捡起旧
+    /// CNN 便签重新执行了一遍任务。结构化清单是正常答复。
+    private let capabilityAnswer = """
+    我是一个自主智能体，可以完成多种任务：
+
+    **知识检索与查询**
+    - 使用 RAG 检索知识库中的文档内容
+    - 使用 web_search 和 web_scan 获取实时信息
+    - 搜索新闻、事件等实时信息
+
+    **文件操作**
+    - 读取、写入、修改本地文件
+    - 批量处理文件任务
+
+    **系统操作**
+    - 执行 shell 命令和脚本
+    - 管理定时任务
+
+    **记忆与规划**
+    - 管理长期记忆和短期工作笔记
+    - 制定和执行多步骤任务计划
+    """
+
+    func testCapabilityListIsNotIntentOnly() {
+        XCTAssertFalse(KernelLoop.looksLikeIntentOnly(capabilityAnswer),
+            "能力清单不是只说不做：列举工具名 + 动作词不应触发空转门")
+        // 原有短元陈述仍必须被识别，避免放宽后漏掉真实空转。
+        XCTAssertTrue(KernelLoop.looksLikeIntentOnly("需要调用 long_memory 工具获取"))
+    }
+
+    func testCapabilityQuestionEndsWithoutForcedToolCall() async {
+        let state = State()
+        let loop = makeLoop(state) { _ in self.textStream(self.capabilityAnswer) }
+        let result = await loop.run("你都能干什么", toolsEnabled: true)
+
+        XCTAssertEqual(state.calls, 1, "能力问询已有实质答复，不应再强制工具调用")
+        XCTAssertTrue(state.executed.isEmpty, "不应因误判空转而执行任何工具")
+        XCTAssertTrue(result.text.contains("web_scan"))
+        XCTAssertFalse(result.text.contains("没有发出任何工具调用"))
+    }
+
+    /// 2026-12-09 22:11「你都有什么工具」同样被判空转，强制调用 rag_tools
+    /// 后从知识库召回「未来能源」这种与问题完全无关的文本切片。
+    private let toolListAnswer = """
+    我目前可用的工具包括：
+
+    **检索类**
+    - `rag_tools` - 知识库检索（支持语义/关键词/混合检索）
+    - `web_search` - 实时网络搜索
+    - `web_scan` - 网页正文抓取
+
+    **执行类**
+    - `code_run` - Python 脚本执行（支持导入、API 调用、文件操作）
+    - `shell_run` - 系统命令执行（bash/sh/python 等）
+
+    **任务管理类**
+    - `update_plan` - 创建与管理多步骤任务计划
+    - `schedule_task` - 定时/周期性任务调度
+    - `update_working_checkpoint` - 保存工作笔记上下文
+
+    **其他类**
+    - `ask_user` - 用户交互与确认
+    - `recall_history` - 历史对话检索
+    - `start_long_term_update` - 长期记忆更新
+    """
+
+    func testToolListQuestionEndsWithoutForcedToolCall() async {
+        XCTAssertFalse(KernelLoop.looksLikeIntentOnly(toolListAnswer),
+            "工具清单是逐项说明，不是意图声明")
+        let state = State()
+        let loop = makeLoop(state) { _ in self.textStream(self.toolListAnswer) }
+        let result = await loop.run("你都有什么工具", toolsEnabled: true)
+
+        XCTAssertEqual(state.calls, 1, "工具清单问询不应触发空转门")
+        XCTAssertTrue(state.executed.isEmpty, "不应强制调用 rag_tools 召回无关切片")
+        XCTAssertTrue(result.text.contains("rag_tools"))
+        XCTAssertFalse(result.text.contains("没有发出任何工具调用"))
+    }
+
     // MARK: - 循环收敛
 
     /// 模型始终只输出元陈述：不得把元陈述当最终答复，必须有界收敛，

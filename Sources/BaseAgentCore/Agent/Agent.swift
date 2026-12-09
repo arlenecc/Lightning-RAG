@@ -1745,6 +1745,11 @@ public final class Agent: @unchecked Sendable {
         clearFinishedTurnSnapshot()
         freezeRequestSystemPrompt()  // 段内冻结 system 前缀；落盘也写这一份
         lastUserText = userInput
+        tools.setCurrentUserText(userInput)
+        // 同会话内也要抑制旧任务上下文：上一条请求可能已把 CNN 便签写进
+        // session.working，仅靠跨会话恢复的门拦不住它。
+        session.suppressTaskContextForCurrentRequest =
+            !CheckpointStore.allowsPersistentState(for: userInput)
         log("USER: \(userInput)")
 
         // 确保首轮就能看到 MCP 工具（配置了服务时）。
@@ -1756,8 +1761,11 @@ public final class Agent: @unchecked Sendable {
             ? nil
             : skills.recordRequest(userInput)
 
-        // 跨会话恢复：只在 Session 尚无 key_info 时恢复持久化检查点。
-        if session.getKeyInfo().isEmpty {
+        // 跨会话恢复：只在 Session 尚无 key_info、且本请求不是寒暄/能力问询时
+        // 恢复持久化检查点。否则「你能干什么」会被上一任务残留的便签带偏去
+        // 重新执行旧任务；明确「继续/上次…」的续接请求不受影响。
+        if session.getKeyInfo().isEmpty,
+           CheckpointStore.allowsPersistentState(for: userInput) {
             let checkpoint = CheckpointStore.readPersisted(config)
             if !checkpoint.isEmpty {
                 session.setKeyInfo(checkpoint)
@@ -1765,7 +1773,9 @@ public final class Agent: @unchecked Sendable {
         }
 
         // 任务边界：已收尾的旧计划清空；未收尾的注入一次性判断提示。
-        if session.getPlan() == nil, let stored = PlanStore.load(config) {
+        if session.getPlan() == nil,
+           CheckpointStore.allowsPersistentState(for: userInput),
+           let stored = PlanStore.load(config) {
             session.setPlan(stored)
         }
         noteSkillLearningSignal(userInput)

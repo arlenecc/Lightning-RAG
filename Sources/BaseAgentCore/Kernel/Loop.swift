@@ -770,8 +770,24 @@ public final class KernelLoop {
                 // 可见正文里的元陈述（event=done）也归入同一门；长期记忆兜底
                 // 同样依据这个判定，web_scan 兜底仍只在正文为空的 event=intent
                 // 时触发（避免改变既有 cnn.com 事故的收敛行为）。
-                let intentOnly = event == "intent"
-                    || (!didWork && Self.looksLikeIntentOnly(resp.content))
+                // 寒暄/能力问询已有实质正文时直接放行：这类回答会自然列举工具名
+                // 和动作词（「使用 web_search 和 web_scan 获取实时信息」），正是
+                // looksLikeIntentOnly 的误判来源。仍需工具的场景（知识库/记忆/
+                // 技能/URL/本地文件问询、只有 summary 或锚点复述）不豁免。
+                let visibleAnswer = stripSummaryTags(resp.content)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let simpleChatWithAnswer = event != "intent"
+                    && !visibleAnswer.isEmpty
+                    && !Self.looksLikeIntentOnly(visibleAnswer)
+                    && SkillManager.isTrivialRequest(userInput)
+                    && !Self.looksLikeKnowledgeBaseQuestion(userInput)
+                    && !Self.looksLikeMemoryQuestion(userInput)
+                    && !Self.looksLikeSkillQuestion(userInput)
+                    && Self.firstWebURL(in: userInput) == nil
+                    && Self.firstLocalPath(in: userInput) == nil
+                let intentOnly = !simpleChatWithAnswer
+                    && (event == "intent"
+                        || (!didWork && Self.looksLikeIntentOnly(resp.content)))
                 if toolsEnabled, intentOnly {
                     intentStall += 1
                     // 只有思考没有正文的意图空转（实测 MiniCPM5：工具结果后的
@@ -2841,6 +2857,12 @@ public final class KernelLoop {
         let text = stripSummaryTags(content)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, text.count <= 800 else { return false }
+        // 能力介绍/功能清单是正常答复：多行列表或加粗小标题 + 足够长的正文，
+        // 即使列举了工具名和动作词（web_scan / 使用 / 执行）也不是「只说不做」。
+        // 短元陈述（含旧事故里的编号步骤）不受影响。
+        let structuredList = KernelRegex.search("(^|\\n)\\s*[-*•]\\s+\\S", text)
+            || KernelRegex.search("(^|\\n)\\s*\\*\\*[^*\\n]+\\*\\*", text)
+        if structuredList, text.count >= 120 { return false }
         let markers = [
             "我需要先", "我先", "让我", "接下来我", "现在我开始", "现在开始执行",
             "创建任务计划", "创建计划", "建立计划", "建立任务", "重新执行", "同步执行",

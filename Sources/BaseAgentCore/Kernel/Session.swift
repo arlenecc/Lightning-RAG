@@ -136,6 +136,9 @@ public final class Session: @unchecked Sendable {
     public var turns: [TurnRecord] = []
     /// key_info / checkpoint / 临时事实。
     public var working: [String: JSONValue] = [:]
+    /// 当前请求是寒暄/能力问询时，抑制旧任务的 key_info / 计划 / 任务边界提示
+    /// 回注；状态本身不清空，明确「继续上次任务」的请求会重新放行。
+    public var suppressTaskContextForCurrentRequest = false
     /// CONSOLIDATE 态主动折叠后留下的摘要行（这些 TurnRecord 已从 turns 移除）。
     public private(set) var extraDigest: [String] = []
 
@@ -442,12 +445,13 @@ public final class Session: @unchecked Sendable {
         }
         parts.append("\n### [WORKING MEMORY]")
         parts.append("Current turn: \(turnIndex + 1)")
-        let keyInfo = getKeyInfo()
+        let suppressTaskContext = suppressTaskContextForCurrentRequest
+        let keyInfo = suppressTaskContext ? "" : getKeyInfo()
         if !keyInfo.isEmpty {
             parts.append("<key_info>\(keyInfo)</key_info>")
         }
         // 计划紧随 key_info：这是「防止跑丢」的核心回注。
-        let planText = renderPlan()
+        let planText = suppressTaskContext ? "" : renderPlan()
         if !planText.isEmpty {
             parts.append("### [PLAN]\n\(planText)")
         }
@@ -456,7 +460,8 @@ public final class Session: @unchecked Sendable {
             parts.append("[SYSTEM] \(truncated)")
         }
         // 任务边界提示：让模型在「新任务重建计划 / 继续旧任务」之间显式判断。
-        if let boundary = working["__plan_boundary__"]?.stringValue, !boundary.isEmpty {
+        if !suppressTaskContext,
+           let boundary = working["__plan_boundary__"]?.stringValue, !boundary.isEmpty {
             parts.append("[SYSTEM] \(boundary)")
         }
         if let facts = working["facts"]?.objectValue, !facts.isEmpty {

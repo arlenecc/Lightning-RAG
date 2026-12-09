@@ -401,6 +401,17 @@ public final class ToolRegistry {
     public weak var callbacks: AgentCallbacks?
     /// 工具层与内核共享的会话状态（计划、工作记忆、锚点）。
     public var session: Session?
+    /// 当前用户请求原文（每个新请求由 Agent 写入）。工具层据此区分
+    /// 「寒暄/能力问询」与真实任务，避免简单问询误写跨会话工作记忆。
+    private let requestTextLock = NSLock()
+    private var requestTextValue = ""
+    public var currentUserText: String {
+        requestTextLock.lock(); defer { requestTextLock.unlock() }
+        return requestTextValue
+    }
+    public func setCurrentUserText(_ text: String) {
+        requestTextLock.lock(); requestTextValue = text; requestTextLock.unlock()
+    }
     /// 懒初始化的 RAG 引擎引用，供 rag_* 工具与系统提示复用。
     public var ragEngine: RAGEngine?
     /// 定时任务存储与调度器：由 ToolFactory 装配，App 侧启动并驱动执行。

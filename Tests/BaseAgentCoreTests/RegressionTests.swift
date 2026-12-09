@@ -85,6 +85,62 @@ final class RegressionTests: XCTestCase {
         XCTAssertTrue(CheckpointStore.readPersisted(config).isEmpty)
     }
 
+    /// 2026-12-09「你都能干什么」事故：能力问询被上一任务残留的持久化便签
+    /// 带偏，重新执行 CNN 摘要任务。简单请求不应写跨会话便签；明确续接则放行。
+    func testSimpleRequestDoesNotPersistCheckpoint() async throws {
+        var config = AgentConfig()
+        config.workspace = directory.path
+        let session = Session(budget: ContextBudget(total: 30_000))
+        let registry = ToolRegistry(config: config)
+        registry.session = session
+        registry.setCurrentUserText("你都能干什么")
+        let tool = UpdateWorkingCheckpointTool(config: config, callbacks: nil, registry: registry)
+
+        let result = try await tool.run([
+            "key_info": .string("CNN 新闻替换策略"), "persist": .bool(true),
+        ])
+        XCTAssertTrue(result.success)
+        XCTAssertEqual(session.getKeyInfo(), "CNN 新闻替换策略")
+        XCTAssertTrue(CheckpointStore.readPersisted(config).isEmpty,
+            "能力问询不应把旧任务便签落盘")
+        XCTAssertTrue(result.output.contains("persist skipped"))
+
+        registry.setCurrentUserText("继续昨天的 CNN 任务")
+        let continued = try await tool.run([
+            "key_info": .string("继续用 12 条摘要"), "persist": .bool(true),
+        ])
+        XCTAssertTrue(continued.success)
+        XCTAssertEqual(CheckpointStore.readPersisted(config), "继续用 12 条摘要")
+    }
+
+    func testPersistentStateGateAllowsOnlyTaskOrContinuationRequests() {
+        XCTAssertFalse(CheckpointStore.allowsPersistentState(for: "你都能干什么"))
+        XCTAssertFalse(CheckpointStore.allowsPersistentState(for: "你好"))
+        XCTAssertTrue(CheckpointStore.allowsPersistentState(for: "继续昨天的 CNN 任务"))
+        XCTAssertTrue(CheckpointStore.allowsPersistentState(for: "获取 cnn.com 今日新闻并总结"))
+        XCTAssertTrue(CheckpointStore.allowsPersistentState(for: ""))
+    }
+
+    func testSimpleRequestSuppressesOldTaskContextWithoutClearingIt() {
+        let session = Session(budget: ContextBudget(total: 30_000))
+        session.setKeyInfo("CNN 新闻替换策略")
+        session.setPlan(Plan(goal: "旧 CNN 任务", steps: [
+            PlanStep(id: "1", title: "展示新闻摘要", status: "doing"),
+        ]))
+        session.working["__plan_boundary__"] = .string("旧任务边界提示")
+        XCTAssertTrue(session.anchorPrompt().contains("CNN 新闻替换策略"))
+
+        session.suppressTaskContextForCurrentRequest = true
+        let anchor = session.anchorPrompt()
+        XCTAssertFalse(anchor.contains("CNN 新闻替换策略"), "能力问询不应看到旧便签")
+        XCTAssertFalse(anchor.contains("### [PLAN]"), "能力问询不应看到旧计划")
+        XCTAssertFalse(anchor.contains("旧任务边界提示"), "能力问询不应看到旧任务边界")
+
+        session.suppressTaskContextForCurrentRequest = false
+        XCTAssertTrue(session.anchorPrompt().contains("CNN 新闻替换策略"),
+            "状态不应被清空，续接请求仍能看到旧便签")
+    }
+
     /// 超长便签不再直接截断：先走注入的压缩器（LLM 压缩）；压缩器不可用
     /// 或输出仍超长时，保头保尾并显式标注中间省略，总长仍受 maxKeyInfo 约束。
     func testCheckpointOverlongCompressesInsteadOfTruncating() async throws {

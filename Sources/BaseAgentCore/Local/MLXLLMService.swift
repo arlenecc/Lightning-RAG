@@ -2038,6 +2038,9 @@ private actor LLMLoadState {
             // 否则 ModelTypeRegistry 会抛 unsupportedModelType。注册幂等，
             // 对其它 model_type 无副作用。
             await SparkModel.register()
+            // MiniCPM5-15B-A2.5B（model_type = minicpm5_moe）同理：MoE + gated
+            // attention 架构不在内置表里，注册后才能加载；注册幂等。
+            await MiniCPM5MoEModel.register()
             let container = try await LLMModelFactory.shared.loadContainer(
                 from: directory,
                 using: LocalTokenizerLoader()
