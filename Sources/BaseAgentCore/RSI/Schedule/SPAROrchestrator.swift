@@ -312,11 +312,15 @@ public final class SPAROrchestrator: Sendable {
         let proposer = HarnessProposer(invSession: session(.proposer),
                                        domSession: session(.proposer))
         let editHistory = try Self.buildEditHistory(upToCycle: cycle, root: root)
+        // 提案者必须拿到「活跃且非 held-out」的探针 ID，predicted_fixes 才不会
+        // 变成中文动作描述而被 ManifestValidator 整份拒绝。
+        let visibleProbeIDs = (try? registry.visible().map(\.probeId)) ?? []
         let proposals = try await proposer.propose(bundle: bundle,
                                                    surface: .phaseOne,
                                                    history: editHistory,
                                                    k: max(config.proposals.k, 0),
-                                                   libraryHits: libraryHits)
+                                                   libraryHits: libraryHits,
+                                                   visibleProbeIDs: visibleProbeIDs)
         try persistProposals(proposals, cycle: cycle)
 
         // 提案产出后、确定性门前接 ManifestValidator：预测引用未注册/held-out

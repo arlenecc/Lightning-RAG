@@ -23,17 +23,20 @@ public final class HarnessProposer: Sendable {
     /// 无证据（无失败签名）或 K≤0 时直接返回空。
     public func propose(bundle: EvidenceBundle, surface: EditableSurface,
                         history: EditHistory, k: Int,
-                        libraryHits: [ExperienceEntry] = []) async throws -> [Proposal] {
+                        libraryHits: [ExperienceEntry] = [],
+                        visibleProbeIDs: [String] = []) async throws -> [Proposal] {
         guard !bundle.signatures.isEmpty, k > 0 else { return [] }
         let invK = (k + 1) / 2
         let domK = k / 2
         var kept: [Proposal] = []
         kept += try await runDimension(.INV, k: invK, bundle: bundle,
                                        surface: surface, history: history,
-                                       libraryHits: libraryHits)
+                                       libraryHits: libraryHits,
+                                       visibleProbeIDs: visibleProbeIDs)
         kept += try await runDimension(.DOM, k: domK, bundle: bundle,
                                        surface: surface, history: history,
-                                       libraryHits: libraryHits)
+                                       libraryHits: libraryHits,
+                                       visibleProbeIDs: visibleProbeIDs)
         // 同编辑集合的重复提案只留第一个。
         var seen: Set<String> = []
         return kept.filter { seen.insert($0.editKey).inserted }
@@ -43,7 +46,8 @@ public final class HarnessProposer: Sendable {
 
     private func runDimension(_ scope: Scope, k: Int, bundle: EvidenceBundle,
                               surface: EditableSurface, history: EditHistory,
-                              libraryHits: [ExperienceEntry]) async throws -> [Proposal] {
+                              libraryHits: [ExperienceEntry],
+                              visibleProbeIDs: [String]) async throws -> [Proposal] {
         guard k > 0 else { return [] }
         let session = scope == .INV ? invSession : domSession
         var template = RolePrompts.proposerBase
@@ -62,6 +66,9 @@ public final class HarnessProposer: Sendable {
             "edit_history": history.entries.isEmpty
                 ? "（空）" : history.summarize().joined(separator: "\n"),
             "K": String(k),
+            // 提案者只能引用活跃且非 held-out 的探针；由编排层从 ProbeRegistry.visible() 注入。
+            "visible_probe_ids": visibleProbeIDs.isEmpty
+                ? "（无）" : visibleProbeIDs.joined(separator: ", "),
         ]
         if !libraryHits.isEmpty {
             items["library_hits"] = Self.formatLibraryHits(libraryHits)

@@ -26,8 +26,13 @@ public final class CheckerWriter: Sendable {
         ])
         let raw = try await session.run(template: RolePrompts.checkerWriter,
                                         context: context)
-        guard let data = SessionOutput.jsonObjectData(from: raw),
+        guard let data = SessionOutput.jsonObjectData(from: raw, tagged: "spec"),
               let wire = try? JSONDecoder().decode(CheckerSpec.self, from: data) else {
+            // 此前只抛泛化错误，日志里看不出是 <design> 花括号污染、标签写错
+            // 还是字段类型不符；留一段原文才能定位周期内的落账失败。
+            let excerpt = String(raw.prefix(400))
+                .replacingOccurrences(of: "\n", with: " ")
+            AgentLog.warning("[checker] \(spec.probeId) 输出解析失败：\(excerpt)")
             throw CheckerWriterError.unparseable
         }
         return Self.validate(wire, whitelist: Set(whitelist))

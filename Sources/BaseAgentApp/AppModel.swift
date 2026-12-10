@@ -373,6 +373,12 @@ final class AppViewModel: ObservableObject {
     @Published var isBuildingKG = false {
         didSet { if !isBuildingKG { flushQueuedSends() } }
     }
+    /// 正在构建知识 Wiki（辅助模型/主模型 isolated 抽取词条）。
+    @Published var isBuildingWiki = false {
+        didSet { if !isBuildingWiki { flushQueuedSends() } }
+    }
+    /// 知识 Wiki 词条数（构建完成/进入 wiki 配置块时刷新）。
+    @Published var wikiPageCount = 0
     /// 正在对知识图谱做实体消歧（向量语义相似度合并同指实体）。
     @Published var isResolvingEntities = false {
         didSet { if !isResolvingEntities { flushQueuedSends() } }
@@ -453,6 +459,7 @@ final class AppViewModel: ObservableObject {
         static let zoneSync = "zone-sync"
         static let backfill = "vector-backfill"
         static let kgBuild = "kg-build"
+        static let wikiBuild = "wiki-build"
         static let entityResolution = "entity-resolution"
         static let knowledgeSync = "knowledge-sync"
         static let modelRestore = "model-restore"
@@ -1733,7 +1740,7 @@ final class AppViewModel: ObservableObject {
         if waitingForPreload { didWaitForInitialPreload = true }
         // 与用户消息共用同一个模型/会话，必须串行。
         guard !isRunning, !isModelLoading, !isWarmingUp, !isSyncing,
-              !isDeduplicating, !isBuildingANN, !isBuildingKG,
+              !isDeduplicating, !isBuildingANN, !isBuildingKG, !isBuildingWiki,
               !isResolvingEntities, !waitingForPreload else {
             scheduleScheduledRetry()
             return
@@ -1943,7 +1950,7 @@ final class AppViewModel: ObservableObject {
         !isRunning && !isModelLoading && !isWarmingUp
             && !isSyncing && !isStoppingSync && !isDeduplicating
             && !isBuildingANN && !isBuildingColbertANN
-            && !isBuildingKG && !isResolvingEntities
+            && !isBuildingKG && !isBuildingWiki && !isResolvingEntities
             && !isBackfillingVectors
             && summarySessionTask == nil && summaryCoordinator == nil
             && summaryStopTask == nil
@@ -2722,7 +2729,7 @@ final class AppViewModel: ObservableObject {
                           message: L("当前未启用极速检索模式。请在 RAG 模式配置中选择「极速检索模式」并应用配置后再构建索引。"))
             return
         }
-        if isSyncing || isBuildingANN || isBuildingKG || isBuildingColbertANN
+        if isSyncing || isBuildingANN || isBuildingKG || isBuildingWiki || isBuildingColbertANN
             || isDeduplicating || isResolvingEntities || isRunning
             || isModelLoading || isWarmingUp {
             showInfoAlert(title: L("暂不能构建向量索引"),
@@ -3008,6 +3015,32 @@ final class AppViewModel: ObservableObject {
     private var kgBuildTask: Task<Void, Never>?
     /// 主模型兜底抽图的提示只弹一次，避免增量抽取反复打扰。
     private var kgMainFallbackAlertShown = false
+    /// wiki 构建任务句柄。
+    private var wikiBuildTask: Task<Void, Never>?
+    /// 主模型兜底建 wiki 的提示只弹一次。
+    private var wikiMainFallbackAlertShown = false
+
+    /// 辅助模型不可用、改用主模型建 wiki 时的用户提示（每个 AppModel 生命周期一次）。
+    private func showWikiMainFallbackNotice() {
+        guard !wikiMainFallbackAlertShown else { return }
+        wikiMainFallbackAlertShown = true
+        appendLog("[wiki] 辅助模型不可用，将使用主模型 isolated 模式构建知识 Wiki")
+        showInfoAlert(
+            title: L("辅助模型不可用"),
+            message: L("将使用主模型构建知识 Wiki，构建期间系统响应会变慢，敬请谅解。"))
+    }
+
+    /// 刷新 wiki 词条数（后台查询，供 wiki 配置块展示）。
+    func refreshWikiPageCount() {
+        guard let agent else { return }
+        let engine = agent.ragEngine
+        Task.detached(priority: .utility) { [weak self] in
+            let count = engine.wikiPageCount()
+            await MainActor.run { [weak self] in
+                self?.wikiPageCount = count
+            }
+        }
+    }
 
     /// 辅助模型不可用、改用主模型抽图时的用户提示（每个 Agent 生命周期一次）。
     private func showKnowledgeGraphMainFallbackNotice() {
@@ -3047,7 +3080,7 @@ final class AppViewModel: ObservableObject {
             showInfoAlert(title: L("知识图谱构建中"), message: L("正在后台构建知识图谱，请稍候。"))
             return
         }
-        if isBuildingANN || isDeduplicating {
+        if isBuildingANN || isDeduplicating || isBuildingWiki {
             showInfoAlert(title: L("暂不能构建知识图谱"), message: L("向量索引/去重任务正在进行，请稍后再试。"))
             return
         }
@@ -3126,6 +3159,107 @@ final class AppViewModel: ObservableObject {
         kgBuildTask?.cancel()
     }
 
+    /// 点击「构建知识 Wiki」：后台用辅助模型（不可用时主模型 isolated 兜底）
+    /// 把已完成切片蒸馏成 markdown 词条页并重建 FTS5 索引。
+    func requestWikiBuild() {
+        guard let agent else {
+            showInfoAlert(title: L("知识 Wiki"), message: L("RAG 尚未就绪，请先在知识同步配置中应用配置。"))
+            return
+        }
+        if isSyncing {
+            showInfoAlert(title: L("暂不能构建知识 Wiki"), message: L("知识同步正在进行，请等同步结束后再试。"))
+            return
+        }
+        if isBuildingWiki {
+            showInfoAlert(title: L("知识 Wiki 构建中"), message: L("正在后台构建知识 Wiki，请稍候。"))
+            return
+        }
+        if isBuildingANN || isDeduplicating || isBuildingKG || isBuildingWiki {
+            showInfoAlert(title: L("暂不能构建知识 Wiki"), message: L("其它维护任务正在进行，请稍后再试。"))
+            return
+        }
+        if isModelLoading || isWarmingUp {
+            showInfoAlert(title: L("暂不能构建知识 Wiki"), message: L("模型正在加载或预热，请稍后再试。"))
+            return
+        }
+        if isRunning {
+            showInfoAlert(title: L("暂不能构建知识 Wiki"), message: L("对话正在生成，请等本轮结束后再试。"))
+            return
+        }
+        if agent.auxLLM == nil, agent.llm is UnloadedLLMService {
+            showInfoAlert(title: L("暂不能构建知识 Wiki"),
+                          message: L("辅助模型不可用，主模型也尚未加载，请先加载主模型后再试。"))
+            return
+        }
+        cancelIdleUnload()
+        isBuildingWiki = true
+        statusText = L("正在构建知识 Wiki…")
+        let target = ObjectIdentifier(agent)
+        let task = Task.detached(priority: .utility) { [weak self] in
+            await self?.stopSummaryIdleSession()
+            let stillValid: Bool = await MainActor.run { [weak self] in
+                guard let self, self.isBuildingWiki, let current = self.agent,
+                      ObjectIdentifier(current) == target else { return false }
+                return true
+            }
+            guard stillValid else {
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    self.isBuildingWiki = false
+                    if !self.isRunning, !self.isSyncing, !self.isDeduplicating,
+                       !self.isBuildingANN, !self.isModelLoading, !self.isWarmingUp {
+                        self.statusText = L("就绪")
+                    }
+                    self.scheduleIdleUnload()
+                }
+                return
+            }
+            // 主模型兜底提示：引擎回调 → 弹窗（只弹一次）。
+            await MainActor.run { [weak self] in
+                self?.agent?.ragEngine.onMainModelFallback = { [weak self] in
+                    Task { @MainActor [weak self] in self?.showWikiMainFallbackNotice() }
+                }
+            }
+            // 聚合所有挂载分区 + 极速模式 colbert.db 的切片，统一蒸馏成 wiki。
+            let sourceChunks = agent.allZonesKnowledgeGraphSourceChunks()
+            let stats = await agent.ragEngine.buildKnowledgeWiki(
+                auxLLM: agent.auxLLM,
+                progress: { current, total, message in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.isBuildingWiki else { return }
+                        self.statusText = total > 0 ? "\(message) \(current)/\(total)" : message
+                    }
+                },
+                log: { line in
+                    Task { @MainActor [weak self] in self?.appendLog(line) }
+                },
+                extraChunkRefs: sourceChunks)
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.isBuildingWiki = false
+                if let current = self.agent, ObjectIdentifier(current) == target {
+                    self.refreshRAGStatus()
+                    self.refreshWikiPageCount()
+                }
+                self.appendLog("[wiki] 知识 Wiki 构建完成：写入 \(stats.pagesWritten) 个词条"
+                    + "（\(stats.batches) 批，失败批 \(stats.failedBatches)，"
+                    + (stats.usedMainModelFallback ? "主模型兜底）" : "辅助模型）"))
+                self.statusText = L("知识 Wiki 构建完成")
+                self.scheduleIdleUnload()
+            }
+        }
+        wikiBuildTask = task
+        maintenanceTasks.register(MaintenanceKey.wikiBuild, task)
+    }
+
+    /// 停止知识 Wiki 构建。
+    func stopWikiBuild() {
+        guard isBuildingWiki else { return }
+        statusText = L("正在停止知识 Wiki 构建…")
+        appendLog("用户请求停止知识 Wiki 构建")
+        wikiBuildTask?.cancel()
+    }
+
     /// 点击「实体消歧」：用向量语义相似度对图谱内同指实体做进一步合并。
     /// 抽取/构建阶段只用字符全匹配，此方法用于事后收敛重复实体。
     func requestEntityResolution() {
@@ -3133,7 +3267,7 @@ final class AppViewModel: ObservableObject {
             showInfoAlert(title: L("实体消歧"), message: L("RAG 尚未就绪，请先在知识同步配置中应用配置。"))
             return
         }
-        if isSyncing || isBuildingKG || isDeduplicating || isBuildingANN {
+        if isSyncing || isBuildingKG || isBuildingWiki || isDeduplicating || isBuildingANN {
             showInfoAlert(title: L("暂不能实体消歧"),
                           message: L("知识同步/图谱构建/去重/索引任务正在进行，请稍后再试。"))
             return

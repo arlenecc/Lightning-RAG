@@ -90,7 +90,7 @@ public struct IsolationPolicy: Sendable, Equatable {
         .proposer: IsolationPolicy(
             role: .proposer,
             visible: ["evidence_bundle", "editable_surface", "passing_behaviors",
-                      "edit_history", "library_hits", "K"],
+                      "edit_history", "library_hits", "K", "visible_probe_ids"],
             forbidden: ["acceptance_thresholds", "held_out_probes",
                         "checker_source", "eval_reports", "scores"]),
         .reflector: IsolationPolicy(
@@ -263,6 +263,27 @@ public enum SessionOutput {
               let end = text.lastIndex(of: "}"),
               end > start else { return nil }
         return String(text[start...end]).data(using: .utf8)
+    }
+
+    /// 优先从 `<tag>…</tag>` 内提取 JSON 对象，再退回整体提取。
+    /// 检查器输出按模板会先写 `<design>` 说明再写 `<spec>`；说明里可能出现
+    /// 花括号示例，整体 first `{` / last `}` 会把说明一起吞进去导致解码失败。
+    public static func jsonObjectData(from raw: String, tagged tag: String) -> Data? {
+        let open = "<\(tag)>"
+        let close = "</\(tag)>"
+        if let start = raw.range(of: open, options: .caseInsensitive)?.upperBound,
+           let end = raw.range(of: close, options: .caseInsensitive,
+                               range: start..<raw.endIndex),
+           end.lowerBound > start,
+           let data = jsonObjectData(from: String(raw[start..<end.lowerBound])) {
+            return data
+        }
+        // 标签写错（只出现 </design> 或 </spec>）时先剥掉说明段再退回。
+        if let designEnd = raw.range(of: "</design>", options: .caseInsensitive),
+           let data = jsonObjectData(from: String(raw[designEnd.upperBound...])) {
+            return data
+        }
+        return jsonObjectData(from: raw)
     }
 
     /// KEEP_BASE 判定（提案者的合法空答案）。
@@ -458,6 +479,7 @@ public enum RolePrompts {
 - 可编辑组件面：{{editable_surface}}
 - 需保留的通过行为记录：{{passing_behaviors}}
 - 历史已尝试编辑摘要（含成败）：{{edit_history}}
+- 可引用的探针 ID 清单：{{visible_probe_ids}}
 
 # 产出
 {{K}} 个互不相同的提案，每个提案：
@@ -474,6 +496,11 @@ public enum RolePrompts {
   },
   "trace_citations": [{"probe_id": "...", "moment": "step N: ..."}]
 }
+
+# manifest 预测约束（硬性）
+- predicted_fixes / predicted_regressions 只能从上文「可引用的探针 ID 清单」中原样取 ID。
+- 禁止写中文动作描述、禁止拼凑不存在的 ID、禁止引用清单外的探针。
+- 没有合适 ID 或清单为空时填空数组 []。填错会被确定性校验整份丢弃。
 
 # 最小化与多样性
 - 每个提案只改解决其目标机制所需的面，保留无关行为，禁止重写控制架构。

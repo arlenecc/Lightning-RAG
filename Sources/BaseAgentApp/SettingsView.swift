@@ -649,6 +649,7 @@ struct SettingsView: View {
                         Text(L("向量检索模式")).tag("vector")
                         Text(L("极速检索模式")).tag("colbert")
                         Text(L("决策判定模式")).tag("decision")
+                        Text(L("Wiki模式")).tag("wiki")
                     }
                     .pickerStyle(.segmented)
                     .frame(maxWidth: 320)
@@ -772,6 +773,10 @@ struct SettingsView: View {
                     decisionConfigBlock
                 }
 
+                if ragMode == "wiki" {
+                    wikiConfigBlock
+                }
+
                 DisclosureGroup(L("高级设置"), isExpanded: $showAdvanced) {
                     VStack(alignment: .leading, spacing: 10) {
                         HStack(spacing: 8) {
@@ -791,7 +796,8 @@ struct SettingsView: View {
                                 model.requestKnowledgeGraphBuild()
                             }
                             .disabled(model.isSyncing || model.isDeduplicating
-                                || model.isBuildingANN || model.isBuildingKG)
+                                || model.isBuildingANN || model.isBuildingKG
+                                || model.isBuildingWiki)
                             .help(L("用辅助模型在已完成切片上抽取实体/关系并建立图谱；")
                                 + L("建成后才能选择使用 local/global/hybrid/mix 四种图谱检索策略"))
                             if model.isBuildingKG {
@@ -1187,6 +1193,32 @@ struct SettingsView: View {
             rrfWeightRow
             multiZoneJudgeRow
         }
+    }
+
+    // MARK: - Wiki 模式配置
+    private var wikiConfigBlock: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Button(model.isBuildingWiki ? L("Wiki 构建中…") : L("构建知识 Wiki")) {
+                    model.requestWikiBuild()
+                }
+                .disabled(model.isBuildingWiki || model.isSyncing || model.isDeduplicating
+                          || model.isBuildingANN || model.isBuildingKG
+                          || model.isModelLoading || model.isWarmingUp || model.isRunning)
+                .help(L("用辅助模型把已同步切片蒸馏成 markdown 词条页"
+                    + "（辅助模型不可用时用主模型 isolated 兜底），并建立 BM25 加权全文索引"))
+                if model.isBuildingWiki {
+                    Button(L("停止")) { model.stopWikiBuild() }
+                }
+                Text(L("词条数：\(model.wikiPageCount)"))
+                    .font(.caption2).foregroundStyle(.secondary)
+                Spacer(minLength: 8)
+            }
+            Text(L("wiki 模式检索：查询用 jieba 分词后按 BM25 加权命中词条"
+                + "（标题10/标签5/双链3/正文1），命中后回读 markdown 原文供模型总结回复。"))
+                .font(.caption2).foregroundStyle(.secondary)
+        }
+        .task { model.refreshWikiPageCount() }
     }
 
     // MARK: - 决策判定模式配置
@@ -2266,7 +2298,7 @@ struct SettingsView: View {
                                                     config.ragEmbeddingTokenBudgetMax)
         config.ragEmbeddingTokenBudgetStep = min(max(128, embeddingTokenBudgetStep), 8_192)
         config.ragVerifyFingerprint = verifyFingerprint
-        config.ragMode = ["vector", "colbert", "decision"].contains(ragMode) ? ragMode : "vector"
+        config.ragMode = ["vector", "colbert", "decision", "wiki"].contains(ragMode) ? ragMode : "vector"
         config.colbertReaderEnabled = (config.ragMode == "colbert")
         config.decisionModelBackend = ["mlx-lm", "mlx-vlm", "gguf"].contains(decisionModelBackend)
             ? decisionModelBackend : "mlx-vlm"

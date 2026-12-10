@@ -579,6 +579,15 @@ public final class RAGEngine {
     private var kgStore: KnowledgeGraphStore?
     private var kgGraph: KnowledgeGraph?
     private let kgLock = NSLock()
+    /// 知识 Wiki 子系统（惰性）：FTS5 词条索引 + markdown 页目录。
+    /// wiki 模式（ragMode == "wiki"）的检索与构建都走它，与向量库完全解耦。
+    private var wikiStore: WikiStore?
+    private let wikiLock = NSLock()
+
+    /// wiki 数据目录（词条 markdown、_index.md、wiki.db 都在其中）。
+    public var wikiDirectory: String {
+        (ragDir as NSString).appendingPathComponent("wiki")
+    }
     /// 同步收尾的增量图谱更新任务：后台执行，不阻塞同步返回。
     /// `pending` 用于运行期间又被同步触发的补跑，避免连续同步漏抽新切片。
     private let kgIncrementalLock = NSLock()
@@ -1189,6 +1198,7 @@ public final class RAGEngine {
         kgGraph = nil
         kgStore = nil
         kgLock.unlock()
+        closeWikiStore()
     }
 
     public func reload() {
@@ -1209,6 +1219,8 @@ public final class RAGEngine {
         metadataStore?.close()
         metadataStore = nil
         storeLock.unlock()
+        // wiki 索引连接随 reload 释放：同步后词条/索引可能重建，下次检索惰性重开。
+        closeWikiStore()
     }
 
     /// 二值签名位宽与库不一致时的对齐重建：丢弃当前 store，下次 ensureStore
@@ -1407,6 +1419,183 @@ public final class RAGEngine {
             log?("[kg] 知识图谱构建失败: \(error.localizedDescription)")
         }
         return stats
+    }
+
+    // MARK: 知识 Wiki
+
+    /// 惰性打开/创建 wiki FTS5 索引（`<ragDir>/wiki/wiki.db`）。
+    public func ensureWikiStore() throws -> WikiStore {
+        wikiLock.lock(); defer { wikiLock.unlock() }
+        if let wikiStore { return wikiStore }
+        let store = try WikiStore(
+            path: (wikiDirectory as NSString).appendingPathComponent("wiki.db"))
+        wikiStore = store
+        return store
+    }
+
+    /// 关闭并丢弃 wiki 索引连接（close/reload 时随库一起释放）。
+    private func closeWikiStore() {
+        wikiLock.lock()
+        let store = wikiStore
+        wikiStore = nil
+        wikiLock.unlock()
+        store?.close()
+    }
+
+    /// wiki 词条数（未构建时 0）。
+    public func wikiPageCount() -> Int {
+        (try? ensureWikiStore())?.pageCount() ?? 0
+    }
+
+    /// 构建知识 Wiki：把知识库切片蒸馏成 markdown 词条页 + FTS5 索引。
+    ///
+    /// LLM 选择与知识图谱构建同策略：辅助模型优先（`auxLLM` 显式传入 >
+    /// 已注入的 `self.auxLLM`），不可用时用主模型 isolated 兜底并回调提醒。
+    /// 构建过程串行分批（每批一次 LLM 调用），支持取消。
+    @discardableResult
+    public func buildKnowledgeWiki(
+        auxLLM: LLMService? = nil,
+        progress: ((Int, Int, String) -> Void)? = nil,
+        log: ((String) -> Void)? = nil,
+        extraChunkRefs: [KnowledgeGraphStore.ChunkListItem] = []
+    ) async -> WikiBuildStats {
+        var stats = WikiBuildStats()
+        guard let selection = resolveKnowledgeGraphLLM(preferred: auxLLM) else {
+            log?("[wiki] 辅助模型与主模型均不可用，无法构建 wiki")
+            return stats
+        }
+        stats.usedMainModelFallback = selection.usedFallback
+        if selection.usedFallback {
+            log?("[wiki] 辅助模型不可用，改用主模型 isolated 兜底抽取"
+                + "（构建期间系统响应会变慢）")
+            onMainModelFallback?()
+        }
+        let service = selection.service
+        // 数据源：本地 chunks 表（与图谱同源）；多分区/极速模式的切片经
+        // extraChunkRefs 一并纳入。
+        let chunks = knowledgeGraphSourceChunks() + extraChunkRefs
+        guard !chunks.isEmpty else {
+            log?("[wiki] 知识库还没有任何切片，请先完成知识同步再构建 wiki")
+            return stats
+        }
+        log?("[wiki] 开始构建：\(chunks.count) 个切片")
+
+        let builder = WikiBuilder(wikiDirectory: wikiDirectory) { messages, shouldCancel in
+            await Self.collectWikiOutput(service: service, messages: messages,
+                                         shouldCancel: shouldCancel)
+        }
+        stats = await builder.build(sourceChunks: chunks,
+                                    shouldCancel: { Task.isCancelled },
+                                    progress: progress, log: log)
+
+        // 索引重建：事务内清空后按 pages 目录全量写入（写入失败/取消留下的
+        // 页面也会入索引，保证索引与页文件一致）；并发检索不会看到半空索引。
+        do {
+            let store = try ensureWikiStore()
+            let pagesDir = (wikiDirectory as NSString).appendingPathComponent("pages")
+            var records: [WikiPageRecord] = []
+            for (slug, page) in WikiBuilder.loadExistingPages(in: pagesDir) {
+                let filePath = (pagesDir as NSString).appendingPathComponent("\(slug).md")
+                records.append(WikiPageParser.parse(markdown: page.markdown,
+                                                    filePath: filePath))
+            }
+            try store.rebuildAll(records: records)
+            log?("[wiki] 索引完成：\(store.pageCount()) 个词条"
+                + "（页 \(stats.pagesWritten)，失败批 \(stats.failedBatches)）")
+        } catch {
+            log?("[wiki] 索引重建失败：\(error.localizedDescription)")
+        }
+        return stats
+    }
+
+    /// 一次性 LLM 调用（wiki 抽取）：isolated 优先（不碰主会话 KV），
+    /// 不支持独立会话的辅助后端回退普通会话；取消/失败返回空串。
+    private static func collectWikiOutput(service: LLMService,
+                                          messages: [ChatMessage],
+                                          shouldCancel: @escaping () -> Bool) async -> String {
+        let options: LLMRequestOptions = service.supportsConcurrentIsolatedRequests
+            ? LLMRequestOptions(enableThinking: false, isolated: true)
+            : LLMRequestOptions(enableThinking: false)
+        var output = ""
+        do {
+            for try await event in service.chatStream(messages: messages, tools: [],
+                                                      temperature: 0.2, options: options) {
+                if Task.isCancelled || shouldCancel() { break }
+                if event.kind == .content {
+                    output += event.content
+                    if output.count >= WikiBuilder.maxOutputChars { break }
+                }
+                if event.kind == .done { break }
+            }
+        } catch {
+            AgentLog.warning("[wiki] LLM 调用失败: \(error.localizedDescription)")
+            return ""
+        }
+        return output
+    }
+
+    /// wiki 模式检索：BM25 加权命中 → 回读 markdown 原文 → 组装检索产出。
+    ///
+    /// - `context`：top 命中的**词条原文**（frontmatter + 正文）供模型总结，
+    ///   其余命中给标题/路径/描述索引（模型需要时用 file_tools 按 file_path 读）。
+    /// - `citations`：全部命中（气泡展示原文）。
+    /// - 完成度：BM25 命中即认为「检索找到了材料」（relevanceConfirmed =
+    ///   hits 非空，maxScore 命中时 1.0），与向量模式的最高分语义不可比，
+    ///   不输出假分数。
+    public func wikiSearch(query: String, topK: Int = 3,
+                           source: String? = nil) async throws -> RAGRetrievalOutcome {
+        let store = try ensureWikiStore()
+        let hits = try store.search(query: query,
+                                    limit: max(1, min(topK, 10)),
+                                    source: source)
+        guard !hits.isEmpty else {
+            let built = store.pageCount() > 0
+            let hint = built
+                ? "（wiki 词条索引中没有命中「\(query)」，可换措辞重试）"
+                : "（知识 Wiki 尚未构建：请先完成知识同步，再在设置 → 知识同步中执行「构建知识 Wiki」）"
+            return RAGRetrievalOutcome(context: "wiki 检索无命中。\n\(hint)", citations: [])
+        }
+        var citations: [RAGCitation] = []
+        var contextSections: [String] = []
+        for (rank, hit) in hits.enumerated() {
+            guard let original = WikiStore.readOriginal(filePath: hit.filePath) else {
+                continue  // 页文件被外部删除：索引过期，跳过该命中。
+            }
+            let fileName = (hit.filePath as NSString).lastPathComponent
+            let isPrimary = citations.isEmpty
+            citations.append(RAGCitation(
+                id: hit.filePath, rank: citations.count + 1,
+                source: original.title.isEmpty ? fileName : original.title,
+                heading: fileName, text: original.markdown,
+                score: hit.score, isPrimary: isPrimary))
+            // top-1 给全文（模型据此总结）；其余给「标题 + 描述 + 路径」索引，
+            // 避免多页全文把上下文打爆。
+            if isPrimary {
+                contextSections.append("""
+                【wiki 词条 #1】\(original.title)（\(fileName)）
+                \(original.markdown)
+                """)
+            } else {
+                let record = WikiPageParser.parse(markdown: original.markdown,
+                                                  filePath: hit.filePath)
+                let summary = record.description.isEmpty
+                    ? String(record.body.prefix(160)) : record.description
+                contextSections.append("""
+                【wiki 词条 #\(citations.count)】\(original.title)（\(fileName)）
+                描述：\(summary)
+                正文路径：\(hit.filePath)（可用 file_tools 按行读取全文）
+                """)
+            }
+        }
+        guard !citations.isEmpty else {
+            return RAGRetrievalOutcome(
+                context: "（wiki 索引命中但页文件已丢失，请重新构建知识 Wiki）", citations: [])
+        }
+        return RAGRetrievalOutcome(
+            context: contextSections.joined(separator: "\n\n---\n\n"),
+            citations: citations,
+            maxScore: 1.0,
+            relevanceConfirmed: true)
     }
 
     /// 知识库内容变化后图谱失效：标记 stale 并丢弃内存图，检索自动回退 naive，
@@ -1795,12 +1984,12 @@ public final class RAGEngine {
         let context = VectorBackfillService.Context(
             vectorPendingCount: { [weak self] in
                 guard let self, !self.config.colbertReaderEnabled,
-                      !self.config.isDecisionMode,
+                      !self.config.isDecisionMode, !self.config.isWikiMode,
                       let store = try? self.ensureStore() else { return 0 }
                 return store.pendingVectorCount()
             },
             backfillVectorBatch: { [weak self] limit, cancel in
-                guard let self, !self.config.isDecisionMode,
+                guard let self, !self.config.isDecisionMode, !self.config.isWikiMode,
                       let store = try? self.ensureStore(),
                       // 走自适应子批调度器（与主 ingest 同策略），而非原始 provider。
                       let embedding = self.backfillEmbeddingScheduler() else { return 0 }
@@ -1868,7 +2057,7 @@ public final class RAGEngine {
             },
             rescanMissing: { [weak self] in
                 guard let self, !self.config.colbertReaderEnabled,
-                      !self.config.isDecisionMode,
+                      !self.config.isDecisionMode, !self.config.isWikiMode,
                       let store = try? self.ensureStore() else { return 0 }
                 return store.enqueueMissingVectors()
             },
@@ -1936,7 +2125,7 @@ public final class RAGEngine {
     /// 向量模式下先扫描 chunks 中缺向量的行补入队列：从决策模式切回时，
     /// 决策入库跳过了 embedding（enqueuePending=false），这些切片需要在此补齐。
     public func kickBackfill() {
-        if !config.colbertReaderEnabled && !config.isDecisionMode,
+        if !config.colbertReaderEnabled && !config.isDecisionMode && !config.isWikiMode,
            let store = try? ensureStore() {
             store.enqueueMissingVectors()
         }
@@ -1969,7 +2158,7 @@ public final class RAGEngine {
             return (c.total, c.filled, c.pending,
                     c.pending == 0 && c.filled >= c.total)
         }
-        if config.isDecisionMode { return (0, 0, 0, true) }
+        if config.isDecisionMode || config.isWikiMode { return (0, 0, 0, true) }
         guard let store = try? ensureStore() else { return (-1, 0, 0, false) }
         let c = store.vectorCompleteness()
         return (c.total, c.filled, c.pending,
@@ -1983,7 +2172,8 @@ public final class RAGEngine {
         if config.isColbertMode {
             // 极速模式：pending 由 texts-only 自动入队；这里只 kick 后台编码。
             kickBackfill()
-        } else if !config.isDecisionMode, let store = try? ensureStore() {
+        } else if !config.isDecisionMode && !config.isWikiMode,
+                  let store = try? ensureStore() {
             enqueued = store.enqueueMissingVectors()
             kickBackfill()
         }
@@ -2003,6 +2193,11 @@ public final class RAGEngine {
     public func preloadAuxiliaryModels() async -> RAGPreloadOutcome {
         var loaded: [String] = []
         var failures: [String] = []
+        // wiki 模式只依赖 FTS5 词条索引（构建期用 LLM，检索期零模型依赖）：
+        // 不预载 embedding / reranker，避免无关模型白占内存。
+        if config.isWikiMode {
+            return RAGPreloadOutcome(loaded: [], failures: [])
+        }
         // 检索阅读模式与普通 embedding / reranker 完全解耦：只预加载 ColBERT，
         // 不把无关模型拉进内存（也不会因它们缺失而报错）。
         if let colbert = colbertService() {
@@ -2216,8 +2411,8 @@ public final class RAGEngine {
             return stats
         }
         let colbertMode = config.colbertReaderEnabled
-        // 决策判定模式只用 FTS，不需要 embedding；向量模式必须有 embedding。
-        if !colbertMode && !config.isDecisionMode {
+        // 决策判定 / wiki 模式只用 FTS / 词条索引，不需要 embedding；向量模式必须有。
+        if !colbertMode && !config.isDecisionMode && !config.isWikiMode {
             guard embedding != nil else {
                 stats.errors.append("embedding 模型不可用")
                 return stats
@@ -2254,9 +2449,10 @@ public final class RAGEngine {
         // 检索阅读模式旁路普通向量库；该库仅用于文档元数据/大纲，打开失败
         // （embedding 模型缺失/未就绪）不阻塞 ColBERT 同步与检索。
         let store: VectorStore?
-        if colbertMode || config.isDecisionMode {
-            // 检索阅读 / 决策判定模式用「仅元数据」store：不依赖 embedding 是否就绪。
-            // 极速的向量检索由 ColBERT 库承担；决策只用 FTS。两者都只需 chunks+FTS。
+        if colbertMode || config.isDecisionMode || config.isWikiMode {
+            // 检索阅读 / 决策判定 / wiki 模式用「仅元数据」store：不依赖 embedding
+            // 是否就绪。极速的向量检索由 ColBERT 库承担；决策只用 FTS；wiki 走
+            // 词条索引。三者都只需 chunks+FTS。
             store = try? ensureMetadataStore()
             if store == nil {
                 logFn("RAG: 文档元数据库未打开；检索不受影响，但目录/摘要可能不可用")
@@ -2425,8 +2621,9 @@ public final class RAGEngine {
         //    embedding 由共享调度器串行进入模型，并按吞吐/内存自动调整子批。
         //    检索阅读模式完全旁路该调度器（nil），不依赖 embedding 模型。
         let scheduler: AdaptiveEmbeddingScheduler?
-        if colbertMode || config.isDecisionMode {
-            // 两种模式都不做 embedding（极速用 ColBERT 编码，决策只用 FTS）。
+        if colbertMode || config.isDecisionMode || config.isWikiMode {
+            // 三种模式都不做 embedding（极速用 ColBERT 编码，决策只用 FTS，
+            // wiki 走词条索引）。
             scheduler = nil
         } else if let baseEmbedding = embedding {
             scheduler = AdaptiveEmbeddingScheduler(
@@ -2607,9 +2804,9 @@ public final class RAGEngine {
         manifestStore.compact()
         // 新切片/去重完成后：去重改变了 chunk 标识，只能重建；纯新增则增量更新图谱。
         // 增量抽取转到后台，同步立即返回，不再等图谱抽完。
-        // 极速/决策模式都不参与知识图谱：极速没有普通切片；决策只用 FTS、
-        // 设计上不依赖 embedding，而 KG 的实体向量化强依赖 embedding。
-        if colbertMode || config.isDecisionMode {
+        // 极速/决策/wiki 模式都不参与知识图谱：极速没有普通切片；决策只用 FTS、
+        // 设计上不依赖 embedding；wiki 自建词条索引，不消费图谱。
+        if colbertMode || config.isDecisionMode || config.isWikiMode {
             // no-op
         } else if stats.deduplicated > 0 {
             invalidateKnowledgeGraph(reason: "切片去重改变了 chunk 标识")
@@ -3079,11 +3276,11 @@ public final class RAGEngine {
             }
 
             // 非检索阅读模式：向量库必须可用；embedding 调度器仅在向量模式必需
-            // （决策判定模式只用 FTS，scheduler 为 nil 是合法的）。
+            // （决策判定 / wiki 模式不做 embedding，scheduler 为 nil 是合法的）。
             guard let store else {
                 throw AgentError.storage("向量库不可用")
             }
-            if !config.isDecisionMode && embedding == nil {
+            if !config.isDecisionMode && !config.isWikiMode && embedding == nil {
                 throw AgentError.storage("embedding 模型不可用")
             }
 
@@ -3124,7 +3321,8 @@ public final class RAGEngine {
             // 「已回填向量 + 全部 FTS」混合，未回填切片仍可被关键词命中。
             let writeStarted = Date()
             _ = try store.addTextsOnly(chunks: chunks,
-                                        enqueuePending: !config.isDecisionMode)
+                                        enqueuePending: !config.isDecisionMode
+                                            && !config.isWikiMode)
             let writeSeconds = Date().timeIntervalSince(writeStarted)
             let embedSeconds = 0.0
             if isCancelled() || Task.isCancelled { throw AgentError.cancelled }
@@ -3949,6 +4147,18 @@ public final class RAGEngine {
                                  heading: citation.heading, score: citation.score)
             }
         }
+        // wiki 模式：词条索引检索命中后回读 markdown 原文，映射为 SearchHit。
+        if config.isWikiMode {
+            let outcome = try await searchWithCitations(query: query, topK: topK,
+                                                        source: source, timeout: timeout)
+            return outcome.citations.prefix(topK).map { citation in
+                // id 即 wiki 词条的 file_path（相对路径），用确定性哈希当 rowID；
+                // chunkIndex 固定 0——词条整页无切片概念。
+                SearchHit(rowID: Self.stableRowID(citation.id), text: citation.text,
+                          source: citation.source, chunkIndex: 0,
+                          heading: citation.heading, score: citation.score)
+            }
+        }
         let limit = resolvedTimeout(timeout)
         // 端到端总预算：单段各有超时（embedding 20s、查询 5s、rerank 5s），
         // 但串起来最坏 ~150s，rag_query_timeout 根本约束不到。给整段一个
@@ -4408,6 +4618,13 @@ public final class RAGEngine {
                 + "；阶段: \(stages.isEmpty ? "无" : stages)"
                 + "；branch=\(branch), citations=\(citationCount), "
                 + "strategy=\(config.ragRetrievalStrategy.rawValue)")
+        }
+        // wiki 模式：知识 Wiki 词条索引检索（FTS5 BM25 加权 + 原文回读）。
+        if config.isWikiMode {
+            branch = "wiki"
+            let outcome = try await wikiSearch(query: query, topK: topK, source: source)
+            citationCount = outcome.citations.count
+            return outcome
         }
         // 决策判定模式：BM25 粗筛 + 字符级核心句 + 决策模型判定 TopN。
         if config.isDecisionMode {
@@ -5542,6 +5759,35 @@ public final class RAGEngine {
     public func status(sourceLimit: Int = 256,
                        maxAge: TimeInterval = 600,
                        timeout: Double? = nil) -> [String: JSONValue] {
+        // wiki 模式：普通向量库不参与，切片/来源从元数据库读取；另报词条数。
+        if config.isWikiMode {
+            let docResult = listDocuments(limit: sourceLimit > 0 ? sourceLimit : 1000)
+            let manifest = manifestStore.load()
+            let entries = manifest.filter { ($0.value.duplicateOf ?? "").isEmpty }
+            let sourceCount = docResult.total > 0 ? docResult.total : entries.count
+            let snapshot: [String: JSONValue] = [
+                "knowledge_base": .string(knowledgeBase),
+                "rag_dir": .string(ragDir),
+                "chunks_stored": .int(docResult.total),
+                "source_count": .int(sourceCount),
+                "sources": .array(docResult.names.map { .string($0) }),
+                "vector_backend": .string("wiki-bm25"),
+                "rag_mode": .string("wiki"),
+                "wiki_pages": .int(wikiPageCount()),
+                "ann_index": .string(""),
+                "ann_usable": .bool(false),
+                "ann_needs_rebuild": .bool(false),
+                "ann_bypassed": .bool(true),
+                "binary_coarse": .string("off"),
+                "vector_rebuild_required": .bool(false),
+                "rebuild_reason": .null,
+            ]
+            statusLock.lock()
+            statusSnapshot = snapshot
+            statusSnapshotTime = Date().timeIntervalSince1970
+            statusLock.unlock()
+            return snapshot
+        }
         // 检索阅读模式：普通向量库不参与，单独从 colbert.db 取切片数/来源数，
         // 否则 withStoreBounded 会尝试打开不存在的 index.sqlite 并返回 error 快照，
         // 状态栏误报「向量库不可用」、切片数恒为 0。

@@ -162,6 +162,42 @@ final class CheckerWriterTests: XCTestCase {
             XCTFail("错误类型不符：\(error)")
         }
     }
+
+    func testWriteExtractsSpecTagWithDesignBraces() async throws {
+        let raw = """
+        <design>
+        说明里的示例 {"assertions": []} 不应进入规格。
+        </design>
+        <spec>
+        {"assertions":[{"name":"a1","kind":"artifact_exists","params":{"path":"out.txt"}}]}
+        </spec>
+        """
+        let writer = CheckerWriter(session: RoleSession(role: .checkerWriter,
+                                                        llm: FakeLLM(responses: [raw]),
+                                                        temperature: 0.2))
+        let result = try await writer.write(spec: spec)
+        XCTAssertEqual(result.assertions.map(\.name), ["a1"])
+    }
+
+    func testWriteUnparseableLogsRawExcerpt() async {
+        let box = LogBox()
+        AgentLog.sink = { box.append($0) }
+        defer { AgentLog.sink = nil }
+        let llm = FakeLLM(responses: ["异常输出标记XYZ 没有 JSON"])
+        let writer = CheckerWriter(session: RoleSession(role: .checkerWriter,
+                                                        llm: llm, temperature: 0.2))
+        _ = try? await writer.write(spec: spec)
+        XCTAssertTrue(box.lines.contains { $0.contains("异常输出标记XYZ") },
+                      "解析失败应留下原始输出摘要便于定位")
+    }
+}
+
+private final class LogBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private(set) var lines: [String] = []
+    func append(_ line: String) {
+        lock.lock(); lines.append(line); lock.unlock()
+    }
 }
 
 // MARK: - 声明式检查器解释执行

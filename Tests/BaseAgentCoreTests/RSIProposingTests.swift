@@ -54,6 +54,26 @@ final class RSISessionTests: XCTestCase {
         }
     }
 
+    /// 检查器输出先写 <design> 再写 <spec>；说明段里的花括号不能污染规格 JSON。
+    func testSpecTaggedJSONExtractionIgnoresDesignBraces() throws {
+        let raw = """
+        <design>
+        示例结构 {"assertions": []} 只是说明，不是规格。
+        </design>
+        <spec>
+        {"assertions":[{"name":"a1","kind":"artifact_exists","params":{"path":"out.txt"}}]}
+        </spec>
+        """
+        let data = try XCTUnwrap(SessionOutput.jsonObjectData(from: raw, tagged: "spec"))
+        let spec = try JSONDecoder().decode(CheckerSpec.self, from: data)
+        XCTAssertEqual(spec.assertions.map(\.name), ["a1"])
+    }
+
+    func testSpecTaggedJSONExtractionFallsBackWithoutTags() throws {
+        let raw = "纯文本说明\n{\"assertions\":[]}\n结尾"
+        XCTAssertNotNil(SessionOutput.jsonObjectData(from: raw, tagged: "spec"))
+    }
+
     func testProposerTemplateDimensionPreReplaced() async throws {
         // DIMENSION 必须由提案者在进入会话前替换，否则严格模板报错。
         let template = RolePrompts.proposerBase
@@ -65,6 +85,7 @@ final class RSISessionTests: XCTestCase {
         let context = ContextBundle(items: [
             "evidence_bundle": "{}", "editable_surface": "-", "K": "2",
             "passing_behaviors": "（空）", "edit_history": "（空）",
+            "visible_probe_ids": "（无）",
         ])
         let raw = try await session.run(template: template, context: context)
         XCTAssertTrue(SessionOutput.isKeepBase(raw))
@@ -361,6 +382,23 @@ final class HarnessProposerTests: XCTestCase {
         XCTAssertTrue(invLLM.lastUser.contains("相关历史经验"), "命中应进入提案者提示词")
         XCTAssertTrue(invLLM.lastUser.contains("跳过产物校验"))
         XCTAssertFalse(invLLM.lastUser.contains("acceptance_thresholds"))
+    }
+
+    /// 提案者必须看到可见探针 ID，否则 predicted_fixes 会退化成中文动作描述。
+    func testVisibleProbeIDsInjected() async throws {
+        let invLLM = FakeLLM(responses: ["KEEP_BASE"])
+        let domLLM = FakeLLM(responses: ["KEEP_BASE"])
+        let proposer = HarnessProposer(
+            invSession: RoleSession(role: .proposer, llm: invLLM, temperature: 0.7),
+            domSession: RoleSession(role: .proposer, llm: domLLM, temperature: 0.7))
+        _ = try await proposer.propose(bundle: makeBundle(), surface: .phaseOne,
+                                       history: EditHistory(), k: 2,
+                                       visibleProbeIDs: ["p-1", "fp-a4"])
+        XCTAssertTrue(invLLM.lastUser.contains("p-1, fp-a4"),
+                      "可见探针清单应进入提案者提示词")
+        XCTAssertTrue(invLLM.lastUser.contains("只能从上文"),
+                      "模板应带 manifest 预测约束")
+        XCTAssertFalse(invLLM.lastUser.contains("held_out_probes"))
     }
 
     func testKeepBaseReturnsEmpty() async throws {

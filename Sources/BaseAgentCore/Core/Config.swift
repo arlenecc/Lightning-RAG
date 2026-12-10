@@ -588,6 +588,9 @@ public struct AgentConfig: Sendable {
     public var isColbertMode: Bool { ragMode == "colbert" }
     /// 当前是否启用决策判定模式。
     public var isDecisionMode: Bool { ragMode == "decision" }
+    /// 当前是否启用 wiki 模式：检索走知识 Wiki 的 FTS5 词条索引，
+    /// embedding/reranker/ColBERT 全部不参与。
+    public var isWikiMode: Bool { ragMode == "wiki" }
 
     // SQLite + sqlite-vec 存储
     /// 预留（当前固定 sqlite）：migrate() 会把非 "sqlite" 的配置强制归一，
@@ -1242,9 +1245,9 @@ public struct AgentConfig: Sendable {
         if let def = knowledgeZones.first(where: { $0.isDefault }) {
             knowledgeBase = def.source
         }
-        // RAG 模式三选一：旧配置只有 colbert_reader_enabled，迁移到 ragMode。
+        // RAG 模式四选一：旧配置只有 colbert_reader_enabled，迁移到 ragMode。
         // 新配置若显式给了合法 rag_mode 则以它为准；否则按旧布尔字段推导。
-        let validModes: Set<String> = ["vector", "colbert", "decision"]
+        let validModes: Set<String> = ["vector", "colbert", "decision", "wiki"]
         if !validModes.contains(ragMode) {
             ragMode = colbertReaderEnabled ? "colbert" : "vector"
         }

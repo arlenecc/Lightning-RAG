@@ -1105,6 +1105,77 @@ public final class Agent: @unchecked Sendable {
         }()
         let effectiveSource: String? = targetedZoneID == nil ? source : nil
         let searchZones = targetedZoneID.map { id in zones.filter { $0.id == id } } ?? zones
+        // wiki 模式：逐分区查各自的词条索引（FTS bm25 很轻，无需选库探查），
+        // 跨库按分数合并，top-1 全文进上下文、其余给索引摘要。
+        if config.isWikiMode {
+            let wikiStarted = Date()
+            let results = await withTaskGroup(
+                of: (String, String, RAGRetrievalOutcome)?.self) { group in
+                for zone in searchZones {
+                    guard let engine = zoneEngines[zone.id] else { continue }
+                    group.addTask {
+                        do {
+                            let outcome = try await engine.searchWithCitations(
+                                query: query, topK: topK, source: effectiveSource)
+                            return (zone.id, zone.name, outcome)
+                        } catch {
+                            AgentLog.warning("[multi-zone] 分区 \(zone.name) wiki 检索失败："
+                                + error.localizedDescription)
+                            return nil
+                        }
+                    }
+                }
+                var collected: [(String, String, RAGRetrievalOutcome)] = []
+                for await r in group { if let r { collected.append(r) } }
+                return collected
+            }
+            // 展平引用（id 加 zoneID 前缀防跨库同名词条冲突），按分数降序取 topK。
+            var flat: [(zoneID: String, zoneName: String, citation: RAGCitation)] = []
+            for (zoneID, zoneName, outcome) in results {
+                for c in outcome.citations {
+                    flat.append((zoneID: zoneID, zoneName: zoneName, citation: c))
+                }
+            }
+            flat.sort { $0.citation.score > $1.citation.score }
+            let picked = Array(flat.prefix(max(1, topK)))
+            guard !picked.isEmpty else {
+                // 全部零命中：透传首个分区的提示文案（含未构建指引）。
+                let hint = results.first?.2.context ?? "（wiki 检索无命中）"
+                return RAGRetrievalOutcome(context: hint, citations: [])
+            }
+            var citations: [RAGCitation] = []
+            var contextSections: [String] = []
+            for (i, item) in picked.enumerated() {
+                let c = item.citation
+                citations.append(RAGCitation(
+                    id: "\(item.zoneID)|\(c.id)", rank: i + 1,
+                    source: c.source, heading: c.heading, text: c.text,
+                    score: c.score, isPrimary: i == 0))
+                if i == 0 {
+                    contextSections.append("""
+                    【wiki 词条 #1】\(c.source)（\(c.heading)｜分区：\(item.zoneName)）
+                    \(c.text)
+                    """)
+                } else {
+                    // 摘要用 parse 提取的 description/正文，避免把 frontmatter
+                    // YAML 原文（--- name: …）当成描述喂给模型。
+                    let record = WikiPageParser.parse(markdown: c.text, filePath: c.id)
+                    let summary = record.description.isEmpty
+                        ? String(record.body.prefix(160)) : record.description
+                    contextSections.append("""
+                    【wiki 词条 #\(i + 1)】\(c.source)（\(c.heading)｜分区：\(item.zoneName)）
+                    描述：\(summary)
+                    """)
+                }
+            }
+            AgentLog.info("[multi-zone] wiki 联合检索：\(results.count) 分区命中 "
+                + "\(picked.count) 条，总耗时 \(Int(Date().timeIntervalSince(wikiStarted) * 1000))ms")
+            return RAGRetrievalOutcome(
+                context: contextSections.joined(separator: "\n\n---\n\n"),
+                citations: citations,
+                maxScore: 1.0,
+                relevanceConfirmed: true)
+        }
         let started = Date()
         // 前置选库：轻量 FTS 探查，零命中的无关库直接跳过（用户显式定向时不过滤）。
         // 若全部零命中则保守查全部，避免分词差异导致漏检。

@@ -32,8 +32,22 @@ let ragUsageNote = """
 执行命令用 `file_tools`/`shell_run`/`code_run`，均照常可用。
 """
 
-func ragToolOK(_ text: String, metrics: [String: Double] = [:]) -> ToolResult {
-    .init(success: true, output: text + ragUsageNote, metrics: metrics)
+/// wiki 模式专属说明：词条原文真实存在于 wiki 目录（与向量模式的
+/// 「磁盘上不存在 .md」规则相反），非主词条可按正文路径用 file_tools 读取。
+let wikiUsageNote = """
+
+---
+【知识库读取规则（wiki 模式）】以上即本次检索结果：wiki 词条 #1 已给全文，请直接
+据此作答；其余词条只给了「标题 / 描述 / 正文路径」索引，其 markdown 原文存放在
+知识库的 wiki 目录下，正文路径就是真实存在的词条文件，需要更多细节时用
+`file_tools` 按正文路径读取全文后再总结。也可以换措辞再次
+`rag_tools(op="search")` 检索其它词条。本规则不限制其它工具：访问外部网站用
+`web_scan`，执行命令用 `shell_run`/`code_run`，均照常可用。
+"""
+
+func ragToolOK(_ text: String, metrics: [String: Double] = [:],
+               note: String = ragUsageNote) -> ToolResult {
+    .init(success: true, output: text + note, metrics: metrics)
 }
 
 // MARK: - rag_search
@@ -108,7 +122,9 @@ public final class RagSearchTool: AgentTool {
                 ? ["rag_relevance_confirmed": confirmed]
                 : ["rag_max_score": exportedMaxScore,
                    "rag_relevance_confirmed": confirmed]
-            return ragToolOK(outcome.context, metrics: metrics)
+            // wiki 模式词条原文真实存在磁盘上，读取规则与向量模式相反。
+            return ragToolOK(outcome.context, metrics: metrics,
+                             note: engine.config.isWikiMode ? wikiUsageNote : ragUsageNote)
         } catch {
             return .fail("知识库检索失败: \(error.localizedDescription)",
                          kind: ToolSupport.errorKind(for: error))
@@ -389,6 +405,10 @@ public final class RagStatusTool: AgentTool {
         lines.append("  知识库目录: \(knowledgeBase.isEmpty ? "（未设置）" : knowledgeBase)")
         lines.append("  RAG 目录: \(ragDir)")
         lines.append("  已存储切片数: \(chunks)")
+        // wiki 模式专属：词条索引规模（其它模式无此键，不展示）。
+        if let wikiPages = status["wiki_pages"]?.intValue {
+            lines.append("  知识 Wiki 词条数: \(wikiPages)")
+        }
         if !backend.isEmpty { lines.append("  向量后端: \(backend)") }
         if !elementType.isEmpty {
             lines.append("  向量元素类型: \(elementType)"
