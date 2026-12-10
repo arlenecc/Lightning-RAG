@@ -3294,13 +3294,18 @@ final class AppViewModel: ObservableObject {
                 }
                 return
             }
-            // 主模型兜底提示：手动构建弹窗提醒一次；Dreaming 静默记日志（无人值守不弹窗）。
+            // 主模型兜底提示：手动构建弹窗提醒一次；Dreaming 静默记日志（无人值守）。
+            // 该闭包由引擎在构建协程（后台线程）回调，任何 @Published 写都必须
+            // 显式 hop 回主线程，否则 objectWillChange 与 SwiftUI syncMain 互等死锁。
             await MainActor.run { [weak self] in
                 self?.agent?.ragEngine.onMainModelFallback = { [weak self] in
-                    if dreaming {
-                        self?.appendLog("[wiki] Dreaming：辅助模型不可用，本次用主模型 isolated 兜底")
-                    } else {
-                        Task { @MainActor [weak self] in self?.showWikiMainFallbackNotice() }
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        if dreaming {
+                            self.appendLog("[wiki] Dreaming：辅助模型不可用，本次用主模型 isolated 兜底")
+                        } else {
+                            self.showWikiMainFallbackNotice()
+                        }
                     }
                 }
             }
