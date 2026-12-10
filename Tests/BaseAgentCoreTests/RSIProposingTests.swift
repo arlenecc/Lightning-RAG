@@ -44,6 +44,29 @@ final class RSISessionTests: XCTestCase {
         XCTAssertEqual(llm.lastTemperature, 0.3, accuracy: 1e-9)
     }
 
+    /// 空输出重试：本地模型偶发「立即 EOS」会让整轮角色产物归零
+    /// （实测一个周期内 12 次检查器调用有 3 次返回空串），必须重试一次。
+    func testEmptyOutputRetriedOnce() async throws {
+        let llm = FakeLLM(responses: ["", "[]"])
+        let session = RoleSession(role: .miner, llm: llm, temperature: 0.3)
+        let context = ContextBundle(items: ["failed_trajectories": "[]",
+                                            "passing_trajectories": "[]"])
+        let raw = try await session.run(template: RolePrompts.miner, context: context)
+        XCTAssertEqual(raw, "[]")
+        XCTAssertEqual(llm.callCount, 2, "空输出应重试一次")
+    }
+
+    /// 连续为空时只重试一次（不无限烧预算），返回空串交由调用方处理。
+    func testEmptyOutputRetriesAtMostOnce() async throws {
+        let llm = FakeLLM(responses: ["", ""])
+        let session = RoleSession(role: .miner, llm: llm, temperature: 0.3)
+        let context = ContextBundle(items: ["failed_trajectories": "[]",
+                                            "passing_trajectories": "[]"])
+        let raw = try await session.run(template: RolePrompts.miner, context: context)
+        XCTAssertTrue(raw.isEmpty)
+        XCTAssertEqual(llm.callCount, RoleSession.maxAttempts)
+    }
+
     func testStrictTemplateUnresolvedPlaceholderThrows() {
         XCTAssertThrowsError(
             try StrictTemplate.render("前 {{a}} 后 {{missing}}", with: ["a": "1"])) { error in
@@ -85,7 +108,7 @@ final class RSISessionTests: XCTestCase {
         let context = ContextBundle(items: [
             "evidence_bundle": "{}", "editable_surface": "-", "K": "2",
             "passing_behaviors": "（空）", "edit_history": "（空）",
-            "visible_probe_ids": "（无）",
+            "visible_probe_ids": "（无）", "forbidden_literals": "（无）",
         ])
         let raw = try await session.run(template: template, context: context)
         XCTAssertTrue(SessionOutput.isKeepBase(raw))
@@ -267,15 +290,33 @@ final class ManifestValidatorTests: XCTestCase {
                      predictedRegressions: ["p1"]),
             registry: registry)
         XCTAssertTrue(result.ok)
+        XCTAssertTrue(result.dropped.isEmpty)
+        XCTAssertEqual(result.normalized?.predictedFixes, ["p1"])
     }
 
-    func testUnknownProbeRejected() throws {
+    /// 无法定位的预测条目剔除并留痕，不整份否决提案：
+    /// 9 轮实测里全部提案都因这一条格式瑕疵被枪毙，评测阶段一次都没跑过。
+    func testUnknownProbeDroppedNotRejected() throws {
         let registry = try makeRegistry()
         let result = try ManifestValidator.validate(
             Manifest(failurePattern: "缺产物", predictedFixes: ["p99"]),
             registry: registry)
-        XCTAssertFalse(result.ok)
-        XCTAssertTrue(result.reason.contains("p99"))
+        XCTAssertTrue(result.ok, "无法定位的预测只剔除，不否决提案")
+        XCTAssertTrue(result.dropped.contains { $0.contains("p99") })
+        XCTAssertEqual(result.normalized?.predictedFixes, [])
+    }
+
+    /// 带说明文字的预测条目抽出其中的已注册探针 id。
+    func testAnnotatedPredictionResolvesToRegisteredID() throws {
+        let registry = try makeRegistry()
+        let result = try ManifestValidator.validate(
+            Manifest(failurePattern: "缺产物",
+                     predictedFixes: ["p1: 修改检查逻辑允许缺失时继续", "添加目录存在检查"],
+                     predictedRegressions: []),
+            registry: registry)
+        XCTAssertTrue(result.ok)
+        XCTAssertEqual(result.normalized?.predictedFixes, ["p1"])
+        XCTAssertEqual(result.dropped.count, 1, "纯中文动作描述无法定位，应被剔除")
     }
 
     func testHoldoutProbeRejected() throws {
@@ -292,6 +333,65 @@ final class ManifestValidatorTests: XCTestCase {
         let result = try ManifestValidator.validate(
             Manifest(failurePattern: "  "), registry: registry)
         XCTAssertFalse(result.ok)
+    }
+}
+
+// MARK: - 泛化守卫
+
+final class GeneralizationGuardTests: XCTestCase {
+
+    private func probe(_ id: String, artifacts: [String],
+                       fixtures: [String: String] = [:]) -> FixedProbe {
+        FixedProbe(
+            spec: ProbeSpec(probeId: id, tier: .targeted, domain: "办公",
+                            taskSpec: "任务", successCriteria: ["c"],
+                            expectedArtifacts: artifacts),
+            fixtureFiles: fixtures,
+            checker: { ctx in ProbeCheck().bind(ctx).artifactExists("x").result() })
+    }
+
+    private func proposal(content: String, path: String = "scripts/ensure.py")
+        -> Proposal {
+        Proposal(proposalId: "ep-1", scope: .INV, targetSignature: "sig-1",
+                 edits: [HarnessEdit(component: .c7Scripts, filePath: path,
+                                     op: .create, diff: "d", content: content)],
+                 manifest: Manifest(failurePattern: "f"),
+                 traceCitations: [TraceMoment(probeId: "fp-a4", step: 1,
+                                              description: "d")])
+    }
+
+    func testLiteralsCoverProbeIdsArtifactsAndFixtures() {
+        let literals = GeneralizationGuard.literals(
+            probes: [probe("fp-a4", artifacts: ["summary.md"],
+                           fixtures: ["input.txt": "x"])])
+        XCTAssertTrue(literals.contains("fp-a4"))
+        XCTAssertTrue(literals.contains("summary.md"))
+        XCTAssertTrue(literals.contains("input.txt"))
+    }
+
+    /// 硬编码探针产物的脚本必须被拒（合并后会逐字进入真实用户会话的系统提示）。
+    func testProbeSpecificLiteralRejected() {
+        let forbidden = GeneralizationGuard.literals(
+            probes: [probe("fp-a4", artifacts: ["summary.md"])])
+        let reason = GeneralizationGuard.violation(
+            of: proposal(content: "open('summary.md', 'w')"), forbidden: forbidden)
+        XCTAssertNotNil(reason)
+        XCTAssertTrue(reason!.contains("summary.md"))
+    }
+
+    /// 面向机制的通用编辑放行。
+    func testMechanismLevelEditPasses() {
+        let forbidden = GeneralizationGuard.literals(
+            probes: [probe("fp-a4", artifacts: ["summary.md"])])
+        XCTAssertNil(GeneralizationGuard.violation(
+            of: proposal(content: "收尾前重新打开并校验每个交付物。"),
+            forbidden: forbidden))
+    }
+
+    /// 整词匹配：不因后缀重合误判（discount.txt 不应命中 count.txt）。
+    func testTokenBoundaryAvoidsFalsePositive() {
+        XCTAssertFalse(GeneralizationGuard.containsToken("count.txt", in: "discount.txt"))
+        XCTAssertTrue(GeneralizationGuard.containsToken("count.txt", in: "写入 count.txt 交付"))
     }
 }
 

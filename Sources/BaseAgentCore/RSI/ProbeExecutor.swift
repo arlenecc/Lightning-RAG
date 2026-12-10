@@ -24,6 +24,19 @@ public protocol HeadlessAgentRunner: Sendable {
              budget: ProbeBudget) async throws -> HeadlessResult
 }
 
+extension HeadlessAgentRunner {
+    /// 带交付物契约的入口：探针任务文本常说「放入交付目录」，而检查器与
+    /// ProbeExecutor 的交付物收集都只认「工作区根目录下的相对路径」。
+    /// 契约不写清楚，agent 自建 deliveries/ 子目录就会被判失败 —— 9 轮实测里
+    /// fp-a4 的失败签名（"目录/文件持久化失败"）正是这种伪失败，提案者据此
+    /// 产出硬编码 summary.md 的脚本。默认实现退回旧签名，真实运行器覆写以注入契约。
+    public func run(taskSpec: String, expectedArtifacts: [String], workspace: URL,
+                    harnessVersion: String, budget: ProbeBudget) async throws -> HeadlessResult {
+        try await run(taskSpec: taskSpec, workspace: workspace,
+                      harnessVersion: harnessVersion, budget: budget)
+    }
+}
+
 /// 测试/预览用脚本化运行器：按预设工具调用序列「演出」一次执行。
 public struct ScriptedAgentRunner: HeadlessAgentRunner {
     public var script: [ToolCallRecord]
@@ -86,6 +99,7 @@ public final class ProbeExecutor: Sendable {
             RSIRunContext(kind: .probe, probeId: spec.probeId,
                           harnessVersion: harnessVersion, rep: rep)) {
             try await runner.run(taskSpec: spec.taskSpec,
+                                 expectedArtifacts: spec.expectedArtifacts,
                                  workspace: workspace,
                                  harnessVersion: harnessVersion,
                                  budget: spec.budget)

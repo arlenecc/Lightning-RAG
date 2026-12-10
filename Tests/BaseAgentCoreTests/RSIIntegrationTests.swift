@@ -401,3 +401,31 @@ final class RSIIntegrationTests: XCTestCase {
         XCTAssertTrue(result.toolCalls.isEmpty)
     }
 }
+
+// MARK: - 交付物契约注入
+
+final class RealLoopRunnerTaskTextTests: XCTestCase {
+
+    /// 探针任务文本里的「交付目录」必须被契约补齐：检查器与交付物收集只认
+    /// 工作区根目录下的相对路径，契约缺失会把环境歧义变成伪失败。
+    func testTaskTextAppendsDeliveryContract() {
+        let text = RealLoopRunner.taskText(
+            taskSpec: "读取 input.txt，产出两份交付物：summary.md 与 details.md。",
+            expectedArtifacts: ["summary.md", "details.md"])
+        XCTAssertTrue(text.contains("读取 input.txt"))
+        XCTAssertTrue(text.contains("<delivery_contract>"))
+        XCTAssertTrue(text.contains("- summary.md"))
+        XCTAssertTrue(text.contains("- details.md"))
+        XCTAssertTrue(text.contains("工作区根目录"))
+    }
+
+    /// 无产物声明时逐字返回任务规格（不注入空契约块）。
+    func testTaskTextWithoutArtifactsIsVerbatim() {
+        let spec = "回答一个问题。"
+        XCTAssertEqual(RealLoopRunner.taskText(taskSpec: spec, expectedArtifacts: []),
+                       spec)
+        XCTAssertEqual(RealLoopRunner.taskText(taskSpec: spec,
+                                               expectedArtifacts: ["  "]),
+                       spec)
+    }
+}

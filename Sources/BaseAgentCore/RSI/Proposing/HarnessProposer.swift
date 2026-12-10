@@ -24,7 +24,8 @@ public final class HarnessProposer: Sendable {
     public func propose(bundle: EvidenceBundle, surface: EditableSurface,
                         history: EditHistory, k: Int,
                         libraryHits: [ExperienceEntry] = [],
-                        visibleProbeIDs: [String] = []) async throws -> [Proposal] {
+                        visibleProbeIDs: [String] = [],
+                        forbiddenLiterals: [String] = []) async throws -> [Proposal] {
         guard !bundle.signatures.isEmpty, k > 0 else { return [] }
         let invK = (k + 1) / 2
         let domK = k / 2
@@ -32,11 +33,13 @@ public final class HarnessProposer: Sendable {
         kept += try await runDimension(.INV, k: invK, bundle: bundle,
                                        surface: surface, history: history,
                                        libraryHits: libraryHits,
-                                       visibleProbeIDs: visibleProbeIDs)
+                                       visibleProbeIDs: visibleProbeIDs,
+                                       forbiddenLiterals: forbiddenLiterals)
         kept += try await runDimension(.DOM, k: domK, bundle: bundle,
                                        surface: surface, history: history,
                                        libraryHits: libraryHits,
-                                       visibleProbeIDs: visibleProbeIDs)
+                                       visibleProbeIDs: visibleProbeIDs,
+                                       forbiddenLiterals: forbiddenLiterals)
         // 同编辑集合的重复提案只留第一个。
         var seen: Set<String> = []
         return kept.filter { seen.insert($0.editKey).inserted }
@@ -47,7 +50,8 @@ public final class HarnessProposer: Sendable {
     private func runDimension(_ scope: Scope, k: Int, bundle: EvidenceBundle,
                               surface: EditableSurface, history: EditHistory,
                               libraryHits: [ExperienceEntry],
-                              visibleProbeIDs: [String]) async throws -> [Proposal] {
+                              visibleProbeIDs: [String],
+                              forbiddenLiterals: [String]) async throws -> [Proposal] {
         guard k > 0 else { return [] }
         let session = scope == .INV ? invSession : domSession
         var template = RolePrompts.proposerBase
@@ -69,6 +73,10 @@ public final class HarnessProposer: Sendable {
             // 提案者只能引用活跃且非 held-out 的探针；由编排层从 ProbeRegistry.visible() 注入。
             "visible_probe_ids": visibleProbeIDs.isEmpty
                 ? "（无）" : visibleProbeIDs.joined(separator: ", "),
+            // 泛化自检清单：只给可见探针的字面量（held-out 探针的产物名不外泄，
+            // 那些由 GeneralizationGuard 在确定性门里兜底拒绝）。
+            "forbidden_literals": forbiddenLiterals.isEmpty
+                ? "（无）" : forbiddenLiterals.joined(separator: "、"),
         ]
         if !libraryHits.isEmpty {
             items["library_hits"] = Self.formatLibraryHits(libraryHits)

@@ -101,6 +101,29 @@ final class CrashingRunner: HeadlessAgentRunner {
     }
 }
 
+/// 指定任务文本的探针以 cancelled 收场（模拟执行期间被用户交互抢占），
+/// 其余探针正常完成并写出交付物。
+final class CancellingRunner: HeadlessAgentRunner {
+    let cancelledTaskSpec: String
+
+    init(cancelledTaskSpec: String) {
+        self.cancelledTaskSpec = cancelledTaskSpec
+    }
+
+    func run(taskSpec: String, workspace: URL, harnessVersion: String,
+             budget: ProbeBudget) async throws -> HeadlessResult {
+        if taskSpec.contains(cancelledTaskSpec) {
+            return HeadlessResult(toolCalls: [],
+                                  terminalState: TerminalState(steps: 0, elapsedSec: 0.1,
+                                                               exit: "cancelled"))
+        }
+        try? "ok".data(using: .utf8)?.write(to: workspace.appendingPathComponent("out.txt"))
+        return HeadlessResult(toolCalls: [],
+                              terminalState: TerminalState(steps: 1, elapsedSec: 0.1,
+                                                           exit: "completed"))
+    }
+}
+
 final class SPAROrchestratorTests: XCTestCase {
     private var root: URL!
     private var sandboxes: URL!
@@ -357,6 +380,58 @@ final class SPAROrchestratorTests: XCTestCase {
     }
 
     // MARK: ④ 预算闸门
+
+    /// 评测顺序：定向探针优先（held-in 改进信号），固定探针按周期轮转起点
+    /// （预算闸门截断时不再总是丢掉同一批尾部哨兵）。
+    func testEvalOrderPutsTargetedFirstAndRotatesFixed() {
+        let fixed = [probe("fp-1", holdout: true), probe("fp-2", holdout: true),
+                     probe("fp-3", holdout: true)]
+        let designed = [
+            FixedProbe(spec: ProbeSpec(probeId: "n-1", tier: .novel, domain: "办公",
+                                       taskSpec: "新颖", successCriteria: ["c"],
+                                       expectedArtifacts: ["out.txt"]),
+                       fixtureFiles: [:],
+                       checker: { ctx in ProbeCheck().bind(ctx).artifactExists("out.txt").result() }),
+            FixedProbe(spec: ProbeSpec(probeId: "p-t1", tier: .targeted, domain: "办公",
+                                       taskSpec: "定向", successCriteria: ["c"],
+                                       expectedArtifacts: ["out.txt"],
+                                       targetSignature: "sig-1"),
+                       fixtureFiles: [:],
+                       checker: { ctx in ProbeCheck().bind(ctx).artifactExists("out.txt").result() }),
+        ]
+        let order = SPAROrchestrator.evalOrder(fixed: fixed, designed: designed, cycle: 1)
+        XCTAssertEqual(order.map(\.spec.probeId),
+                       ["p-t1", "n-1", "fp-2", "fp-3", "fp-1"])
+        // 周期 0 不轮转。
+        XCTAssertEqual(SPAROrchestrator.evalOrder(fixed: fixed, designed: [],
+                                                  cycle: 0).map(\.spec.probeId),
+                       ["fp-1", "fp-2", "fp-3"])
+    }
+
+    /// 被抢占取消的轨迹不是 harness 失败证据：不进基线套件、不计入探针次数。
+    func testCancelledTrajectoriesExcludedFromSuite() async throws {
+        var cfg = SPARConfig.default
+        cfg.probes.targetedPerCycle = 0
+        cfg.probes.novelPerCycle = 0
+        cfg.proposals.reps = 1
+        let cancelledProbe = FixedProbe(
+            spec: ProbeSpec(probeId: "fp-cancel", tier: .fixed, domain: "办公",
+                            taskSpec: "取消任务", successCriteria: ["out.txt 存在"],
+                            expectedArtifacts: ["out.txt"], holdout: true),
+            fixtureFiles: [:],
+            checker: { ctx in ProbeCheck().bind(ctx).artifactExists("out.txt").result() })
+        let okProbe = probe("fp-ok", holdout: true)
+        let llm = RoleScriptedLLM { _ in "[]" }
+        let runner = CancellingRunner(cancelledTaskSpec: "取消任务")
+        let orch = orchestrator(config: cfg, llm: llm, runner: runner,
+                                fixed: [cancelledProbe, okProbe])
+        let outcome = try await orch.runCycle(5)
+
+        XCTAssertEqual(outcome.report.probesRun, 1, "取消轨迹不计入探针次数")
+        XCTAssertTrue(outcome.report.violations.contains { $0.contains("剔除被抢占取消的轨迹") },
+                      "必须有周期级留痕：\(outcome.report.violations)")
+        XCTAssertEqual(llm.callCount, 0, "取消轨迹不得进失败挖掘")
+    }
 
     func testBudgetGateStopsProbeLoop() async throws {
         var cfg = SPARConfig.default

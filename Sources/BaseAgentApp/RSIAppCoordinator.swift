@@ -304,6 +304,17 @@ final class RSIAppCoordinator {
                 + "签名 \(report.signaturesMined) 个，提案 \(report.proposals) 个，"
                 + "通过确定性门 \(report.passedValidity) 个，合并 \(report.accepted) 个"
                 + (report.interrupted ? "（被用户交互中断，已存检查点续跑）" : ""))
+            // 采纳路径必须可核对：验收通过 ≠ 已生效。
+            if report.accepted > 0 {
+                if report.hAfter != report.hBefore {
+                    log("[rsi] 已合并新 harness v\(report.hAfter)（原 v\(report.hBefore)）；"
+                        + "下次重建 Agent（重启/换模型/改配置）后对用户会话生效")
+                } else {
+                    log("[rsi] 有 \(report.accepted) 个提案通过验收，但未落库："
+                        + "canary stage \(spar.canaryStage)（\(Self.stageDescription(spar.canaryStage))）"
+                        + "禁止合并；把 rsi_canary_stage 调到 2 才能让改进真正生效")
+                }
+            }
             if !report.violations.isEmpty {
                 log("[rsi] 周期 \(cycle) 违规/告警：\(report.violations.joined(separator: "；"))")
             }

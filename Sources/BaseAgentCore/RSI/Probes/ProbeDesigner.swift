@@ -63,10 +63,20 @@ public final class ProbeDesigner: Sendable {
         guard let data = SessionOutput.jsonArrayData(from: raw) else {
             throw ProbeDesignError.unparseable
         }
+        // 逐元素宽松解码：整批解码是「一个元素字段缺失/类型不符 ⇒ 整批归零」。
+        // 实测 9 轮里有 3 轮（cycle 5/6/7）因单个坏元素导致整周期无新探针，
+        // 定向探针（复现已知弱点的唯一来源）从此缺席，提案只能靠固定探针的
+        // 失败硬猜。坏元素跳过即可，好元素照常落账。
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
-        guard let wire = try? decoder.decode([WireProbe].self, from: data) else {
-            throw ProbeDesignError.unparseable
+        let elements = (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]] ?? []
+        var wire: [WireProbe] = []
+        for element in elements {
+            guard let elementData = try? JSONSerialization.data(withJSONObject: element),
+                  let probe = try? decoder.decode(WireProbe.self, from: elementData) else {
+                continue
+            }
+            wire.append(probe)
         }
         return Self.validate(wire, signatures: signatures, existing: existing,
                              nTargeted: nT, nNovel: nN, budget: budget,

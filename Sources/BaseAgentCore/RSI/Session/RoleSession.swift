@@ -90,7 +90,8 @@ public struct IsolationPolicy: Sendable, Equatable {
         .proposer: IsolationPolicy(
             role: .proposer,
             visible: ["evidence_bundle", "editable_surface", "passing_behaviors",
-                      "edit_history", "library_hits", "K", "visible_probe_ids"],
+                      "edit_history", "library_hits", "K", "visible_probe_ids",
+                      "forbidden_literals"],
             forbidden: ["acceptance_thresholds", "held_out_probes",
                         "checker_source", "eval_reports", "scores"]),
         .reflector: IsolationPolicy(
@@ -199,6 +200,9 @@ public final class RoleSession: Sendable {
         self.temperature = temperature
     }
 
+    /// 单次角色会话的最大尝试次数（空输出重试一次）。
+    static let maxAttempts = 2
+
     /// 1) policy 过滤 context（越权即抛 IsolationViolation）
     /// 2) 严格渲染模板  3) 调 llm  4) 返回原文。
     /// 输出解析与校验由各调用方（miner/proposer）用各自 Wire DTO 完成。
@@ -207,8 +211,21 @@ public final class RoleSession: Sendable {
         let rendered = try StrictTemplate.render(template, with: filtered.items)
         let user = Self.boundedPrompt(rendered)
         let system = RolePrompts.systemPrompt(for: role)
-        return try await llm.complete(system: system, user: user,
-                                      temperature: temperature)
+        // 空输出重试：本地模型偶发「立即 EOS」会让整轮角色产物归零。实测一个周期内
+        // 12 次检查器调用有 3 次返回空串、整个探针设计会话也曾整段为空，直接丢弃
+        // 等于白烧一次会话预算并让该探针/整批探针凭空消失。重试一次仍为空才交由
+        // 调用方按解析失败处理（保留原有告警与错误语义）。
+        var raw = ""
+        for attempt in 1...Self.maxAttempts {
+            raw = try await llm.complete(system: system, user: user,
+                                        temperature: temperature)
+            if !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { break }
+            if attempt < Self.maxAttempts {
+                AgentLog.warning("[rsi] 角色 \(role.rawValue)（\(role.displayName)）"
+                                 + "第 \(attempt) 次输出为空，重试一次")
+            }
+        }
+        return raw
     }
 
     /// 最后一道 prompt 预算防线：保留开头任务说明与结尾安全守则，中段省略。
@@ -499,8 +516,20 @@ public enum RolePrompts {
 
 # manifest 预测约束（硬性）
 - predicted_fixes / predicted_regressions 只能从上文「可引用的探针 ID 清单」中原样取 ID。
+- 每个元素必须**逐字等于**一个清单里的 ID：不要加中文说明、不要加前缀后缀、
+  不要写「p-001: 修改检查逻辑」这种带解释的条目。
 - 禁止写中文动作描述、禁止拼凑不存在的 ID、禁止引用清单外的探针。
-- 没有合适 ID 或清单为空时填空数组 []。填错会被确定性校验整份丢弃。
+- 没有合适 ID 或清单为空时填空数组 []。
+
+# 泛化性（硬性，违反即整份丢弃）
+- 编辑内容必须与具体任务无关：禁止出现任何探针 ID、探针产物文件名或输入文件名
+  （如 summary.md、details.md、EXACT_NAME.txt、input.txt），禁止写死某一次任务的路径或数据。
+- 面向机制，不面向特例：写「收尾前重新打开并校验每个交付物」，
+  不写「检查 summary.md 是否存在」。
+- 脚本/插件不得替模型把某个具体产物写出来，也不得只对某一个文件名生效；
+  必须是可被任意任务按需复用的确定性操作或通用规则。
+- 提交前自检：把 content 通读一遍，命中下列任一字面量就改写为通用表述：
+{{forbidden_literals}}
 
 # 最小化与多样性
 - 每个提案只改解决其目标机制所需的面，保留无关行为，禁止重写控制架构。

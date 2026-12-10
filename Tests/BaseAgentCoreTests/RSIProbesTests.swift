@@ -86,6 +86,24 @@ final class ProbeDesignerTests: XCTestCase {
         XCTAssertEqual(llm2.callCount, 0)
     }
 
+    /// 逐元素宽松解码：单个坏元素不得让整批探针归零
+    /// （实测 cycle 5/6/7 因一个坏元素整周期无新探针）。
+    func testDesignSkipsMalformedElementKeepsValidOnes() async throws {
+        let json = """
+        [{"probe_id":"p-bad","tier":"novel","task_spec":"缺 domain 与 criteria"},
+         {"probe_id":"p-good","tier":"novel","domain":"办公","task_spec":"做 B",
+          "success_criteria":["c"],"expected_artifacts":["b.md"]}]
+        """
+        let llm = FakeLLM(responses: [json])
+        let designer = ProbeDesigner(session: RoleSession(role: .probeDesigner,
+                                                          llm: llm, temperature: 0.7))
+        let specs = try await designer.design(signatures: signatures,
+                                              existing: existing, domainBrief: "",
+                                              nTargeted: 0, nNovel: 2,
+                                              budget: ProbeBudget(), cycle: 5)
+        XCTAssertEqual(specs.map(\.probeId), ["p-good"])
+    }
+
     func testDesignUnparseableThrows() async {
         let llm = FakeLLM(responses: ["乱七八糟"])
         let designer = ProbeDesigner(session: RoleSession(role: .probeDesigner,

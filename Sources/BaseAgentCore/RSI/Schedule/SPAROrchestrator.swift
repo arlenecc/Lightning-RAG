@@ -174,8 +174,12 @@ public final class SPAROrchestrator: Sendable {
         // 恢复检查点：同周期中断续跑（已跑轨迹与已完成探针复用）。
         let checkpoint = try CycleCheckpointStore.load(cycle: cycle, root: root)
         if let checkpoint {
-            trajectories = checkpoint.trajectories
-            completed = Set(checkpoint.completedProbeIds)
+            // 被抢占取消的轨迹不是 harness 失败证据（是「我们打断了它」）：
+            // 直接剔除，并让这些探针下一轮重跑，否则坏证据会被检查点固化进
+            // 基线套件与失败挖掘（9 轮实测里大量 cancelled 轨迹就是这样混进去的）。
+            trajectories = checkpoint.trajectories.filter { !Self.isCancelled($0) }
+            let usable = Set(trajectories.map(\.probeId))
+            completed = Set(checkpoint.completedProbeIds).intersection(usable)
         }
 
         // ① 探针设计（仅新周期；续跑时从账本加载）+ 基线评测（探针边界抢占检查）。
@@ -186,7 +190,8 @@ public final class SPAROrchestrator: Sendable {
             designed = try await designProbes(cycle: cycle, violations: &violations,
                                               extraTrajectories: extraTrajectories)
         }
-        let baseProbes = Self.activeProbes(fixed: fixedProbes, designed: designed)
+        let baseProbes = Self.evalOrder(fixed: fixedProbes, designed: designed,
+                                        cycle: cycle)
         // 探针预算按机器速度缩放：本机模型较慢时若沿用 90~200s 的原始预算，
         // 大量探针会因超时记 0 分，基线恒为 0，任何改进都无法体现在非回归门。
         let evalProbes = Self.scaledProbes(baseProbes,
@@ -208,7 +213,6 @@ public final class SPAROrchestrator: Sendable {
             }
             let fixtureDir = try CandidateEvaluator.materializeFixtures(probe.fixtureFiles)
             defer { fixtureDir.map { try? FileManager.default.removeItem(at: $0) } }
-            var repsDone = 0
             for rep in 1...reps {
                 guard scheduler.lastInteractionAt == startInteraction else {
                     preempted = true
@@ -224,12 +228,16 @@ public final class SPAROrchestrator: Sendable {
                     trajectories.append(t)
                     TrajectoryLog.append(t)
                     runs += 1
-                    repsDone += 1
                 } catch {
                     violations.append("探针 \(probe.spec.probeId) rep\(rep) 异常: \(error)")
                 }
             }
-            if repsDone > 0 { completed.insert(probe.spec.probeId) }
+            // 只有留下至少一条可用（非取消）轨迹才算完成；全被抢占的探针留待续跑重跑。
+            if trajectories.contains(where: {
+                $0.probeId == probe.spec.probeId && !Self.isCancelled($0)
+            }) {
+                completed.insert(probe.spec.probeId)
+            }
             // 探针边界检查点：整体落账，续跑从挖掘阶段继续。
             try saveCheckpoint(cycle: cycle, trajectories: trajectories,
                                completed: completed)
@@ -238,6 +246,14 @@ public final class SPAROrchestrator: Sendable {
         // 循环结束后的收尾抢占检查：交互可能发生在最后一个探针执行期间。
         if !preempted && scheduler.lastInteractionAt != startInteraction {
             preempted = true
+        }
+
+        // 被抢占取消的轨迹不进基线套件、不进失败挖掘、不计入探针次数：
+        // 取消是「我们打断了它」，与 harness 好坏无关。
+        let cancelledCount = trajectories.filter { Self.isCancelled($0) }.count
+        if cancelledCount > 0 {
+            trajectories = trajectories.filter { !Self.isCancelled($0) }
+            violations.append("剔除被抢占取消的轨迹 \(cancelledCount) 条（不作为失败证据）")
         }
 
         // 探针异常（exit=crashed）此前只写进单条轨迹，没有任何周期级信号：
@@ -289,7 +305,10 @@ public final class SPAROrchestrator: Sendable {
         // extraTrajectories（真实用户会话轨迹）只参与挖掘，不进基线套件：
         // 用户会话没有探针检查器，不能用于版本比较。
         let miner = FailureMiner(session: session(.miner), root: root)
-        let signatures = try await miner.mine(trajectories + extraTrajectories,
+        // crashed 是环境故障（模型加载失败/沙盒异常），不是 harness 行为证据：
+        // 送进挖掘只会产出「环境坏了」的伪签名，提案者再据此改 harness。
+        let minable = trajectories.filter { $0.terminalState.exit != "crashed" }
+        let signatures = try await miner.mine(minable + extraTrajectories,
                                               cycle: cycle)
         let bundle = miner.buildEvidenceBundle(signatures: signatures,
                                                harnessVersion: current)
@@ -312,28 +331,62 @@ public final class SPAROrchestrator: Sendable {
         let proposer = HarnessProposer(invSession: session(.proposer),
                                        domSession: session(.proposer))
         let editHistory = try Self.buildEditHistory(upToCycle: cycle, root: root)
-        // 提案者必须拿到「活跃且非 held-out」的探针 ID，predicted_fixes 才不会
-        // 变成中文动作描述而被 ManifestValidator 整份拒绝。
+        // 提案者必须拿到「活跃且非 held-out」的探针 ID：predicted_fixes 只能引用
+        // 这些 ID（清单为空时填空数组），否则预测无法被回验证伪。
         let visibleProbeIDs = (try? registry.visible().map(\.probeId)) ?? []
+        // 提示词里的自检清单只列可见探针的字面量（held-out 探针的产物名不外泄，
+        // 那些由泛化守卫在确定性门兜底拒绝）。
+        let promptLiterals = GeneralizationGuard
+            .literals(probes: baseProbes.filter { !$0.spec.holdout }).sorted()
         let proposals = try await proposer.propose(bundle: bundle,
                                                    surface: .phaseOne,
                                                    history: editHistory,
                                                    k: max(config.proposals.k, 0),
                                                    libraryHits: libraryHits,
-                                                   visibleProbeIDs: visibleProbeIDs)
+                                                   visibleProbeIDs: visibleProbeIDs,
+                                                   forbiddenLiterals: promptLiterals)
         try persistProposals(proposals, cycle: cycle)
 
-        // 提案产出后、确定性门前接 ManifestValidator：预测引用未注册/held-out
-        // 探针的提案直接拒绝，不进入昂贵评测。
+        // 提案产出后、确定性门前接两道确定性防线：
+        // ① 泛化守卫：为单个探针打特例补丁的提案直接拒绝（合并后会逐字进入
+        //    真实用户会话的系统提示，既泄漏探针答案又污染产品 harness）；
+        // ② ManifestValidator：held-out 引用硬拒绝；无法定位的预测归一化剔除，
+        //    并在 predicted_fixes 为空时回退到「绑定同一签名且本周期已评测的
+        //    held-in 探针」——否则回验永远 undetermined，采纳与否都无从证伪。
+        let forbiddenLiterals = GeneralizationGuard.literals(probes: baseProbes)
+        var probesBySignature: [String: [String]] = [:]
+        for probe in evaluatedProbes where !probe.spec.holdout {
+            guard let sig = probe.spec.targetSignature else { continue }
+            probesBySignature[sig, default: []].append(probe.spec.probeId)
+        }
         var validatedProposals: [Proposal] = []
-        for p in proposals {
+        for var p in proposals {
+            if let reason = GeneralizationGuard.violation(of: p,
+                                                          forbidden: forbiddenLiterals) {
+                violations.append("提案 \(p.proposalId) 未过泛化守卫：\(reason)")
+                continue
+            }
             do {
                 let validation = try ManifestValidator.validate(p.manifest, registry: registry)
-                if validation.ok {
-                    validatedProposals.append(p)
-                } else {
+                guard validation.ok else {
                     violations.append("提案 \(p.proposalId) manifest 校验失败：\(validation.reason)")
+                    continue
                 }
+                if !validation.dropped.isEmpty {
+                    violations.append("提案 \(p.proposalId) manifest 预测已归一化："
+                                      + validation.reason)
+                }
+                var manifest = validation.normalized ?? p.manifest
+                if manifest.predictedFixes.isEmpty,
+                   let derived = probesBySignature[p.targetSignature], !derived.isEmpty {
+                    let ids = derived.sorted()
+                    manifest.predictedFixes = ids
+                    violations.append("提案 \(p.proposalId) predicted_fixes 为空，"
+                                      + "回退为签名 \(p.targetSignature) 绑定的已评测探针 "
+                                      + ids.joined(separator: ","))
+                }
+                p.manifest = manifest
+                validatedProposals.append(p)
             } catch {
                 violations.append("提案 \(p.proposalId) manifest 校验异常：\(error)")
             }
@@ -588,6 +641,10 @@ public final class SPAROrchestrator: Sendable {
             violations.append("探针设计异常：\(error)")
             return []
         }
+        if specs.isEmpty {
+            violations.append("探针设计产出 0 个有效探针"
+                              + "（请求 定向 \(nTargeted) + 新颖 \(nNovel)，全部被确定性校验丢弃）")
+        }
         let checkerWriter = CheckerWriter(session: session(.checkerWriter))
         var out: [FixedProbe] = []
         for spec in specs {
@@ -604,9 +661,27 @@ public final class SPAROrchestrator: Sendable {
         return out
     }
 
-    private static func activeProbes(fixed: [FixedProbe],
-                                     designed: [FixedProbe]) -> [FixedProbe] {
-        fixed + designed
+    /// 本周期评测顺序：定向探针（复现已知弱点，held-in 改进信号）→ 其余新设计探针
+    /// → 固定探针（held-out 回归哨兵）。
+    ///
+    /// 顺序决定价值：预算闸门按顺序截断，而 30 个固定探针 × reps 恰好等于默认
+    /// 预算 60 —— 旧顺序（固定在前）下定向/新颖探针**从未被执行过**，held-in
+    /// 分集恒空、非回归门长期降级、提案者只能引用从未跑过的探针做预测。
+    /// 固定探针按周期轮转起点，避免闸门总是截掉同一批尾部哨兵（哨兵长期不评测
+    /// = 回归检测形同虚设）。
+    static func evalOrder(fixed: [FixedProbe], designed: [FixedProbe],
+                          cycle: Int) -> [FixedProbe] {
+        let targeted = designed.filter { $0.spec.tier == .targeted }
+        let others = designed.filter { $0.spec.tier != .targeted }
+        guard !fixed.isEmpty else { return targeted + others }
+        let offset = ((cycle % fixed.count) + fixed.count) % fixed.count
+        let rotated = Array(fixed[offset...] + fixed[..<offset])
+        return targeted + others + rotated
+    }
+
+    /// 被抢占取消的轨迹（用户交互打断），不构成 harness 好坏证据。
+    static func isCancelled(_ trajectory: Trajectory) -> Bool {
+        trajectory.terminalState.exit == "cancelled"
     }
 
     /// 按倍率缩放探针预算（clamp 0.5…5.0；单项秒数上限 900s，防止极端配置）。

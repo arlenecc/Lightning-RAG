@@ -319,6 +319,28 @@ public final class RealLoopRunner: HeadlessAgentRunner, @unchecked Sendable {
 
     public func run(taskSpec: String, workspace: URL, harnessVersion: String,
                     budget: ProbeBudget) async throws -> HeadlessResult {
+        try await run(taskSpec: taskSpec, expectedArtifacts: [], workspace: workspace,
+                      harnessVersion: harnessVersion, budget: budget)
+    }
+
+    /// 注入任务文本：任务规格 + 交付路径契约。
+    /// 契约只补齐「交付物相对路径」这一半（检查器与交付物收集本来就按它判定），
+    /// 不透露任何解法步骤；没有它，任务文本里的「交付目录」会让 agent 自建
+    /// 子目录，把探针失败变成环境伪失败，污染失败签名与提案。
+    static func taskText(taskSpec: String, expectedArtifacts: [String]) -> String {
+        let artifacts = expectedArtifacts
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !artifacts.isEmpty else { return taskSpec }
+        let list = artifacts.map { "- \($0)" }.joined(separator: "\n")
+        return taskSpec + "\n\n<delivery_contract>\n"
+            + "交付物必须按下列相对路径直接写在工作区根目录下"
+            + "（不要自建子目录、不要改名、不要放进别的目录）：\n"
+            + list + "\n</delivery_contract>"
+    }
+
+    public func run(taskSpec: String, expectedArtifacts: [String], workspace: URL,
+                    harnessVersion: String, budget: ProbeBudget) async throws -> HeadlessResult {
         // 起点即被抢占：直接返回 cancelled，不构造 Agent。
         guard !interactionGate() else {
             return HeadlessResult(toolCalls: [],
@@ -359,7 +381,8 @@ public final class RealLoopRunner: HeadlessAgentRunner, @unchecked Sendable {
         let start = Date()
         var crashed: String?
         do {
-            _ = await agent.runIsolated(taskSpec)
+            _ = await agent.runIsolated(Self.taskText(taskSpec: taskSpec,
+                                                     expectedArtifacts: expectedArtifacts))
         } catch {
             crashed = "\(type(of: error)): \(error.localizedDescription)"
         }

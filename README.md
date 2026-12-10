@@ -6,16 +6,17 @@ Lightning-RAG 一个使用swift实现的极简超轻量RAG，可以纯本地使�
 
 macOS 原生自主 Agent。控制流是**三态自动机 + 五级上下文压缩**，能力层是工具集，经验层是事实抽取与 L4 蒸馏，知识层是 **SQLite + sqlite-vec + FTS5** 的本地 RAG + 本地知识图谱，支持五种检索策略（local / global / hybrid / mix / naive）。图谱构建支持逐切片实体/关系抽取、同名聚合与描述归纳、无向关系合并、UNKNOWN 占位、SwiftGraph 内存图与快照、增量更新；检索支持高低层关键词三路召回、实体/关系反查 chunk、轮询去重、度数/weight 合成排序与 token 预算；知识图谱未构建完成时自动回退 naive。
 
-**RAG 三种召回模式**（配置窗口「RAG模式配置」三选一，切换即切换检索链路）：
+**RAG 四种召回模式**（配置窗口「RAG模式配置」四选一，切换即切换检索链路）：
 - **向量检索模式**（默认）：jina-v5 单向量 + Matryoshka + int8 入库，FTS5 + 向量 RRF 融合 + 二值粗筛 + 可选 ANN + reranker；切片正文先入库、embedding 后台异步补齐。
 - **极速检索模式**（ColBERT 多向量）：jina-colbert-v2 多向量 + 残差量化写独立 `colbert.db`，簇心粗筛 + MaxSim 精排；大分片进上下文、其余作引用气泡；编码同样后台异步补齐。
 - **决策判定模式**：BM25 粗筛原文切片 → 字符级 3-gram BM25 抽核心句代表切片 → PKU-KCL-Meteor 决策模型批量判定相关性 → 返回得分最高的 TopN；不依赖 embedding。
+- **Wiki 模式**（v1.5.0 新增）：点「构建知识 Wiki」，用辅助模型（不可用时主模型 isolated 兜底）把已同步切片蒸馏成 markdown 词条页，写入独立 `<ragDir>/wiki/wiki.db` 的 FTS5 索引；检索用 jieba 分词后按 BM25 加权命中（标题 10 / 标签 5 / 双链 3 / 正文 1），命中后回读词条原文，top-1 进上下文、其余作引用气泡。不依赖 embedding / reranker / 向量回填。
 
-三种模式同步时都先把切片正文落库（FTS 立即可检索），向量/编码由后台补齐；完备状态与「补做向量」按钮在配置区可见。manifest 按切片存储归属分组（向量/决策共用 `index.sqlite`，极速用 `colbert.db`），模式切换互不触发全量重建，只有源目录切换才重建、内容变化走增量。
+前三种模式同步时都先把切片正文落库（FTS 立即可检索），向量/编码由后台补齐；完备状态与「补做向量」按钮在配置区可见。manifest 按切片存储归属分组（向量/决策共用 `index.sqlite`，极速用 `colbert.db`），模式切换互不触发全量重建，只有源目录切换才重建、内容变化走增量。Wiki 模式不参与同步管线与 manifest 分组：词条由显式构建生成，源内容变化后需重新构建 Wiki。
 
 中文 FTS5 已改为 cppjieba 预分词：入库走 QuerySegment（`CutForSearch`）展开长词提升召回，查询走 MixSegment（`Cut`）保留短语语义；cppjieba 词典约 13MB，随 App 内置，资源缺失时自动回退 `NLTokenizer` + CJK bigram。实测短文本分词吞吐从约 4.2k 句/s 提升到 205k～233k 句/s；2,000 文档基准下 FTS 库体积从 2.82MB 增至 3.49MB（+23.5%），未出现翻倍。
 
-新增 RSI（Recursive Self-Improvement）自改进基础设施：SPAR 九阶段周期覆盖探针设计、基线评测、失败挖掘、有界提案、确定性门、非回归验收、回验回滚、合并、反思与经验库；状态留在 Application Support 的 `Lightning-RAG/RSI/`，不污染用户工作区。`rsi_enabled` 默认关闭；当前 App 接线处于灰度模式，只跑固定探针评测、失败挖掘与周期报告，不会生成提案或修改 harness。
+新增 RSI（Recursive Self-Improvement）自改进基础设施：SPAR 九阶段周期覆盖探针设计、基线评测、失败挖掘、有界提案、确定性门、非回归验收、回验回滚、合并、反思与经验库；状态留在 Application Support 的 `Lightning-RAG/RSI/`，不污染用户工作区。`rsi_enabled` 默认关闭，`rsi_canary_stage` 默认 0（仅观察：固定探针评测 + 失败挖掘 + 周期报告）；阶段 1 才允许探针设计与提案 dryRun，阶段 2 才允许验收通过后合并 harness，阶段 3 另允许经验晋升。合并后的 harness 在下次重建 Agent（重启 / 换模型 / 应用配置）后才对用户会话生效。确定性门前置泛化守卫与 manifest 归一化，防止为单个探针打特例补丁。
 
 详细模块设计与事务/检索流程见 [软件设计文档](docs/软件设计文档.md)。
 
@@ -64,18 +65,18 @@ scripts/package-app.sh release && scripts/package-dmg.sh
 只产出单一形态：应用本体不含任何内置模型，potion 语义切片 / jina embedding /
 jina reranker 均在首次启动时从 hf-mirror 自动下载；cppjieba 词典（约 13MB）随 App
 内置，不参与下载。主模型、辅助模型与 OCR 需在配置中指定本地模型路径。按「打包 App
-→ 打包 DMG」顺序构建，当前发布标签 `v1.4.28` 对应的验证产物为
-`dist/Lightning-RAG-1.4.28.dmg`（约 44MB）。两个脚本的默认 `VERSION` 仍是 `1.4.17`，
-发布时建议显式传 `VERSION=1.4.28`，也可通过 `package-dmg.sh` 的参数覆盖。
+→ 打包 DMG」顺序构建，当前发布标签 `v1.5.1` 对应的验证产物为
+`dist/Lightning-RAG-1.5.1.dmg`（约 44MB）。两个脚本的默认 `VERSION` 仍是 `1.4.17`，
+发布时建议显式传 `VERSION=1.5.1`，也可通过 `package-dmg.sh` 的参数覆盖。
 
-测试覆盖（当前 1000+ 个 XCTest；真实模型 E2E 在本地权重存在时随每次测试自动运行，缺少权重或需要外网/GGUF 等环境的用例会跳过）：sqlite-vec 事务写入/回滚、两段式 KNN、二值签名编码与 LSB-first 位打包、
+测试覆盖（当前约 1800 个 XCTest；真实模型 E2E 在本地权重存在时随每次测试自动运行，缺少权重或需要外网/GGUF 等环境的用例会跳过）：sqlite-vec 事务写入/回滚、两段式 KNN、二值签名编码与 LSB-first 位打包、
     bin 表同 rowid 写入与覆盖率计数器、两阶段粗筛精排与 ANN 旁路、
     FTS5 中文分词（cppjieba QuerySegment/MixSegment 与回退路径）、RRF 混合检索、RAG 增量/删除清理、重排序 TopN 决定最终条数（关闭时回到调用方 top_k）、内置 reranker 的打包清单与默认配置解析（`localRerankerModel` / `localRerankerModelPath` 留空时仍回落到 App 内置 jina reranker）、EPUB/DOCX/HTML 解析、扫描版 EPUB 归一化 + OCR、PDF 文本层、Ovis 文本页快路径、NaturalLanguage 切片、切片参数一致性（模型窗口收口、检索呈现上限随切片放大、切片参数变化触发重建）、配置迁移与旧键兼容（含 `auto_preload_main` / `aux_enabled` 默认值、主/辅助 KV 复用与量化键的缺省跟随与读写往返）、Agent 工具循环、ask_user 续跑、checkpoint 同步、code_run 写护栏、L3 去重、大纲围栏，以及摘要溢出保留、代码围栏/中文换行/正文数字保留、技能索引入口回退、空库维度自愈、`models/` 相对路径解析，以及 KV 复用增量与完整 prompt 的逐 token 模板对齐、预热前缀对齐、清空对话时失效 KV cache；GGUF 模型路径/mmproj 解析、进程内 llama.cpp 框架加载、ONNX 缺少权重时的明确报错，合成 ONNX decoder 图的 past/present 管线，简单 HTML 表格转 Markdown、复杂表格保留 HTML、Markdown 语法/缩进保留、纯文本 HTML/实体/噪声清理、空行与空格密度压缩、跨目录副本与 content_hash 去重、手动向量去重保留最早入库切片并写副本 tombstone，以及切片缺失/旧版 manifest/失败页文件的增量重建。真实模型链路覆盖：jina-v5 的 `Query: `/`Document: ` 前缀 → 可配置 Matryoshka 维度（默认 128，可选 32/64/128/256/512/768）截断 → 重新 L2 归一化 → 用户选择的元素类型入库（默认 int8，128 维时 128B/行），同时从截断前原生
     768 维生成二值签名写入 `chunk_vectors_bin` → 查询 top1 与 `rag_tools(op="search")` 全链路；jina-v3 的切片 → embedding → 256 维 Matryoshka 截断 → 重新归一化 → int8 入库（256B/行）→ 查询 top1；nomic-int8 的 int8 + Matryoshka 512 召回与 fp32 全维（768）基线对比；以及内置 jina reranker 经 `LocalModelFactory` 加载 ONNX 后对相关段落打分（达到默认 0.45 阈值且高于强无关基线）；`RAGPipelineVerificationTests` 使用仓库 `models/`（可用 `EMBED_BENCH_MODELS_DIR` 指向 App 包模型）跑通 6 篇文档入库 → 22 切片 int8 → 混合检索 + RRF → 重排 → ANN → `rag_tools` 的 search / outline / status 全链路。
 
 定时任务有独立测试文件 `ScheduledTaskTests`：间隔/每日/每周/一次性规则与跨天跨月滚动、一次性任务只触发一次并自动停用、`schedules.json` 原子往返与缺字段容错、变更通知、`DispatchSourceTimer` 到期只触发一次、停用不触发、`run_now` 立即执行并更新运行时间、`schedule_task` 的 CRUD 与非法规则组合拒绝、工具 schema 与确认策略、Agent 注册工具并在关闭时停止调度器，以及 `runIsolated` 的计划隔离与恢复。
 
-RSI 另有 `RSIFoundationTests` / `RSIFixedProbesTests` / `RSIProbesTests` / `RSIProposingTests` / `RSIEvaluationTests` / `RSIReflectionTests` / `RSISchedulerTests` / `RSIOrchestratorTests` / `RSIIntegrationTests`，覆盖冻结锚与工作区、固定探针与检查器、提案门、非回归与回验回滚、经验库 GC/晋升、空闲调度与抢占续跑、九阶段周期与真实会话轨迹参与挖掘。
+RSI 另有 `RSIFoundationTests` / `RSIFixedProbesTests` / `RSIProbesTests` / `RSIProposingTests` / `RSIEvaluationTests` / `RSIReflectionTests` / `RSISchedulerTests` / `RSIOrchestratorTests` / `RSIIntegrationTests`，覆盖冻结锚与工作区、固定探针与检查器、提案门、非回归与回验回滚、经验库 GC/晋升、空闲调度与抢占续跑、九阶段周期与真实会话轨迹参与挖掘；本轮加固另覆盖探针设计逐元素宽松解码、定向优先与固定探针轮转、取消轨迹不作为失败证据、manifest 预测归一化、泛化守卫拒绝探针特例、角色会话空输出重试与交付路径契约。知识 Wiki 另有 `WikiStoreTests`：frontmatter / 双链解析、BM25 字段权重与来源过滤、upsert 与全量重建事务，以及「构建 → 索引 → 检索 → 回读原文」全链路。
 
 HTML 与 Office 解析另有专项覆盖：HTML 保存页的本地 iframe / frameset 接力（取正文最多的一份）、big5 等老编码嗅探、依赖 JavaScript 的页面给出明确失败原因、含 `h1` 的 `<header>` 保留、裸文本节点与 `<li>` 内块级元素、结构化清洗档保留 URL/IP 与段落空行；DOCX 编号列表与 `w:br`/`xml:space`、脚注编号与末尾列表（含 id=1 真实脚注）、`styles.xml` 样式名解析标题、vMerge 纵向合并/页眉页脚/图片替代文本；XLSX 日期（含秒与虚构闰日）与百分比格式、公式与缓存值、共享字符串空格、合并单元格、注音跳过、多行单元格不拆表；PPTX 图片/图表替代文本、表格换行、回退排序与演讲者备注。旧版 Office 另有专项覆盖：OLE2 复合文档扇区/FAT/miniFAT 读取与损坏文件拒绝、`.doc` 字号标题/粗斜体/中文、`.xls` BIFF8 共享字符串/日期/百分比/公式与多 sheet、货币/千分位/科学计数格式与跳过单元格统计、`.ppt` 幻灯片顺序、标题正文、演讲者备注与 Windows-1252 文本，以及 PPT95/加密/空文档/记录超限的明确报错。独立 Markdown 转换另覆盖单文件输出、目录相对结构、同名后缀、单文件失败不中断整批、输出目录跳过与不支持格式拒绝。
 
@@ -128,9 +129,10 @@ HTML 与 Office 解析另有专项覆盖：HTML 保存页的本地 iframe / fram
   - 启动时按 `auto_preload_main`（默认开启）预加载主模型；辅助模型仅在 `aux_enabled=true` 时加载。关闭主模型启动预加载后，需在配置窗口手动点「加载模型」；同步结束后的模型恢复不受影响。未指定模型时使用默认主模型 `models/qwen3.5-4b-agentic-coder-v4-4bit-mlx`。加载会真正把参数应用到新创建的模型实例。
   - Agent 区底部「运行参数」行：「最大迭代」（`max_iterations`，默认 15，1...50），修改后点该行「应用配置」保存。
 - **配置窗口（工作目录配置）**：独立于 RAG 模式的一个配置区，`工作目录` 单独一行；`源目录`（原「知识库目录」）行内紧跟四个操作按钮：应用配置 / 同步知识 / 停止同步 / 向量去重（排查并清理向量库内重复的切片，保留入库时间最早的一份），按钮与目录选择在同一行排列（窗口较窄时不拆分）。切换源目录会换一套 ragDir → 触发全量重建；源目录内容变化只走增量。
-- **配置窗口（RAG模式配置）**：原「知识同步配置」改名而来，顶部是三选一分段控件「RAG模式」：**向量检索模式 / 极速检索模式 / 决策判定模式**（默认向量检索）。切换模式即切换召回路径，下方只显示该模式的相关配置：
+- **配置窗口（RAG模式配置）**：原「知识同步配置」改名而来，顶部是四选一分段控件「RAG模式」：**向量检索模式 / 极速检索模式 / 决策判定模式 / Wiki模式**（默认向量检索）。切换模式即切换召回路径，下方只显示该模式的相关配置：
   - **向量检索模式**：Embedding 行 = 类型（FastEmbed / ONNX / MLX / GGUF）+ 本地路径 + 选择… +「语义切片」开关 /「切片大小」/「overlap」；Reranker 行 = 同布局 +「启用重排序」开关 /「TopN」/「候选池」/「阈值」。「启用重排序」对应 `rag_rerank_enabled`（默认开启），「TopN」对应 `rag_rerank_top_n`（默认 3，1...20），「候选池」对应 `rag_rerank_candidate_multiplier`（默认 3，1...5：候选池 = `max(调用方 top_k, TopN) × 倍数`），「阈值」对应 `rag_rerank_threshold`（默认 0.45，0...1），表示 reranker 之后保留的结果数量、候选池放大倍数与分数过滤下限；`rag_rerank_timeout_seconds`（默认 5s，0 = 不限制）控制 rerank 墙钟超时，超时回退 RRF 并只返回前 3 条。Reranker 行之后依次是「二值粗筛」开关与候选数 Stepper、`ANN设置` 分组标签、向量库与 ANN 索引合并行：向量元素类型（默认 int8；可选 int8 / fp32 / fp16 / bin）/ Matryoshka 模式与截断维（jina-v5 六档 32 / 64 / 128 / 256 / 512 / 768，其它模型保留 128 / 256 / 512） /「ANN 检索」与「自动构建」开关 / ANN 索引摘要与「构建 ANN 索引 / 停止构建 / 删除索引」，「重建向量库」按钮固定在该组行末。「ANN 检索」对应 `rag_ann_enabled`，「自动构建」对应 `rag_ann_auto_build`。「二值粗筛」开关对应 `rag_binary_coarse_enabled`（默认开启），候选数对应 `rag_binary_coarse_candidates`（默认 200，50...1000，步进 50，关闭时禁用）。二值可用时全局检索由它取代 ANN，不可用或定向检索时自动回退原流程；主存储为 BIN 时该功能停用，旧库需重新同步后才会生效。高级区保留 PDF/EPUB OCR 引擎、OCR 模型（MLX / GGUF / ONNX）、mmproj、归一化/二值化，以及「RAG 参数设置」中的「查询超时」（`rag_query_timeout_seconds`，默认 5s，0 = 关闭）和「同步参数设置」中的「启动时自动同步」（`rag_auto_ingest`，默认关闭；开启后每次启动会自动增量扫描知识库，首次全量同步可能长时间占用 embedding 模型与磁盘 IO）、「同步并发」（`rag_ingest_concurrency`）、「OCR 并发」（`rag_vision_concurrency`）、「MLX 缓存」（`mlx_cache_limit_mb`）与「MLX 上限」（`mlx_memory_limit_mb`，0 = 自动）。向量库待重建时，红色提示显示在该合并行下方。  - **极速检索模式**：从原高级设置移入的 ColBERT 配置——量化残差（2bit / 4bit，`colbert_quant_bits`）、粗筛候选（10/20/50/100，`colbert_coarse_candidates`）、精选 topN（1/3/5，`colbert_top_n`）、「使用ANN」（`colbert_use_ann`）、「长度归一化」（`colbert_length_norm`）与「查询侧剪枝」（`colbert_query_prune`），以及「构建/续建向量索引」按钮与索引摘要；整条链路走 ColBERT 大分片多向量检索，普通 embedding 与向量库不参与。
   - **决策判定模式**：决策模型下拉（MLX-LM / MLX-VLM / GGUF，当前实现统一走 MLX-VLM 加载 readout，选其它项会提示并回退）+ 模型路径选择、粗筛数量（20/50/100，默认 50，`decision_coarse_candidates`）、「使用核心句判定」点选框（`decision_use_core_sentences`）、核心句数（3/5，`decision_core_sentence_count`）与判定返回 TopN（3/5/10，`decision_topN`）。下端说明「字符级 BM25 抽核心句 → 决策模型逐片判定 → 返回最相关 TopN」。
+  - **Wiki模式**：「构建知识 Wiki」/「Wiki 构建中…」/「停止」按钮与「词条数」显示；把已同步切片蒸馏成 markdown 词条页并建立 BM25 加权索引（标题10/标签5/双链3/正文1），辅助模型优先、不可用时用主模型 isolated 兜底并提示。构建与同步、向量去重、ANN/KG 构建、模型加载/预热及对话互斥，可中途停止；无词条时检索给出「请先完成知识同步并构建 Wiki」的明确提示。
   - 向量/极速模式在各自配置区显示向量库完备状态（如「向量库：820/900 已就绪，80 待补做」），不完备时出现「补做向量」按钮手动触发补齐；状态不可用时不显示按钮。后台自动回填完成、ANN 构建完成后状态会自动刷新。
   - 高级区的「PDF OCR 设置」行末提供「转换工具」按钮，打开独立窗口，把单个文件或整个目录批量转换为 Markdown。复用知识同步的解析器（PDF / EPUB / MOBI / AZW3 / PRC / HTML / TXT / 图片，Office 支持现代格式 `.docx` / `.xlsx` / `.pptx` 与旧版 `.doc` / `.xls` / `.ppt`），沿用打开窗口时面板上的 OCR / PDF / 归一化设置快照；不写回 `config.json`，也不重建 Agent。目录递归时保留相对子目录结构，输出目录位于输入目录内会自动跳过；同批同名（如 `a.txt` 与 `a.html`）依次生成 `a-2.md`、`a-3.md`；单个文件失败不会中断整批。进度区显示当前文件、当前环节（解析 / 图片归一化 / 图片识别 / 清洗与 Markdown 转换）与总体进度，关闭窗口会取消仍在进行的转换。转换按文件体积分批并发：达到 32MB 的文件单独成批串行，其余文件按同步并发（最多 6）并行；PDF 解析按体积收紧页级 worker / 在途页并分批产图，内嵌大图先按目标尺寸降采样，超过 200MP 回退有界栅格化。转换只到写出 Markdown，不做切片、embedding 与入库。
 - 确认弹窗默认按钮为「拒绝」；`ask_user` 的回答作为工具结果继续同一轮推理。
@@ -140,9 +142,15 @@ HTML 与 Office 解析另有专项覆盖：HTML 保存页的本地 iframe / fram
 
 **自定义 system prompt**：首次启动会在 `<workspace>/assets/system_prompt.txt` 写出内置的 `BASE_SYSTEM_PROMPT`；之后每次启动读取该文件并替换内置提示词，可直接用文本编辑器调整模型行为规则，**重启（或重新应用配置）后生效**（会话期间保持不变，以免 system 前缀抖动使 KV cache 反复重建）。文件内容空白或不可读时本次回退内置提示词，且不会覆盖文件。它替换的是协议主体，L0 META-SOP 与 L1 全局索引仍按多级记忆机制追加在其后；轻量轮（纯寒暄/能力问询）使用内核的极简提示，不受该文件影响。内置提示词中的 `<summary>` 标签、`rag_tools(op="outline")` 起手式、工具状态词等是内核回注与测试的硬依赖，建议在原文基础上调整，不要整段删除。
 
-**v1.4.28（当前）**：harness 系统优化与 RSI 缺陷修复。上下文预算随模型窗口自适应（默认取 90%）并引入 token 估算校准闭环；LLM 429/408 退避重试、只读工具自动重试、请求级只读结果缓存与统一工具截止时间；子智能体升级为受限只读工具循环（file/rag/skill/memory/web_search/recall_history），新增 `recall_history` 历史回溯与计划 `depends_on` 依赖；支持主模型失败 local↔api 降级、可选 shell 沙箱、API 模式默认请求 token 上限与 `task_outcome` 评估埋点；真模型测试改为 `RUN_REAL_MODEL_TESTS=1` 显式开启。RSI 侧修复探针设计隔离白名单缺失 `history_themes` 的潜伏缺陷（灰度开启即触发），并新增「模板占位符必须全部在隔离白名单内」的不变式测试。
+**v1.5.0（当前）**：新增知识 Wiki 模式（第四种 RAG 模式）。`rag_mode="wiki"` 与向量/极速/决策四选一：用辅助模型（不可用时主模型 isolated 兜底）把已同步切片按来源与 6000 字符预算分批蒸馏成 markdown 词条页（`<ragDir>/wiki/pages/*.md`），写入独立 `wiki.db` 的 FTS5 索引（标题10/标签5/双链3/正文1，jieba 预分词）；检索 top-1 回读原文进上下文、其余作引用气泡，命中即 `relevanceConfirmed=true`，`status` 增报 `wiki_pages` / `rag_mode=wiki` / `vector_backend=wiki-bm25`。多分区词条统一汇总，构建可与同步/去重/ANN/KG/对话互斥并中途停止；新增 `WikiStoreTests` 覆盖解析、索引与全链路。RSI 侧同时加固采纳路径：泛化守卫拒绝探针特例补丁、manifest 预测归一化、定向探针优先与固定哨兵轮转、取消轨迹不进基线、交付路径契约与角色空输出重试；采纳日志明示何时对用户会话生效。
 
-**v1.4.27**：RSI 自改进基础设施、cppjieba 中文 FTS 分词与退出收尾加固。RSI 侧落地 SPAR 九阶段编排器、固定探针库、失败挖掘、提案/评测门、非回归门、回验回滚、谱系与经验库、空闲调度和检查点抢占；App 默认关闭 `rsi_enabled`，当前接线为灰度模式（固定探针评测 + 失败挖掘 + 周期报告，不生成提案、不改 harness）。FTS 侧入库改 QuerySegment、查询改 MixSegment，词典随包内置并保留 NLTokenizer + bigram 兜底；新增 `FTSIndexTextTests` 与 RSI 系列测试。退出侧 `applicationShouldTerminate` 用 10 秒看门狗等待收尾任务，RSI 周期最多等待 5 秒、闲时摘要最多等待 3 秒，超时也强制放行退出，避免窗口消失但进程残留。
+**v1.4.30**：知识库全格式目录树统一提取与旧库重建；harness 工具结果数据边界、入参校验与确定性验收门；Release 构建启用 Osize / CMO / ThinLTO；MLX 预热 GPU 错误不再致命、退出看门狗超时硬退出，避免 Metal 与进程销毁并发崩溃。
+
+**v1.4.29**：修复能力问询被误判为空转，避免旧任务与无关检索乱入。
+
+**v1.4.28**：harness 系统优化与 RSI 缺陷修复。上下文预算随模型窗口自适应（默认取 90%）并引入 token 估算校准闭环；LLM 429/408 退避重试、只读工具自动重试、请求级只读结果缓存与统一工具截止时间；子智能体升级为受限只读工具循环（file/rag/skill/memory/web_search/recall_history），新增 `recall_history` 历史回溯与计划 `depends_on` 依赖；支持主模型失败 local↔api 降级、可选 shell 沙箱、API 模式默认请求 token 上限与 `task_outcome` 评估埋点；真模型测试改为 `RUN_REAL_MODEL_TESTS=1` 显式开启。RSI 侧修复探针设计隔离白名单缺失 `history_themes` 的潜伏缺陷（灰度开启即触发），并新增「模板占位符必须全部在隔离白名单内」的不变式测试。
+
+**v1.4.27**：RSI 自改进基础设施、cppjieba 中文 FTS 分词与退出收尾加固。RSI 侧落地 SPAR 九阶段编排器、固定探针库、失败挖掘、提案/评测门、非回归门、回验回滚、谱系与经验库、空闲调度和检查点抢占；App 默认关闭 `rsi_enabled`，当时的接线为灰度模式（固定探针评测 + 失败挖掘 + 周期报告，不生成提案、不改 harness；现已由 `rsi_canary_stage` 分阶段替代）。FTS 侧入库改 QuerySegment、查询改 MixSegment，词典随包内置并保留 NLTokenizer + bigram 兜底；新增 `FTSIndexTextTests` 与 RSI 系列测试。退出侧 `applicationShouldTerminate` 用 10 秒看门狗等待收尾任务，RSI 周期最多等待 5 秒、闲时摘要最多等待 3 秒，超时也强制放行退出，避免窗口消失但进程残留。
 
 **v1.4.14**：核心句提取增强与大返回压缩。新增 W_FACT=0.25 数字/实体保真信号（8 类模式）+ FACT_GUARANTEE_TOP=3 保真席位，修复小数点断句；RAG 检索返回的所有切片提取核心句后全部交给模型（不再只 top1），预算超限时自适应每路 top10→top5→top3 降级，按切片均分保覆盖；web_search/web_scan 返回 >2000 字时先提核心句（web 标题/URL 原样保留）再进上下文；新增 top3 核心句 vs top1 原文的真机对照基线。
 
@@ -441,6 +449,7 @@ PDF Ovis 引擎按 `rag_ocr_model_path` / `rag_ocr_model_name` 加载，不受 `
   "auto_preload_main": true,
   "aux_enabled": false,
   "rsi_enabled": false,
+  "rsi_canary_stage": 0,
   "aux_llm_provider": "local",
   "aux_local_llm_backend": "mlx-lm",
   "aux_local_llm_model": "models/Qwen3.5-2B-MLX-4bit",
@@ -539,7 +548,8 @@ Sources/
       Retrieval/               # CharacterNgramBM25 核心句、MeteorDecisionScorer 决策判定
       VectorBackfillService.swift  # 后台向量/编码回填（进度落库、重启续做、退避重试）
       ColBERTReaderService.swift  # 极速检索模式封装（下载/入库/检索/ANN/清理）
-      RAGEngine.swift          # 同步、Manifest、检索、rerank、三模式分流
+      Wiki/                    # 知识 Wiki：WikiBuilder 词条蒸馏 + WikiStore FTS5 索引
+      RAGEngine.swift          # 同步、Manifest、检索、rerank、四模式分流（含 Wiki）
     Tools/                     # 组合工具（file_tools/web_scan/long_memory/skill_tools/rag_tools）
                                # + 独立工具（web_search/code_run/shell_run/ask_user/plan/schedule_task/MCP）
                                # + Web 搜索适配器与 50 源备用目录（WebSearchTool/WebSearchBackupEngines）
@@ -572,7 +582,8 @@ docs/软件设计文档.md
 - 后台向量/编码回填阶段单 Task 串行、由底层 provider 保证模型串行，设置面板的 AdaptiveEmbeddingScheduler 子批参数（batch/token 预算）在同步阶段生效、回填阶段不生效；回填 batch 固定 16（向量）/ 8（ColBERT）。
 - FTS 分词方式变化不进 ingest 签名：从旧版 `NLTokenizer` + bigram 索引升级到 cppjieba 索引后，历史库需要执行一次全量同步或「重建向量库」才会重建 `chunks_fts`；仅切换 RAG 模式仍不需要重建。
 - cppjieba 词典约 13MB，会让 DMG 从约 38MB 增至约 44MB；2,000 文档基准下 FTS 库体积约 +23.5%。词典加载失败时会回退旧分词路径，但旧库与新查询模式混用可能降低中文召回，建议按上一条重建索引。
-- RSI 状态与用户工作区隔离，App 接线当前为灰度模式：只跑固定探针评测、失败挖掘与周期报告，不自动修改 harness；`RSIAppCoordinator.canary` 关闭后才启用提案、合并与回验回滚的完整闭环。
+- RSI 状态与用户工作区隔离，App 接线按 `rsi_canary_stage` 分阶段灰度（默认 0：只跑固定探针评测、失败挖掘与周期报告，不自动修改 harness）；阶段 1 提案 dryRun、阶段 2 才允许合并、阶段 3 另允许经验晋升，需显式配置。合并后的 harness 在下次重建 Agent 后才生效。
+- Wiki 模式用 LLM 蒸馏词条，质量依赖辅助/主模型，可能漏掉细粒度条目；检索是 FTS5 BM25 关键词加权而非语义召回，命中分数与向量模式不可比。词条不随知识同步自动更新，源内容变化后需重新构建 Wiki；删除文档后旧词条页会保留到下次重建。
 - 从源码构建依赖本地 ONNX Runtime SwiftPM checkout 与 XCFramework；干净克隆不能直接 `swift build`。运行发布 DMG 不受此限制。
 - 退出收尾采用「等待 + 超时强制放行」策略：RSI 周期最多等 5 秒、闲时摘要最多等 3 秒、整体最多等 10 秒。超时会放弃剩余收尾直接退出，以牺牲部分清理换取不会卡死在后台任务上。
 
