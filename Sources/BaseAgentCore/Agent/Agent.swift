@@ -1107,11 +1107,25 @@ public final class Agent: @unchecked Sendable {
         let searchZones = targetedZoneID.map { id in zones.filter { $0.id == id } } ?? zones
         // wiki 模式：逐分区查各自的词条索引（FTS bm25 很轻，无需选库探查），
         // 跨库按分数合并，top-1 全文进上下文、其余给索引摘要。
+        // 只查 wiki.db 已存在的分区：构建统一写默认分区（见 buildKnowledgeWiki），
+        // 未构建分区的词条索引恒空，逐库查询是无效功；全部未构建或用户显式
+        // 定向分区时不过滤——零命中路径会透传「尚未构建」指引。
         if config.isWikiMode {
+            let wikiZones: [KnowledgeZone]
+            if targetedZoneID == nil {
+                let capable = searchZones.filter { zone in
+                    guard let engine = zoneEngines[zone.id] else { return false }
+                    return FileManager.default.fileExists(atPath: (engine.wikiDirectory
+                        as NSString).appendingPathComponent("wiki.db"))
+                }
+                wikiZones = capable.isEmpty ? searchZones : capable
+            } else {
+                wikiZones = searchZones
+            }
             let wikiStarted = Date()
             let results = await withTaskGroup(
                 of: (String, String, RAGRetrievalOutcome)?.self) { group in
-                for zone in searchZones {
+                for zone in wikiZones {
                     guard let engine = zoneEngines[zone.id] else { continue }
                     group.addTask {
                         do {
@@ -1708,6 +1722,30 @@ public final class Agent: @unchecked Sendable {
             }
         }
         return out
+    }
+
+    /// 各挂载分区的文档目录树（仅章节标题），键与 allZonesKnowledgeGraphSourceChunks
+    /// 的改写来源名（分区名/文档名）一致，供 wiki 构建批次随批下发。
+    public func allZonesWikiDocOutlines() -> [String: String] {
+        var out: [String: String] = [:]
+        for zone in config.mountedZones {
+            guard let engine = zoneEngines[zone.id] else { continue }
+            for (docName, outline) in engine.wikiDocOutlines() {
+                out["\(zone.name)/\(docName)"] = outline
+            }
+        }
+        return out
+    }
+
+    /// 全分区数据源指纹：分区 id + 各分区文档清单/内容哈希拼接。
+    /// wiki Dreaming 据此判断「知识源是否有更新」，空闲时只在指纹变化后重建。
+    public func allZonesWikiSourceFingerprint() -> String {
+        var parts: [String] = []
+        for zone in config.mountedZones.sorted(by: { $0.id < $1.id }) {
+            guard let engine = zoneEngines[zone.id] else { continue }
+            parts.append("\(zone.id)→\(engine.wikiSourceFingerprint())")
+        }
+        return parts.joined(separator: "\n")
     }
 
     // MARK: 主入口

@@ -413,3 +413,414 @@ final class WikiEngineFlowTests: XCTestCase {
         XCTAssertTrue(outcome.relevanceConfirmed, "命中即视为材料就位")
     }
 }
+
+// MARK: - 多分区构建数据源选择（buildKnowledgeWiki.resolveSourceChunks）
+
+final class WikiSourceChunksTests: XCTestCase {
+
+    private func chunk(_ id: String, source: String = "doc.md") -> KnowledgeGraphStore.ChunkListItem {
+        .init(id: id, text: "文本 \(id)", source: source, heading: "")
+    }
+
+    /// extraChunkRefs 非空 = 调用方已提供完整跨分区聚合（含本分区），
+    /// 直接按 id 去重使用，不再拼接自身 chunks——否则默认分区切片被蒸馏两遍。
+    func testNonEmptyExtraRefsReplaceOwnChunksAndDedup() {
+        let own = [chunk("a"), chunk("b")]
+        let aggregate = [chunk("zone1|a"), chunk("zone1|b"), chunk("zone2|c"), chunk("zone2|c")]
+        let resolved = RAGEngine.resolveSourceChunks(own: own, extraChunkRefs: aggregate)
+        XCTAssertEqual(resolved.map(\.id), ["zone1|a", "zone1|b", "zone2|c"],
+                       "重复 id 只留一份，自身 chunks 不再拼接")
+    }
+
+    /// 无跨分区聚合（extraChunkRefs 为空）时回退本引擎 chunks 表，行为不变。
+    func testEmptyExtraRefsFallBackToOwnChunks() {
+        let own = [chunk("a"), chunk("b")]
+        XCTAssertEqual(RAGEngine.resolveSourceChunks(own: own, extraChunkRefs: [])
+                           .map(\.id),
+                       own.map(\.id))
+    }
+}
+
+// MARK: - 词条清单预算 + 归并 pass
+
+final class WikiConsolidateTests: XCTestCase {
+
+    private func makeTempWikiDir(_ pages: [String: String]) -> String {
+        let dir = NSTemporaryDirectory() + "wiki-consolidate-\(UUID().uuidString.prefix(8))"
+        let pagesDir = (dir as NSString).appendingPathComponent("pages")
+        try? FileManager.default.createDirectory(atPath: pagesDir,
+                                                 withIntermediateDirectories: true)
+        for (slug, markdown) in pages {
+            try? markdown.write(
+                toFile: (pagesDir as NSString).appendingPathComponent("\(slug).md"),
+                atomically: true, encoding: .utf8)
+        }
+        return dir
+    }
+
+    private func page(_ name: String, description: String, body: String = "正文") -> String {
+        "---\nname: \(name)\ntitle: \(name)\ndescription: \(description)\n---\n\(body)\n"
+    }
+
+    // MARK: ① 清单预算
+
+    /// 描述截断 + 双约束：短描述时覆盖面超过旧版 80 条上限。
+    func testListingCoversBeyondOldLimitWithBudget() {
+        var existing: [String: (markdown: String, description: String)] = [:]
+        for i in 0..<200 {
+            existing["s-\(String(format: "%03d", i))"] = (page("s-\(i)", description: "d"), "d")
+        }
+        let messages = WikiBuilder.extractionMessages(
+            batch: [], existing: existing)
+        let user = messages.last?.content ?? ""
+        // 行形如 "- s-000 — d"（≈13 字符），200 条 ≈ 2600 字符 < 3200 预算，应全量下发。
+        XCTAssertTrue(user.contains("- s-199 — d"), "预算内词条应全部下发（覆盖面 > 旧版 80）")
+    }
+
+    /// 长描述截断到上限，单条不再撑爆清单。
+    func testListingTruncatesLongDescriptions() {
+        let long = String(repeating: "长", count: 300)
+        let messages = WikiBuilder.extractionMessages(
+            batch: [], existing: ["a": (page("a", description: long), long)])
+        let user = messages.last?.content ?? ""
+        XCTAssertTrue(user.contains(String(repeating: "长", count: 60)))
+        XCTAssertFalse(user.contains(String(repeating: "长", count: 61)))
+    }
+
+    /// 字符预算到顶即停：每条长描述时下发的条数有限，总字符不超预算。
+    func testListingStopsAtCharBudget() {
+        var existing: [String: (markdown: String, description: String)] = [:]
+        for i in 0..<300 {
+            existing["s-\(String(format: "%03d", i))"] =
+                (page("s-\(i)", description: String(repeating: "述", count: 60)),
+                 String(repeating: "述", count: 60))
+        }
+        let messages = WikiBuilder.extractionMessages(batch: [], existing: existing)
+        let user = messages.last?.content ?? ""
+        XCTAssertFalse(user.contains("- s-299"), "超预算的尾部词条不应下发")
+        let listingStart = user.range(of: "=== 已有词条清单")
+        let listingEnd = user.range(of: "=== 来源文档") ?? user.range(of: "=== 任务")
+        if let s = listingStart, let e = listingEnd {
+            let listing = user[s.lowerBound..<e.lowerBound]
+            XCTAssertLessThan(listing.count, WikiBuilder.existingPageListCharBudget + 200,
+                              "清单主体应压在字符预算内")
+        }
+    }
+
+    // MARK: ③ 归并计划解析
+
+    func testParseMergePlanTolerant() {
+        XCTAssertTrue(WikiBuilder.parseMergePlan(#"{"merges":[]}"#).isEmpty)
+        let plan = WikiBuilder.parseMergePlan(
+            "前置杂文本 {\"merges\":[{\"from\":\"a\",\"into\":\"b\"}]} 后置")
+        XCTAssertEqual(plan.count, 1)
+        XCTAssertEqual(plan[0].from, "a")
+        XCTAssertEqual(plan[0].into, "b")
+        XCTAssertTrue(WikiBuilder.parseMergePlan("完全不是 JSON").isEmpty)
+        XCTAssertTrue(WikiBuilder.parseMergePlan(
+            #"{"merges":[{"from":"a","into":"a"}]}"#).isEmpty, "from == into 应被丢弃")
+    }
+
+    func testResolveTargetFollowsChains() {
+        let redirected = ["a": "b", "b": "c"]
+        XCTAssertEqual(WikiBuilder.resolveTarget("a", redirected: redirected), "c")
+        XCTAssertEqual(WikiBuilder.resolveTarget("x", redirected: redirected), "x")
+    }
+
+    // MARK: ③ 机械执行
+
+    /// 合并后：保留页获得合并段与 aliases，源页删除，第三方页双链改写。
+    func testApplyMergeFoldsPageRewritesLinksAndDeletesSource() throws {
+        let dir = makeTempWikiDir([
+            "alpha": page("alpha", description: "阿尔法主条目", body: "阿尔法正文"),
+            "alpha-old": page("alpha-old", description: "旧命名",
+                              body: "旧内容，另见 [[gamma]]"),
+            "gamma": page("gamma", description: "第三方", body: "引用 [[alpha-old]]"),
+        ])
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let pagesDir = (dir as NSString).appendingPathComponent("pages")
+        var pages = WikiBuilder.loadExistingPages(in: pagesDir)
+
+        WikiBuilder.applyMerge(from: "alpha-old", into: "alpha",
+                               pages: &pages, pagesDirectory: pagesDir)
+
+        XCTAssertNil(pages["alpha-old"], "源页应从内存移除")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: (pagesDir as NSString)
+            .appendingPathComponent("alpha.md")))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: (pagesDir as NSString)
+            .appendingPathComponent("alpha-old.md")), "源页文件应删除")
+
+        let merged = pages["alpha"]!.markdown
+        XCTAssertTrue(merged.contains("## 合并自 [[alpha-old]]"), "合并段应存在")
+        XCTAssertTrue(merged.contains("旧内容"), "源页事实应保留")
+        XCTAssertTrue(merged.contains("aliases:"), "aliases 块应写入")
+        XCTAssertTrue(merged.contains("\"alpha-old\""), "源 slug 应进 aliases")
+        XCTAssertTrue(merged.contains("[[gamma]]"), "源页双链应保留")
+        let gamma = pages["gamma"]!.markdown
+        XCTAssertTrue(gamma.contains("[[alpha]]"), "第三方页双链应改写")
+        XCTAssertFalse(gamma.contains("[[alpha-old]]"), "旧链接不应残留")
+    }
+
+    /// 端到端：脚本化 LLM 返回合并计划 → consolidate 落盘生效并重建 _index.md。
+    func testConsolidateEndToEndWritesFilesAndIndex() async throws {
+        let dir = NSTemporaryDirectory() + "wiki-consolidate-\(UUID().uuidString.prefix(8))"
+        let pagesDir = (dir as NSString).appendingPathComponent("pages")
+        try? FileManager.default.createDirectory(atPath: pagesDir,
+                                                 withIntermediateDirectories: true)
+        let seed: [String: String] = [
+            "transformer": page("transformer", description: "Transformer 架构", body: "主体"),
+            "transformer-arch": page("transformer-arch", description: "架构说明", body: "重复"),
+            "attention": page("attention", description: "注意力机制", body: "无关词条"),
+            "kv-cache": page("kv-cache", description: "KV 缓存", body: "无关词条"),
+            "colbert": page("colbert", description: "多向量检索", body: "无关词条"),
+            "bm25": page("bm25", description: "词频检索", body: "无关词条"),
+            "fts5": page("fts5", description: "全文索引", body: "无关词条"),
+            "reranker": page("reranker", description: "重排序", body: "无关词条"),
+        ]
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        for (slug, markdown) in seed {
+            try markdown.write(
+                toFile: (pagesDir as NSString).appendingPathComponent("\(slug).md"),
+                atomically: true, encoding: .utf8)
+        }
+
+        let builder = WikiBuilder(wikiDirectory: dir) { _, _ in
+            #"{"merges":[{"from":"transformer-arch","into":"transformer"}]}"#
+        }
+        let stats = await builder.consolidate(log: nil)
+
+        XCTAssertEqual(stats.merges, 1)
+        let finalPages = WikiBuilder.loadExistingPages(in: pagesDir)
+        XCTAssertNil(finalPages["transformer-arch"], "源页文件应删除")
+        XCTAssertTrue(finalPages["transformer"]!.markdown.contains("重复"),
+                      "保留页应包含被并入内容")
+        let index = try String(contentsOfFile: (dir as NSString)
+            .appendingPathComponent("_index.md"), encoding: .utf8)
+        XCTAssertFalse(index.contains("transformer-arch"), "_index.md 应随归并重建")
+        XCTAssertTrue(index.contains("[[transformer]]"))
+    }
+
+    /// 词条少于下限时不发起任何调用。
+    func testConsolidateSkipsSmallWikis() async {
+        let dir = makeTempWikiDir([
+            "a": page("a", description: "1"), "b": page("b", description: "2"),
+            "c": page("c", description: "3"),
+        ])
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let builder = WikiBuilder(wikiDirectory: dir) { _, _ in
+            XCTFail("小库不应发起归并调用")
+            return ""
+        }
+        let stats = await builder.consolidate(log: nil)
+        XCTAssertEqual(stats.calls, 0)
+        XCTAssertEqual(stats.merges, 0)
+    }
+}
+
+// MARK: - 输出预算与批次耗时留痕
+
+final class WikiBuildBudgetTests: XCTestCase {
+
+    /// SOP 必须带整批输出预算条款（构建慢的主因是无预算长输出）。
+    func testSystemPromptCarriesOutputBudget() {
+        let prompt = WikiBuilder.extractionSystemPrompt()
+        XCTAssertTrue(prompt.contains("≤ 10000 字符"))
+        XCTAssertTrue(prompt.contains("预算将尽"))
+        // 批次预算 20k（主模型 32k 上下文），输出止损线与预算同量级。
+        XCTAssertEqual(WikiBuilder.batchCharBudget, 20_000)
+        XCTAssertEqual(WikiBuilder.maxOutputChars, 12_000)
+        XCTAssertLessThan(WikiBuilder.maxOutputChars, 20_000)
+    }
+
+    /// 有目录树的文档：目录随批下发（数据边界外）；无目录时不出现目录段。
+    func testExtractionMessagesAttachesDocOutline() {
+        let chunk = KnowledgeGraphStore.ChunkListItem(id: "c1",
+                                                      text: "KV cache 量化细节正文。",
+                                                      source: "推理手册.md", heading: "KV 一章")
+        let messages = WikiBuilder.extractionMessages(
+            batch: [chunk],
+            existing: [:],
+            docOutlines: ["推理手册.md": "第一章 概述\n第二章 推理\n  2.1 KV cache"])
+        let user = messages.last?.content ?? ""
+        XCTAssertTrue(user.contains("本书目录"), "有目录的文档应下发目录树")
+        XCTAssertTrue(user.contains("2.1 KV cache"))
+        XCTAssertTrue(user.contains("词条正文仍以切片为准"), "应声明目录只作结构参考")
+
+        let bare = WikiBuilder.extractionMessages(batch: [chunk], existing: [:])
+        XCTAssertFalse(bare.last?.content.contains("本书目录") ?? true,
+                       "无目录时不应出现目录段")
+        // 超长目录截断到预算。
+        let long = WikiBuilder.extractionMessages(
+            batch: [chunk], existing: [:],
+            docOutlines: ["推理手册.md": String(repeating: "章\n", count: 2_000)])
+        XCTAssertLessThan((long.last?.content ?? "").count,
+                          WikiBuilder.docOutlineCharLimit + 4_000)
+    }
+
+    /// 每批日志应含输出长度与耗时，慢构建可直接看到瓶颈。
+    func testBuildLogsPerBatchDurationAndOutputSize() async {
+        let dir = NSTemporaryDirectory() + "wiki-budget-\(UUID().uuidString.prefix(8))"
+        try? FileManager.default.createDirectory(atPath: (dir as NSString)
+            .appendingPathComponent("pages"), withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+
+        let chunk = KnowledgeGraphStore.ChunkListItem(id: "c1",
+                                                      text: "本地检索使用 BM25 加权，标题权重最高。",
+                                                      source: "doc.md", heading: "检索")
+        let builder = WikiBuilder(wikiDirectory: dir) { _, _ in
+            "---\nname: bm25\ntitle: BM25\ndescription: 词频检索\n---\n正文"
+        }
+        var logs: [String] = []
+        let stats = await builder.build(sourceChunks: [chunk],
+                                        log: { logs.append($0) })
+        XCTAssertEqual(stats.batches, 1)
+        let batchLog = logs.first { $0.contains("批次 1/1") } ?? ""
+        XCTAssertTrue(batchLog.contains("耗时"), "批次日志应包含耗时")
+        XCTAssertTrue(batchLog.contains("字符"), "批次日志应包含输出长度")
+    }
+}
+
+// MARK: - Dreaming 数据源指纹与契约
+
+final class WikiDreamingContractTests: XCTestCase {
+
+    private func record(_ name: String, hash: String) -> DocumentRecord {
+        DocumentRecord(docID: name, docName: name, digest: "", chapters: "",
+                       mdPath: "/\(name)", contentHash: hash)
+    }
+
+    /// 指纹：空库固定值；顺序无关；新增文档与内容重同步都会改变指纹。
+    func testSourceFingerprintStabilityAndChange() {
+        XCTAssertEqual(RAGEngine.sourceFingerprint(from: []), "empty")
+        let a = [record("a.md", hash: "h1"), record("b.md", hash: "h2")]
+        let reordered = [record("b.md", hash: "h2"), record("a.md", hash: "h1")]
+        XCTAssertEqual(RAGEngine.sourceFingerprint(from: a),
+                       RAGEngine.sourceFingerprint(from: reordered), "顺序无关")
+        var contentChanged = a
+        contentChanged[0] = record("a.md", hash: "h1-v2")
+        XCTAssertNotEqual(RAGEngine.sourceFingerprint(from: a),
+                          RAGEngine.sourceFingerprint(from: contentChanged),
+                          "重同步内容变化应改变指纹")
+        XCTAssertNotEqual(RAGEngine.sourceFingerprint(from: a),
+                          RAGEngine.sourceFingerprint(from: a + [record("c.md", hash: "h3")]),
+                          "新增文档应改变指纹")
+    }
+
+    /// 目录树来源契约：extra 非空 = 调用方全分区聚合，直接使用；否则读本分区。
+    func testResolveDocOutlinesContract() {
+        XCTAssertEqual(RAGEngine.resolveDocOutlines(own: ["a": "x"], extra: [:]),
+                       ["a": "x"], "extra 为空回退本分区")
+        XCTAssertEqual(RAGEngine.resolveDocOutlines(own: ["a": "x"], extra: ["a": "y", "b": "z"]),
+                       ["a": "y", "b": "z"], "extra 非空视为完整集合")
+    }
+}
+
+// MARK: - 批次级断点续跑
+
+final class WikiResumeTests: XCTestCase {
+
+    private func chunk(_ id: String, source: String, text: String) -> KnowledgeGraphStore.ChunkListItem {
+        KnowledgeGraphStore.ChunkListItem(id: id, text: text, source: source, heading: "")
+    }
+
+    private func pageOutput(_ name: String) -> String {
+        "=====PAGE: \(name)=====\n---\nname: \(name)\ntitle: \(name)\ndescription: 词条\n---\n正文"
+    }
+
+    /// 中断后续跑：同指纹跳过已完成前缀（不再重复调用），跳过的批次词条保留。
+    func testResumeSkipsCompletedPrefixAfterCancel() async throws {
+        let dir = NSTemporaryDirectory() + "wiki-resume-\(UUID().uuidString.prefix(8))"
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+
+        // 三个不同来源 → makeBatches 切成 3 批。
+        let chunks = [
+            chunk("c1", source: "a.md", text: "阿尔法正文"),
+            chunk("c2", source: "b.md", text: "贝塔正文"),
+            chunk("c3", source: "c.md", text: "伽马正文"),
+        ]
+        let outputs = ["alpha", "beta", "gamma"]
+        var calls = 0
+        let builder = WikiBuilder(wikiDirectory: dir) { _, _ in
+            let name = outputs[min(calls, outputs.count - 1)]
+            calls += 1
+            return Self.pageOutputText(name)
+        }
+
+        // 取消在第 3 次检查（第 3 批边界）生效：第 1、2 批完整落盘。
+        var checks = 0
+        let firstStats = await builder.build(
+            sourceChunks: chunks,
+            resumeFingerprint: "fp-1",
+            shouldCancel: { checks += 1; return checks >= 3 },
+            log: nil)
+        XCTAssertEqual(firstStats.batches, 2)
+        let checkpoint = WikiBuilder.loadCheckpoint(wikiDirectory: dir)
+        XCTAssertEqual(checkpoint?.completedBatches, 2)
+        XCTAssertEqual(checkpoint?.fingerprint, "fp-1")
+
+        // 续跑：同指纹 → 跳过前 2 批，只补跑第 3 批（LLM 累计 3 次调用）。
+        let resumeStats = await builder.build(sourceChunks: chunks,
+                                              resumeFingerprint: "fp-1",
+                                              log: nil)
+        XCTAssertEqual(calls, 3, "续跑只应补跑未完成的批次（第 3 批）")
+        XCTAssertEqual(resumeStats.batches, 1)
+        let pages = WikiBuilder.loadExistingPages(
+            in: (dir as NSString).appendingPathComponent("pages"))
+        XCTAssertEqual(Set(pages.keys), ["alpha", "beta", "gamma"],
+                       "三批词条最终都应落盘")
+        let resumedCheckpoint = WikiBuilder.loadCheckpoint(wikiDirectory: dir)
+        XCTAssertEqual(resumedCheckpoint?.completedBatches, 3)
+    }
+
+    /// 指纹变化（同步新增文档）→ 检查点失效，全量重跑。
+    func testFingerprintChangeInvalidatesCheckpoint() async throws {
+        let dir = NSTemporaryDirectory() + "wiki-resume-\(UUID().uuidString.prefix(8))"
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        WikiBuilder.saveCheckpoint(fingerprint: "fp-old", batchCount: 3,
+                                   completedBatches: 2, wikiDirectory: dir)
+        var calls = 0
+        let builder = WikiBuilder(wikiDirectory: dir) { _, _ in
+            calls += 1
+            return Self.pageOutputText("alpha")
+        }
+        let chunks = [
+            chunk("c1", source: "a.md", text: "阿尔法正文"),
+            chunk("c2", source: "b.md", text: "贝塔正文"),
+            chunk("c3", source: "c.md", text: "伽马正文"),
+        ]
+        let stats = await builder.build(sourceChunks: chunks,
+                                        resumeFingerprint: "fp-new",
+                                        log: nil)
+        XCTAssertEqual(stats.batches, 3, "指纹不一致应全量重跑")
+        XCTAssertEqual(calls, 3)
+        let checkpoint = WikiBuilder.loadCheckpoint(wikiDirectory: dir)
+        XCTAssertEqual(checkpoint?.fingerprint, "fp-new", "检查点应随新一轮构建刷新")
+        XCTAssertEqual(checkpoint?.completedBatches, 3)
+    }
+
+    /// 检查点显示全部批次已完成 → 直接返回，不重复调用。
+    func testAllCompletedCheckpointShortCircuits() async throws {
+        let dir = NSTemporaryDirectory() + "wiki-resume-\(UUID().uuidString.prefix(8))"
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        WikiBuilder.saveCheckpoint(fingerprint: "fp-1", batchCount: 2,
+                                   completedBatches: 2, wikiDirectory: dir)
+        let builder = WikiBuilder(wikiDirectory: dir) { _, _ in
+            XCTFail("全部批次已完成时不应再调用 LLM")
+            return ""
+        }
+        let chunks = [chunk("c1", source: "a.md", text: "阿尔法正文"),
+                      chunk("c2", source: "b.md", text: "贝塔正文")]
+        let stats = await builder.build(sourceChunks: chunks,
+                                        resumeFingerprint: "fp-1",
+                                        log: nil)
+        XCTAssertEqual(stats.batches, 0)
+        XCTAssertEqual(stats.pagesWritten, 0)
+    }
+
+    private static func pageOutputText(_ name: String) -> String {
+        "=====PAGE: \(name)=====\n---\nname: \(name)\ntitle: \(name)\ndescription: 词条\n---\n正文"
+    }
+}

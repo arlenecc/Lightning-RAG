@@ -1447,6 +1447,49 @@ public final class RAGEngine {
         (try? ensureWikiStore())?.pageCount() ?? 0
     }
 
+    /// wiki 构建数据源选择（与 KnowledgeGraphBuilder 的 extraChunkRefs 契约一致）。
+    /// extraChunkRefs 非空时视为调用方提供的完整集合（按 id 去重，跨分区聚合里
+    /// 已含本分区），不再拼接自身 chunks 表，避免默认分区切片重复蒸馏。
+    static func resolveSourceChunks(own: [KnowledgeGraphStore.ChunkListItem],
+                                    extraChunkRefs: [KnowledgeGraphStore.ChunkListItem])
+        -> [KnowledgeGraphStore.ChunkListItem] {
+        guard !extraChunkRefs.isEmpty else { return own }
+        var seen = Set<String>()
+        return extraChunkRefs.filter { seen.insert($0.id).inserted }
+    }
+
+    /// 目录树来源选择：extra 非空 = 调用方已聚合全部分区（与切片来源同契约），
+    /// 直接使用；否则读本分区 documents 表。
+    static func resolveDocOutlines(own: [String: String],
+                                   extra: [String: String]) -> [String: String] {
+        extra.isEmpty ? own : extra
+    }
+
+    /// 本分区各文档的目录树（仅章节标题，来自 documents 表的 chapters JSON）。
+    /// wiki 构建批次随批下发，使命名与粒度跨批一致；无目录的文档不在映射里。
+    public func wikiDocOutlines() -> [String: String] {
+        var out: [String: String] = [:]
+        for record in store?.allDocumentRows() ?? [] {
+            guard let text = OutlineResolver.outlineText(fromChaptersJSON: record.chapters),
+                  !text.isEmpty else { continue }
+            out[record.docName] = text
+        }
+        return out
+    }
+
+    /// 本分区数据源指纹：文档数 + 各文档「名称:内容哈希」排序拼接。
+    /// 同步新增文档 / 重同步（内容变化）都会改变指纹；空闲 Dreaming 据此
+    /// 判断 wiki 是否需要重建，避免每次空闲都全量重跑。空库返回固定值。
+    public func wikiSourceFingerprint() -> String {
+        Self.sourceFingerprint(from: store?.allDocumentRows() ?? [])
+    }
+
+    /// 指纹计算（纯函数可测）：顺序无关；空表固定 "empty"。
+    static func sourceFingerprint(from records: [DocumentRecord]) -> String {
+        let rows = records.map { "\($0.docName):\($0.contentHash)" }.sorted()
+        return rows.isEmpty ? "empty" : "\(rows.count)|" + rows.joined(separator: ",")
+    }
+
     /// 构建知识 Wiki：把知识库切片蒸馏成 markdown 词条页 + FTS5 索引。
     ///
     /// LLM 选择与知识图谱构建同策略：辅助模型优先（`auxLLM` 显式传入 >
@@ -1457,7 +1500,8 @@ public final class RAGEngine {
         auxLLM: LLMService? = nil,
         progress: ((Int, Int, String) -> Void)? = nil,
         log: ((String) -> Void)? = nil,
-        extraChunkRefs: [KnowledgeGraphStore.ChunkListItem] = []
+        extraChunkRefs: [KnowledgeGraphStore.ChunkListItem] = [],
+        extraDocOutlines: [String: String] = [:]
     ) async -> WikiBuildStats {
         var stats = WikiBuildStats()
         guard let selection = resolveKnowledgeGraphLLM(preferred: auxLLM) else {
@@ -1471,22 +1515,42 @@ public final class RAGEngine {
             onMainModelFallback?()
         }
         let service = selection.service
-        // 数据源：本地 chunks 表（与图谱同源）；多分区/极速模式的切片经
-        // extraChunkRefs 一并纳入。
-        let chunks = knowledgeGraphSourceChunks() + extraChunkRefs
+        // 数据源：extraChunkRefs 非空 = 调用方已提供完整跨库/跨模式切片集合
+        // （与 KnowledgeGraphBuilder 同契约），按 id 去重后直接使用；
+        // 为空才读本引擎 chunks 表。此前是「自身 + extra」拼接，而调用方传入的
+        // 全分区聚合（allZonesKnowledgeGraphSourceChunks）已包含默认分区，
+        // 导致默认分区切片被蒸馏两遍（单分区也整库翻倍、双倍 LLM 批次）。
+        let chunks = Self.resolveSourceChunks(own: knowledgeGraphSourceChunks(),
+                                              extraChunkRefs: extraChunkRefs)
         guard !chunks.isEmpty else {
             log?("[wiki] 知识库还没有任何切片，请先完成知识同步再构建 wiki")
             return stats
         }
-        log?("[wiki] 开始构建：\(chunks.count) 个切片")
+        // 目录树与切片同契约：extra 非空 = 全分区聚合（AppModel 注入），否则读本分区。
+        let docOutlines = Self.resolveDocOutlines(own: wikiDocOutlines(),
+                                                  extra: extraDocOutlines)
+        log?("[wiki] 开始构建：\(chunks.count) 个切片，\(docOutlines.count) 份目录树")
 
         let builder = WikiBuilder(wikiDirectory: wikiDirectory) { messages, shouldCancel in
             await Self.collectWikiOutput(service: service, messages: messages,
                                          shouldCancel: shouldCancel)
         }
         stats = await builder.build(sourceChunks: chunks,
+                                    docOutlines: docOutlines,
+                                    resumeFingerprint: wikiSourceFingerprint(),
                                     shouldCancel: { Task.isCancelled },
                                     progress: progress, log: log)
+
+        // 归并 pass：跨批次重复词条归拢（organizer 的语义部分）。LLM 只产出
+        // 「谁并入谁」计划，执行是机械的；归并后再重建索引，保证索引与页一致。
+        let consolidateStart = Date()
+        let consolidated = await builder.consolidate(shouldCancel: { Task.isCancelled },
+                                                     log: log)
+        stats.mergesApplied = consolidated.merges
+        if consolidated.merges > 0 || consolidated.calls > 0 {
+            log?("[wiki] 归并阶段耗时 \(Int(Date().timeIntervalSince(consolidateStart)))s"
+                + "（\(consolidated.calls) 次计划调用，合并 \(consolidated.merges) 个词条）")
+        }
 
         // 索引重建：事务内清空后按 pages 目录全量写入（写入失败/取消留下的
         // 页面也会入索引，保证索引与页文件一致）；并发检索不会看到半空索引。
@@ -1501,7 +1565,8 @@ public final class RAGEngine {
             }
             try store.rebuildAll(records: records)
             log?("[wiki] 索引完成：\(store.pageCount()) 个词条"
-                + "（页 \(stats.pagesWritten)，失败批 \(stats.failedBatches)）")
+                + "（页 \(stats.pagesWritten)，归并 \(stats.mergesApplied)，"
+                + "失败批 \(stats.failedBatches)）")
         } catch {
             log?("[wiki] 索引重建失败：\(error.localizedDescription)")
         }

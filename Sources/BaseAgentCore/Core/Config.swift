@@ -535,6 +535,11 @@ public struct AgentConfig: Sendable {
     /// 检索召回模式：vector（向量检索）/ colbert（极速检索）/ decision（决策判定）。
     /// 默认 vector；旧配置用 colbertReaderEnabled，migrate 时据此转换。
     public var ragMode: String = "vector"
+    /// wiki Dreaming 模式：主模型空闲且知识源有更新（文档清单/内容哈希指纹变化）
+    /// 时，后台自动重建知识 Wiki；用户交互即抢占中断，下次空闲重试。
+    /// 默认开启：利用模型空闲时间完成 wiki 抽取建库，免去手动构建的长时间等待；
+    /// 仅 ragMode == wiki 时生效，不改变向量/极速模式行为。
+    public var wikiDreamingEnabled: Bool = true
     /// 决策模型后端：mlx-lm / mlx-vlm / gguf。
     public var decisionModelBackend: String = "mlx-vlm"
     /// 决策模型种类：meteor（readout 头）或 valen（MixerHead）。决定 scorer 后端，
@@ -955,6 +960,7 @@ public struct AgentConfig: Sendable {
             decisionTopN = [3, 5, 10].contains(v) ? v : 5
         }
         if let v = bool("multi_zone_use_decision_judge") { multiZoneUseDecisionJudge = v }
+        if let v = bool("wiki_dreaming_enabled") { wikiDreamingEnabled = v }
         if let v = bool("kernel_decision_gate_enabled") { kernelDecisionGateEnabled = v }
         // 旧键 kernel_decision_gate_threshold 兼容：只作为执行完成度阈值的后备。
         if let v = double("kernel_decision_gate_threshold") {
@@ -1532,6 +1538,7 @@ public struct AgentConfig: Sendable {
             "decision_core_sentence_count": decisionCoreSentenceCount,
             "decision_top_n": decisionTopN,
             "multi_zone_use_decision_judge": multiZoneUseDecisionJudge,
+            "wiki_dreaming_enabled": wikiDreamingEnabled,
             "kernel_decision_gate_enabled": kernelDecisionGateEnabled,
             "kernel_decision_gate_threshold": kernelFinishGateThreshold,
             "kernel_finish_gate_threshold": kernelFinishGateThreshold,

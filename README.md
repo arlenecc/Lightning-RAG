@@ -10,7 +10,7 @@ macOS 原生自主 Agent。控制流是**三态自动机 + 五级上下文压缩
 - **向量检索模式**（默认）：jina-v5 单向量 + Matryoshka + int8 入库，FTS5 + 向量 RRF 融合 + 二值粗筛 + 可选 ANN + reranker；切片正文先入库、embedding 后台异步补齐。
 - **极速检索模式**（ColBERT 多向量）：jina-colbert-v2 多向量 + 残差量化写独立 `colbert.db`，簇心粗筛 + MaxSim 精排；大分片进上下文、其余作引用气泡；编码同样后台异步补齐。
 - **决策判定模式**：BM25 粗筛原文切片 → 字符级 3-gram BM25 抽核心句代表切片 → PKU-KCL-Meteor 决策模型批量判定相关性 → 返回得分最高的 TopN；不依赖 embedding。
-- **Wiki 模式**（v1.5.0 新增）：点「构建知识 Wiki」，用辅助模型（不可用时主模型 isolated 兜底）把已同步切片蒸馏成 markdown 词条页，写入独立 `<ragDir>/wiki/wiki.db` 的 FTS5 索引；检索用 jieba 分词后按 BM25 加权命中（标题 10 / 标签 5 / 双链 3 / 正文 1），命中后回读词条原文，top-1 进上下文、其余作引用气泡。不依赖 embedding / reranker / 向量回填。
+- **Wiki 模式**（v1.5.0 新增）：点「构建知识 Wiki」，用辅助模型（不可用时主模型 isolated 兜底）把已同步切片蒸馏成 markdown 词条页，写入独立 `<ragDir>/wiki/wiki.db` 的 FTS5 索引；按 2 万字符/批蒸馏并随批附「仅章节标题」目录树，构建结束自动跑归并 pass（LLM 只产出「谁并入谁」计划，机械执行正文并入、aliases 并入与全库双链改写），跨批次重复词条自动归拢；检索用 jieba 分词后按 BM25 加权命中（标题 10 / 标签 5 / 双链 3 / 正文 1），命中后回读词条原文，top-1 进上下文、其余作引用气泡。不依赖 embedding / reranker / 向量回填。可勾选「启用Dreaming模式」（wiki 选项卡）：主模型空闲且知识源有更新（文档清单/内容哈希指纹变化）时后台自动重建，用户交互或维护任务在批次边界抢占中断、下次空闲续建，参考 RSI 的空闲轮询机制。
 
 前三种模式同步时都先把切片正文落库（FTS 立即可检索），向量/编码由后台补齐；完备状态与「补做向量」按钮在配置区可见。manifest 按切片存储归属分组（向量/决策共用 `index.sqlite`，极速用 `colbert.db`），模式切换互不触发全量重建，只有源目录切换才重建、内容变化走增量。Wiki 模式不参与同步管线与 manifest 分组：词条由显式构建生成，源内容变化后需重新构建 Wiki。
 
@@ -65,9 +65,9 @@ scripts/package-app.sh release && scripts/package-dmg.sh
 只产出单一形态：应用本体不含任何内置模型，potion 语义切片 / jina embedding /
 jina reranker 均在首次启动时从 hf-mirror 自动下载；cppjieba 词典（约 13MB）随 App
 内置，不参与下载。主模型、辅助模型与 OCR 需在配置中指定本地模型路径。按「打包 App
-→ 打包 DMG」顺序构建，当前发布标签 `v1.5.1` 对应的验证产物为
-`dist/Lightning-RAG-1.5.1.dmg`（约 44MB）。两个脚本的默认 `VERSION` 仍是 `1.4.17`，
-发布时建议显式传 `VERSION=1.5.1`，也可通过 `package-dmg.sh` 的参数覆盖。
+→ 打包 DMG」顺序构建，当前发布标签 `v1.5.2` 对应的验证产物为
+`dist/Lightning-RAG-1.5.2.dmg`（约 44MB）。两个脚本的默认 `VERSION` 仍是 `1.4.17`，
+发布时建议显式传 `VERSION=1.5.2`，也可通过 `package-dmg.sh` 的参数覆盖。
 
 测试覆盖（当前约 1800 个 XCTest；真实模型 E2E 在本地权重存在时随每次测试自动运行，缺少权重或需要外网/GGUF 等环境的用例会跳过）：sqlite-vec 事务写入/回滚、两段式 KNN、二值签名编码与 LSB-first 位打包、
     bin 表同 rowid 写入与覆盖率计数器、两阶段粗筛精排与 ANN 旁路、

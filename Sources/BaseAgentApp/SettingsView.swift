@@ -152,6 +152,9 @@ struct SettingsView: View {
     @State private var rrfVectorWeight: Double = 0.7
     /// 多库联合检索是否用判定模型（向量/极速模式共用开关）。
     @State private var multiZoneUseDecisionJudge = false
+    /// wiki Dreaming 模式：主模型空闲且知识源有更新时后台自动重建知识 Wiki。
+    /// 默认值与 AgentConfig.wikiDreamingEnabled 一致（默认开启）。
+    @State private var wikiDreamingEnabled = true
     @State private var kernelDecisionGateEnabled = true
     @State private var kernelFinishGateThreshold = 0.5
     @State private var kernelPlanReviewThreshold = 0.5
@@ -1212,6 +1215,11 @@ struct SettingsView: View {
                 }
                 Text(L("词条数：\(model.wikiPageCount)"))
                     .font(.caption2).foregroundStyle(.secondary)
+                Toggle(L("启用Dreaming模式"), isOn: $wikiDreamingEnabled)
+                    .toggleStyle(.checkbox)
+                    .help(L("主模型空闲且知识源有更新（同步新文档/重同步）时，后台自动重建知识 Wiki；"
+                        + "用户交互或维护任务会在批次边界抢占中断，下次空闲继续；"
+                        + "点「应用配置」生效"))
                 Spacer(minLength: 8)
             }
             Text(L("wiki 模式检索：查询用 jieba 分词后按 BM25 加权命中词条"
@@ -1902,6 +1910,7 @@ struct SettingsView: View {
                     enabled: $0.enabled, isDefault: $0.isDefault)
         }
         ragMode = config.ragMode
+        wikiDreamingEnabled = config.wikiDreamingEnabled
         decisionModelBackend = config.decisionModelBackend
         decisionModelKind = config.decisionModelKind
         decisionModelPath = config.decisionModelPath
@@ -2319,6 +2328,7 @@ struct SettingsView: View {
         config.colbertQueryPrune = colbertQueryPrune
         config.ragRRFVectorWeight = min(max(rrfVectorWeight, 0.1), 0.9)
         config.multiZoneUseDecisionJudge = multiZoneUseDecisionJudge
+        config.wikiDreamingEnabled = wikiDreamingEnabled
         config.kernelDecisionGateEnabled = kernelDecisionGateEnabled
         config.kernelFinishGateThreshold = kernelFinishGateThreshold
         config.kernelPlanReviewThreshold = kernelPlanReviewThreshold

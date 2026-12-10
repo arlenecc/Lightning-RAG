@@ -432,6 +432,12 @@ final class AppViewModel: ObservableObject {
     private(set) var agent: Agent?
     /// RSI 空闲自改进协调器（启用 RSI 后驱动后台自探测周期）。
     private var rsiCoordinator: RSIAppCoordinator?
+    /// wiki Dreaming 空闲后台构建协调器（参考 RSIAppCoordinator 的轮询模式）。
+    private var dreamingCoordinator: WikiDreamingCoordinator?
+    /// 当前 wiki 构建是否由 Dreaming 触发（交互抢占与指纹记账只针对 Dreaming 构建）。
+    private var wikiBuildIsDreaming = false
+    /// Dreaming 构建整批失败的最近时间（冷却期内不再自动重试）。
+    private var dreamingLastFailureAt: Date?
     private var streamingID: UUID?
     private var pendingToolIndices: [String: [Int]] = [:]
     private var runTask: Task<Void, Never>?
@@ -922,6 +928,7 @@ final class AppViewModel: ObservableObject {
         agent = newAgent
         bindScheduler()
         syncRSICoordinator()
+        syncDreamingCoordinator()
         refreshRAGStatus()
         refreshKnowledgeGraphStatus()
         Task { [weak newAgent] in
@@ -1209,6 +1216,7 @@ final class AppViewModel: ObservableObject {
                 // 卸载完成即同步 RSI：协调器会先停掉在途周期再换引用，
                 // 不能在加载新模型的几秒里继续用已关闭的旧实例跑探针。
                 self.syncRSICoordinator()
+                self.syncDreamingCoordinator()
                 LocalModelFactory.shared.unloadLLMCaches()
                 let service = LocalModelFactory.shared.makeLLM(config: newConfig)
                 do {
@@ -1218,6 +1226,7 @@ final class AppViewModel: ObservableObject {
                     guard self.configGeneration == generation else { return }
                     agent.switchLLM(service)
                     self.syncRSICoordinator()
+                    self.syncDreamingCoordinator()
                     self.mainModelLoaded = true
                     let label = newConfig.localLLMModel.isEmpty
                         ? L("默认主模型") : newConfig.localLLMModel
@@ -1271,6 +1280,7 @@ final class AppViewModel: ObservableObject {
             if self.configGeneration == generation {
                 // 主槽位已在卸载/装载两个边界同步；这里覆盖辅助槽位与配置变化。
                 self.syncRSICoordinator()
+                self.syncDreamingCoordinator()
                 self.isModelLoading = false
                 // 单槽位重载前已取消空闲计时；重载结束后恢复闲时摘要调度。
                 if !self.isRunning { self.scheduleIdleUnload() }
@@ -1565,9 +1575,11 @@ final class AppViewModel: ObservableObject {
 
     func send(_ input: String, images: [Data] = []) {
         let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
-        // 用户交互即抢占：RSI 后台周期在最近探针边界中断续跑。
+        // 用户交互即抢占：RSI 后台周期在最近探针边界中断续跑；
+        // Dreaming 后台 wiki 构建在最近批次边界中断（已完成部分保留）。
         if !text.isEmpty || !images.isEmpty {
             rsiCoordinator?.noteUserInteraction()
+            cancelDreamingWikiBuild()
         }
         // 模型加载/预热期间不再丢弃用户输入：请求排队，MLXLLMService.chatStream
         // 等预热结束后直接复用刚建好的 system+tools 前缀。
@@ -3192,8 +3204,75 @@ final class AppViewModel: ObservableObject {
             return
         }
         cancelIdleUnload()
+        wikiBuildIsDreaming = false
         isBuildingWiki = true
         statusText = L("正在构建知识 Wiki…")
+        // 手动构建保持原语义：点了按钮立刻返回，进度经 statusText 异步刷新。
+        Task { await performWikiBuild(dreaming: false) }
+    }
+
+    /// Dreaming 空闲触发的后台构建入口（协调器轮询调用）。
+    /// 条件把关在 dreamingEligible；这里再兜一层 isBuildingWiki 防并发。
+    /// 完成后等待构建任务退出，协调器才进入下一轮判定（避免叠加两个构建）。
+    private func dreamingWikiBuild() async {
+        guard !isBuildingWiki else { return }
+        cancelIdleUnload()
+        wikiBuildIsDreaming = true
+        isBuildingWiki = true
+        statusText = L("Dreaming：后台构建知识 Wiki…")
+        await performWikiBuild(dreaming: true)
+    }
+
+    /// Dreaming 记账键：上次构建完成时的知识源指纹（跨启动持久）。
+    private static let dreamingFingerprintKey = "wiki.dreaming.lastBuiltFingerprint"
+    /// Dreaming 构建整批失败后的重试冷却：避免同一个确定性错误反复唤醒模型。
+    private static let dreamingFailureCooldownSeconds: TimeInterval = 3_600
+
+    /// Dreaming 触发条件（协调器每分钟轮询一次）：开关开启且处于 wiki 模式、
+    /// 全套空闲（与 RSI 同款判定）、模型可用、距上次失败超过冷却、
+    /// 且知识源指纹与上次构建完成时不一致（同步没变就不重跑）。
+    private func dreamingEligible() -> Bool {
+        guard config.wikiDreamingEnabled, config.ragMode == "wiki" else { return false }
+        guard let agent else { return false }
+        guard isRSIIdle else { return false }
+        guard agent.auxLLM != nil || mainModelLoaded else { return false }
+        if let fail = dreamingLastFailureAt,
+           Date().timeIntervalSince(fail) < Self.dreamingFailureCooldownSeconds {
+            return false
+        }
+        let fingerprint = agent.allZonesWikiSourceFingerprint()
+        return fingerprint != UserDefaults.standard.string(forKey: Self.dreamingFingerprintKey)
+    }
+
+    /// 用户交互抢占 Dreaming 构建（手动构建不受影响）：立即取消，
+    /// 构建循环在最近批次边界落盘退出，已完成部分保留。
+    private func cancelDreamingWikiBuild() {
+        guard wikiBuildIsDreaming, isBuildingWiki else { return }
+        appendLog("[wiki] Dreaming 构建被用户交互抢占")
+        wikiBuildTask?.cancel()
+    }
+
+    /// 按配置启用/停用 Dreaming 空闲后台构建（与 syncRSICoordinator 同节奏调用）。
+    private func syncDreamingCoordinator() {
+        let enabled = config.wikiDreamingEnabled && config.ragMode == "wiki"
+        if enabled, dreamingCoordinator == nil {
+            dreamingCoordinator = WikiDreamingCoordinator(
+                isEligible: { [weak self] in await self?.dreamingEligible() ?? false },
+                runBuild: { [weak self] in await self?.dreamingWikiBuild() },
+                log: { [weak self] line in
+                    Task { @MainActor [weak self] in self?.appendLog(line) }
+                })
+        }
+        dreamingCoordinator?.sync(enabled: enabled)
+    }
+
+    /// 构建主体：requestWikiBuild（手动）与 Dreaming（空闲自动）共用。
+    /// `dreaming` = 空闲后台触发：主模型兜底只记日志不弹窗（无人值守），
+    /// 进度回调在批次边界检测用户活动/维护任务并抢占；结束后按结果记账
+    /// （成功记指纹、整批失败记冷却、被抢占不记）；手动构建行为不变。
+    private func performWikiBuild(dreaming: Bool) async {
+        guard let agent else { return }
+        let fingerprint = agent.allZonesWikiSourceFingerprint()
         let target = ObjectIdentifier(agent)
         let task = Task.detached(priority: .utility) { [weak self] in
             await self?.stopSummaryIdleSession()
@@ -3206,6 +3285,7 @@ final class AppViewModel: ObservableObject {
                 await MainActor.run { [weak self] in
                     guard let self else { return }
                     self.isBuildingWiki = false
+                    self.wikiBuildIsDreaming = false
                     if !self.isRunning, !self.isSyncing, !self.isDeduplicating,
                        !self.isBuildingANN, !self.isModelLoading, !self.isWarmingUp {
                         self.statusText = L("就绪")
@@ -3214,42 +3294,81 @@ final class AppViewModel: ObservableObject {
                 }
                 return
             }
-            // 主模型兜底提示：引擎回调 → 弹窗（只弹一次）。
+            // 主模型兜底提示：手动构建弹窗提醒一次；Dreaming 静默记日志（无人值守不弹窗）。
             await MainActor.run { [weak self] in
                 self?.agent?.ragEngine.onMainModelFallback = { [weak self] in
-                    Task { @MainActor [weak self] in self?.showWikiMainFallbackNotice() }
+                    if dreaming {
+                        self?.appendLog("[wiki] Dreaming：辅助模型不可用，本次用主模型 isolated 兜底")
+                    } else {
+                        Task { @MainActor [weak self] in self?.showWikiMainFallbackNotice() }
+                    }
                 }
             }
-            // 聚合所有挂载分区 + 极速模式 colbert.db 的切片，统一蒸馏成 wiki。
+            // 聚合所有挂载分区 + 极速模式 colbert.db 的切片，统一蒸馏成 wiki；
+            // 目录树随批下发（仅章节标题），使命名与粒度跨批一致。
             let sourceChunks = agent.allZonesKnowledgeGraphSourceChunks()
             let stats = await agent.ragEngine.buildKnowledgeWiki(
                 auxLLM: agent.auxLLM,
                 progress: { current, total, message in
                     Task { @MainActor [weak self] in
                         guard let self, self.isBuildingWiki else { return }
+                        // Dreaming 抢占（批次边界）：检测到用户活动/维护任务启动
+                        // 即取消构建；已完成批次已落盘，剩余部分下次空闲重跑。
+                        if dreaming, self.isRunning || self.isSyncing || self.isDeduplicating
+                            || self.isBuildingANN || self.isBuildingKG || self.isResolvingEntities
+                            || self.isBuildingColbertANN || self.isModelLoading || self.isWarmingUp {
+                            self.appendLog("[wiki] Dreaming：检测到用户活动/维护任务，批次边界停止构建")
+                            self.wikiBuildTask?.cancel()
+                            return
+                        }
                         self.statusText = total > 0 ? "\(message) \(current)/\(total)" : message
                     }
                 },
                 log: { line in
                     Task { @MainActor [weak self] in self?.appendLog(line) }
                 },
-                extraChunkRefs: sourceChunks)
+                extraChunkRefs: sourceChunks,
+                extraDocOutlines: agent.allZonesWikiDocOutlines())
+            // 被抢占与否在 detached 任务内部自检：Task.isCancelled 即本任务。
+            let wasCancelled = Task.isCancelled
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 self.isBuildingWiki = false
+                self.wikiBuildIsDreaming = false
                 if let current = self.agent, ObjectIdentifier(current) == target {
                     self.refreshRAGStatus()
                     self.refreshWikiPageCount()
                 }
-                self.appendLog("[wiki] 知识 Wiki 构建完成：写入 \(stats.pagesWritten) 个词条"
-                    + "（\(stats.batches) 批，失败批 \(stats.failedBatches)，"
-                    + (stats.usedMainModelFallback ? "主模型兜底）" : "辅助模型）"))
-                self.statusText = L("知识 Wiki 构建完成")
+                if dreaming {
+                    if wasCancelled {
+                        self.appendLog("[wiki] Dreaming 构建已中断（已完成部分保留），下次空闲继续")
+                        self.statusText = L("Dreaming 构建已中断")
+                    } else if stats.batches == 0, stats.failedBatches > 0 {
+                        self.dreamingLastFailureAt = Date()
+                        self.appendLog("[wiki] Dreaming 构建全部批次失败，冷却 1 小时内不再自动重试")
+                        self.statusText = L("Dreaming 构建失败")
+                    } else {
+                        UserDefaults.standard.set(fingerprint,
+                                                  forKey: Self.dreamingFingerprintKey)
+                        self.appendLog("[wiki] Dreaming 构建完成：写入 \(stats.pagesWritten) 个词条"
+                            + "（\(stats.batches) 批，失败批 \(stats.failedBatches)，"
+                            + (stats.usedMainModelFallback ? "主模型兜底）" : "辅助模型）"))
+                        self.statusText = L("Dreaming 构建完成")
+                    }
+                } else {
+                    self.appendLog("[wiki] 知识 Wiki 构建完成：写入 \(stats.pagesWritten) 个词条"
+                        + "（\(stats.batches) 批，失败批 \(stats.failedBatches)，"
+                        + (stats.usedMainModelFallback ? "主模型兜底）" : "辅助模型）"))
+                    self.statusText = L("知识 Wiki 构建完成")
+                }
                 self.scheduleIdleUnload()
             }
         }
         wikiBuildTask = task
         maintenanceTasks.register(MaintenanceKey.wikiBuild, task)
+        if dreaming {
+            await task.value
+        }
     }
 
     /// 停止知识 Wiki 构建。
@@ -3257,6 +3376,7 @@ final class AppViewModel: ObservableObject {
         guard isBuildingWiki else { return }
         statusText = L("正在停止知识 Wiki 构建…")
         appendLog("用户请求停止知识 Wiki 构建")
+        wikiBuildIsDreaming = false
         wikiBuildTask?.cancel()
     }
 
@@ -3704,6 +3824,7 @@ final class AppViewModel: ObservableObject {
             agent.switchLLM(LocalModelFactory.shared.makeLLM(config: config))
             // 同步恢复的模型实例也要交给 RSI，防止探针继续持有卸载占位服务。
             syncRSICoordinator()
+            syncDreamingCoordinator()
         }
         if shouldLoadAux, agent.auxLLM == nil {
             agent.auxLLM = LocalModelFactory.shared.makeAuxLLM(config: config)

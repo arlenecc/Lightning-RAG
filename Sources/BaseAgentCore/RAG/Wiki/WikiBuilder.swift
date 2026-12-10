@@ -12,6 +12,8 @@ public struct WikiBuildStats: Sendable, Equatable {
     public var failedBatches: Int = 0
     /// 是否改用主模型 isolated 兜底。
     public var usedMainModelFallback: Bool = false
+    /// 归并 pass 中被并入其它词条的重复词条数。
+    public var mergesApplied: Int = 0
 
     public init() {}
 }
@@ -33,13 +35,29 @@ public struct WikiBuildStats: Sendable, Equatable {
 /// （关闭 thinking、独立 KV，不碰主会话缓存），并提示「构建期间系统会变慢」。
 public final class WikiBuilder {
 
-    /// 单批输入的字符预算：辅助模型上下文通常 8k token，系统提示约 1.5k，
-    /// 输出可能 4k+；每批压在 6k 字符内留足余量。
-    static let batchCharBudget = 6_000
-    /// 单批输出硬上限（字符）：超过按断流止损，不无限等模型复述。
-    static let maxOutputChars = 20_000
-    /// 随批次下发的已有词条清单上限：超出的不再下发（靠 slug 命名约束收敛）。
-    static let existingPageListLimit = 80
+    /// 单批输入的字符预算：主模型上下文默认 32k（20k 字符 ≈ 1.1~1.4 万 token，
+    /// 加词条清单与输出仍装得下）；批次数比旧 6k 预算少约 70%，系统提示与
+    /// 词条清单的重复次数同步减少。辅助模型窗口不足时，使用方可临时调大其上下文窗口。
+    static let batchCharBudget = 20_000
+    /// 单批输出硬上限（字符）：SOP 已约束 ≤10000，这里是模型不听话时的
+    /// 断流止损线（截断只丢最后一个未写完的页，解析可容忍）。
+    /// 20k 输入配 10k 输出（蒸馏压缩率约 0.5），批次数减少后总耗时仍大幅下降。
+    static let maxOutputChars = 12_000
+    /// 随批次下发的已有词条清单上限（条数硬顶，防病态清单）。
+    static let existingPageListLimit = 240
+    /// 清单里每条描述的截断长度：保 slug 可辨识即可，字符预算留给覆盖面。
+    static let existingPageDescriptionLimit = 60
+    /// 清单总字符预算（≈1.6k token）：覆盖面从旧版 80 条提到 240 条，
+    /// 同时不挤占切片与输出的空间。超预算的尾部词条不再下发。
+    static let existingPageListCharBudget = 3_200
+    /// 随批下发的单文档目录树截断长度：仅章节标题（无摘要），超长目录页截尾。
+    static let docOutlineCharLimit = 1_200
+    /// 归并 pass 的触发下限：词条太少没有归并价值，省掉这几次调用。
+    static let consolidateMinPages = 8
+    /// 单次归并计划调用的清单条数（≈3k 字符，8k 辅助模型装得下）。
+    static let consolidateListPerCall = 60
+    /// 单次构建归并数量的硬上限：防误判连环吞页，出问题也限制在可控范围。
+    static let consolidateMaxMerges = 200
 
     /// 词条页目录（`<wiki 目录>/pages`）。
     let pagesDirectory: String
@@ -61,7 +79,14 @@ public final class WikiBuilder {
 
     /// 从知识库切片构建 wiki。`sourceChunks` 须按 (source, chunk_index) 有序
     /// （`RAGEngine.knowledgeGraphSourceChunks()` 已保证）。
+    /// `docOutlines`：source → 目录树文本（仅章节标题），随批下发让模型把握
+    /// 全局结构，跨批命名更一致；缺目录的文档照常处理。
+    /// `resumeFingerprint`：知识源指纹（文档清单+内容哈希）。提供时维护批次级
+    /// 断点：与落盘检查点的指纹/批次数一致则跳过已完成前缀（makeBatches 确定
+    /// 性分批保证同指纹同边界），中断后续跑；指纹不一致全量重跑。
     public func build(sourceChunks: [KnowledgeGraphStore.ChunkListItem],
+                      docOutlines: [String: String] = [:],
+                      resumeFingerprint: String? = nil,
                       shouldCancel: @escaping () -> Bool = { false },
                       progress: ((Int, Int, String) -> Void)? = nil,
                       log: ((String) -> Void)? = nil) async -> WikiBuildStats {
@@ -70,6 +95,25 @@ public final class WikiBuilder {
                                                  withIntermediateDirectories: true)
         let batches = Self.makeBatches(sourceChunks)
         progress?(0, batches.count, "准备构建 wiki")
+
+        // 断点续跑：检查点指纹与本轮一致且批次数相同 → 跳过已完成前缀。
+        // makeBatches 是确定性分批，同指纹必同边界；指纹变了就全量重跑。
+        var startBatch = 0
+        if let fingerprint = resumeFingerprint,
+           let checkpoint = Self.loadCheckpoint(wikiDirectory: wikiDirectory),
+           checkpoint.fingerprint == fingerprint,
+           checkpoint.batchCount == batches.count {
+            if checkpoint.completedBatches >= batches.count {
+                log?("[wiki] 检查点显示本轮指纹已全部构建完成，无需重跑")
+                return stats
+            }
+            if checkpoint.completedBatches > 0 {
+                startBatch = checkpoint.completedBatches
+                log?("[wiki] 断点续跑：跳过已完成的前 \(startBatch)/\(batches.count) 批")
+            }
+        } else {
+            Self.removeCheckpoint(wikiDirectory: wikiDirectory)
+        }
 
         // 已有词条状态：slug → (markdown, description)。构建是增量合并式：
         // 同一 slug 的页面随批次逐步丰富，与 knowledge-wiki 的共享页语义一致。
@@ -83,10 +127,15 @@ public final class WikiBuilder {
                 log?("[wiki] 构建已取消（已完成 \(index)/\(batches.count) 批）")
                 break
             }
+            guard index >= startBatch else { continue }
             let batchLabel = (batch.first?.source as NSString?)?.lastPathComponent ?? "?"
             progress?(index + 1, batches.count, "抽取 wiki 词条（\(batchLabel)）")
-            let output = await generate(Self.extractionMessages(batch: batch, existing: pages),
+            let batchStart = Date()
+            let output = await generate(Self.extractionMessages(batch: batch,
+                                                                existing: pages,
+                                                                docOutlines: docOutlines),
                                         shouldCancel)
+            let batchSeconds = Int(Date().timeIntervalSince(batchStart))
             let trimmed = output.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else {
                 stats.failedBatches += 1
@@ -114,8 +163,17 @@ public final class WikiBuilder {
                     stats.failedBatches += 1
                 }
             }
-            log?("[wiki] 批次 \(index + 1)/\(batches.count)：解析出 \(parsed.count) 个词条"
+            // 耗时与输出长度留痕：构建慢时可直接看到瓶颈（输出越长越慢）。
+            log?("[wiki] 批次 \(index + 1)/\(batches.count)：输出 \(trimmed.count) 字符，"
+                + "耗时 \(batchSeconds)s，解析出 \(parsed.count) 个词条"
                 + "（累计 \(stats.pagesWritten) 页）")
+            // 批次级断点：该批已完整落盘，记入检查点供中断后续跑。
+            if let fingerprint = resumeFingerprint {
+                Self.saveCheckpoint(fingerprint: fingerprint,
+                                    batchCount: batches.count,
+                                    completedBatches: index + 1,
+                                    wikiDirectory: wikiDirectory)
+            }
         }
 
         // _index.md：全部词条的确定性目录（organizer 的索引职责收缩成规则生成）。
@@ -172,6 +230,10 @@ public final class WikiBuilder {
         5. 不复制密钥/令牌等凭据值；不写第一人称叙述；每页 ≤ 8KB。
         6. 只依据切片内容，不编造；切片没有信息就不要造页。
 
+        ## 输出预算（严格遵守）
+        7. 整批输出总量 ≤ 10000 字符：优先写信息密度最高、与已有词条不重复的词条；
+           预算将尽就停止输出，不要赶工写残页或复述切片原文。剩余切片交给后续批次处理。
+
         ## 输出格式（严格遵守）
         每个词条页之间用一行分隔符隔开：
         =====PAGE: <slug>.md=====
@@ -181,33 +243,52 @@ public final class WikiBuilder {
         """
     }
 
-    /// 组装一次批次的 messages：system SOP + user（已有词条清单 + 切片数据）。
-    /// 切片内容包在数据边界里（与内核工具结果同款协议），防切片正文注入指令。
+    /// 组装一次批次的 messages：system SOP + user（已有词条清单 + 目录树 + 切片数据）。
+    /// 切片内容包在数据边界里（与内核工具结果同款协议），防切片正文注入指令；
+    /// 目录树是索引期生成的可信内容，放在边界外。
     static func extractionMessages(
         batch: [KnowledgeGraphStore.ChunkListItem],
-        existing: [String: (markdown: String, description: String)]
+        existing: [String: (markdown: String, description: String)],
+        docOutlines: [String: String] = [:]
     ) -> [ChatMessage] {
         var sections: [String] = []
         if !existing.isEmpty {
-            let listing = existing
-                .sorted { $0.key < $1.key }
-                .prefix(existingPageListLimit)
-                .map { slug, page in
-                    "- \(slug) — \(page.description.isEmpty ? "（无描述）" : page.description)"
-                }
-                .joined(separator: "\n")
-            sections.append("=== 已有词条清单（slug — 描述）===\n\(listing)")
+            // 清单按 slug 排序（近义命名天然相邻），双约束：条数硬顶 + 字符预算，
+            // 每条描述截断——覆盖面比旧版 80 条提高 3 倍，上下文仍有界。
+            var lines: [String] = []
+            var chars = 0
+            for (slug, page) in existing.sorted(by: { $0.key < $1.key }) {
+                guard lines.count < existingPageListLimit else { break }
+                let desc = page.description.isEmpty
+                    ? "（无描述）"
+                    : String(page.description.prefix(existingPageDescriptionLimit))
+                let line = "- \(slug) — \(desc)"
+                if chars + line.count > existingPageListCharBudget { break }
+                lines.append(line)
+                chars += line.count
+            }
+            if !lines.isEmpty {
+                sections.append("=== 已有词条清单（slug — 描述）===\n\(lines.joined(separator: "\n"))")
+            }
         }
-        // 切片按来源分组排版，保留 heading 作为上下文线索。
+        // 切片按来源分组排版，保留 heading 作为上下文线索；有目录树的文档在
+        // 数据边界外附「仅章节标题」的目录，使命名与粒度跨批一致。
         var bySource: [String: [KnowledgeGraphStore.ChunkListItem]] = [:]
         for chunk in batch { bySource[chunk.source, default: []].append(chunk) }
         for (source, items) in bySource {
+            var section = "=== 来源文档：\(source) ===\n"
+            if let outline = docOutlines[source]?
+                .trimmingCharacters(in: .whitespacesAndNewlines), !outline.isEmpty {
+                section += "本书目录（仅章节标题，用于把握全局结构与命名一致性；"
+                    + "词条正文仍以切片为准）：\n"
+                    + String(outline.prefix(docOutlineCharLimit)) + "\n\n"
+            }
             let body = items.map { item in
                 let heading = item.heading.isEmpty ? "" : "【\(item.heading)】"
                 return "（片段）\(heading)\(item.text)"
             }.joined(separator: "\n")
-            sections.append("=== 来源文档：\(source) ===\n"
-                + ToolDataBoundary.wrap(name: source, content: body))
+            section += ToolDataBoundary.wrap(name: source, content: body)
+            sections.append(section)
         }
         sections.append("=== 任务 ===\n阅读以上切片，按 system 规范输出全部应产出/应合并的 wiki 词条页。")
         return [
@@ -337,5 +418,241 @@ public final class WikiBuilder {
         let content = lines.joined(separator: "\n") + "\n"
         let path = (wikiDirectory as NSString).appendingPathComponent("_index.md")
         try? content.write(toFile: path, atomically: true, encoding: .utf8)
+    }
+
+    // MARK: 批次级断点检查点
+
+    /// 断点检查点：指纹 + 批次数 + 已完成批数。makeBatches 确定性分批保证
+    /// 同指纹同边界；指纹变化（新增/重同步）即失效，全量重跑。
+    struct BatchCheckpoint: Codable {
+        var fingerprint: String
+        var batchCount: Int
+        var completedBatches: Int
+        var savedAt: String
+    }
+
+    static func checkpointURL(wikiDirectory: String) -> URL {
+        URL(fileURLWithPath: (wikiDirectory as NSString)
+            .appendingPathComponent("checkpoint.json"))
+    }
+
+    static func loadCheckpoint(wikiDirectory: String) -> BatchCheckpoint? {
+        guard let data = try? Data(contentsOf: checkpointURL(wikiDirectory: wikiDirectory)) else {
+            return nil
+        }
+        return try? JSONDecoder().decode(BatchCheckpoint.self, from: data)
+    }
+
+    static func saveCheckpoint(fingerprint: String, batchCount: Int,
+                               completedBatches: Int, wikiDirectory: String) {
+        let checkpoint = BatchCheckpoint(fingerprint: fingerprint,
+                                         batchCount: batchCount,
+                                         completedBatches: completedBatches,
+                                         savedAt: ISO8601DateFormatter().string(from: Date()))
+        guard let data = try? JSONEncoder().encode(checkpoint) else { return }
+        try? data.write(to: checkpointURL(wikiDirectory: wikiDirectory), options: .atomic)
+    }
+
+    static func removeCheckpoint(wikiDirectory: String) {
+        try? FileManager.default.removeItem(at: checkpointURL(wikiDirectory: wikiDirectory))
+    }
+
+    // MARK: 归并 pass（organizer 的语义部分）
+
+    /// 归并 pass 的结果统计。
+    public struct ConsolidateStats: Sendable, Equatable {
+        /// 计划调用的 LLM 次数。
+        public var calls = 0
+        /// 实际执行的合并次数。
+        public var merges = 0
+        /// 输出无法解析被跳过的计划调用次数。
+        public var unparseablePlans = 0
+
+        public init() {}
+    }
+
+    /// 归并员 system prompt：只做重复判定，输出机械可执行的合并计划。
+    static func consolidationSystemPrompt() -> String {
+        """
+        你是 wiki 词条归并员。输入是若干词条的「slug — 描述」清单（按 slug 排序）。
+        找出其中指同一主题或同一实体的重复词条，输出 JSON 合并计划：
+        {"merges":[{"from":"被合并的 slug","into":"保留的 slug"}]}
+        规则：
+        1. 只合并确属同一主题/同一实体的词条；语义只是相关而非重复时不要合并（宁可保留碎片）。
+        2. into 选命名更通用、内容更完整的那个。
+        3. 只能引用清单里出现的 slug；from 与 into 必须不同。
+        4. 没有可合并项时输出 {"merges":[]}。
+        只输出 JSON，不要输出任何其它文字。
+        """
+    }
+
+    /// 构建结束后的归并：扫描全部词条（slug — 描述），LLM 只产出「谁并入谁」的
+    /// 计划，执行是机械的——源页正文并入保留页、源 slug 进 aliases、双链改写、
+    /// 删除源页。跨批次重复词条在这里归拢，替代参考实现 organizer 的语义部分。
+    /// 清单按 slug 排序分块下发（近义命名天然相邻）；链式合并自动重定向到最终保留页。
+    @discardableResult
+    public func consolidate(
+        shouldCancel: @escaping () -> Bool = { false },
+        log: ((String) -> Void)? = nil
+    ) async -> ConsolidateStats {
+        var stats = ConsolidateStats()
+        var pages = Self.loadExistingPages(in: pagesDirectory)
+        guard pages.count >= Self.consolidateMinPages else { return stats }
+
+        let slugs = pages.keys.sorted()
+        let listing = slugs.map { slug -> String in
+            let desc = pages[slug]?.description ?? ""
+            let trimmed = desc.isEmpty ? "（无描述）" : String(desc.prefix(80))
+            return "- \(slug) — \(trimmed)"
+        }
+
+        // 链式合并重定向表：a→b 之后再有 b→c，resolve 会把 a 也指到 c。
+        var redirected: [String: String] = [:]
+        var applied = 0
+        for start in stride(from: 0, to: listing.count, by: Self.consolidateListPerCall) {
+            if shouldCancel() || applied >= Self.consolidateMaxMerges { break }
+            let chunk = Array(listing[start..<min(start + Self.consolidateListPerCall,
+                                                  listing.count)])
+            let messages = [
+                ChatMessage(role: .system, content: Self.consolidationSystemPrompt()),
+                ChatMessage(role: .user, content:
+                    "=== 词条清单 ===\n\(chunk.joined(separator: "\n"))\n\n"
+                    + "=== 任务 ===\n输出 JSON 合并计划。"),
+            ]
+            let output = await generate(messages, shouldCancel)
+            stats.calls += 1
+            let plan = Self.parseMergePlan(output)
+            guard !plan.isEmpty else {
+                if !output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    stats.unparseablePlans += 1
+                }
+                continue
+            }
+            for pair in plan {
+                guard applied < Self.consolidateMaxMerges else { break }
+                let from = Self.resolveTarget(pair.from, redirected: redirected)
+                let into = Self.resolveTarget(pair.into, redirected: redirected)
+                guard from != into, pages[from] != nil, pages[into] != nil else { continue }
+                Self.applyMerge(from: from, into: into, pages: &pages, pagesDirectory: pagesDirectory)
+                redirected[from] = into
+                applied += 1
+            }
+        }
+        stats.merges = applied
+        if stats.unparseablePlans > 0 {
+            log?("[wiki] 归并：\(stats.unparseablePlans) 次计划输出无法解析，已跳过")
+        }
+        if applied > 0 {
+            // _index.md 随词条变化重建；FTS 索引由调用方在归并后统一重建。
+            Self.writeIndex(pages: pages, wikiDirectory: wikiDirectory)
+            log?("[wiki] 归并：合并 \(applied) 个重复词条（\(stats.calls) 次计划调用）")
+        }
+        return stats
+    }
+
+    /// 链式重定向：slug 若已被并入其它页，顺着表走到最终保留页。
+    static func resolveTarget(_ slug: String, redirected: [String: String]) -> String {
+        var current = slug
+        while let next = redirected[current] { current = next }
+        return current
+    }
+
+    /// 解析归并计划：容忍 JSON 前后的杂文本；plan/merges 字段名宽松匹配。
+    static func parseMergePlan(_ output: String) -> [(from: String, into: String)] {
+        let trimmed = output.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let start = trimmed.firstIndex(of: "{"),
+              let end = trimmed.lastIndex(of: "}"), start < end else { return [] }
+        guard let data = String(trimmed[start...end]).data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return []
+        }
+        guard let pairs = (object["merges"] ?? object["plan"]) as? [[String: Any]] else { return [] }
+        var out: [(from: String, into: String)] = []
+        for pair in pairs {
+            guard let from = pair["from"] as? String, let into = pair["into"] as? String,
+                  from != into, !from.isEmpty, !into.isEmpty else { continue }
+            out.append((from, into))
+        }
+        return out
+    }
+
+    /// 从 frontmatter 行流提取 aliases（标量与块列表），用于并入保留页。
+    static func aliases(inFrontmatter frontmatter: [String]) -> [String] {
+        var out: [String] = []
+        for line in frontmatter {
+            guard let (key, value) = WikiPageParser.parseFrontmatterField(line),
+                  key == "alias" || key == "aliases" else { continue }
+            out.append(contentsOf: WikiPageParser.splitList(value))
+        }
+        out.append(contentsOf: WikiPageParser.blockListItems(frontmatter: frontmatter, key: "aliases"))
+        return out
+    }
+
+    /// 机械执行一次合并：全库双链 [[from]] → [[into]]，into 追加源页正文段
+    /// 并把源页 slug/别名并入 aliases，from 落盘删除。执行前不做语义校验——
+    /// 校验在计划解析与 resolveTarget 完成；IO 失败尽力而为，不中断整批。
+    static func applyMerge(from: String, into: String,
+                           pages: inout [String: (markdown: String, description: String)],
+                           pagesDirectory: String) {
+        guard from != into, let fromPage = pages[from], let intoPage = pages[into] else { return }
+        let fromPath = (pagesDirectory as NSString).appendingPathComponent("\(from).md")
+        let intoPath = (pagesDirectory as NSString).appendingPathComponent("\(into).md")
+
+        // 全库双链改写（含保留页自身与源页正文里的链接）。
+        var rewritten: [String: String] = [:]
+        for (slug, page) in pages {
+            let r = page.markdown
+                .replacingOccurrences(of: "[[\(from)]]", with: "[[\(into)]]")
+                .replacingOccurrences(of: "[[\(from)|", with: "[[\(into)|")
+            rewritten[slug] = r
+        }
+        // 第三方页：改写后的 markdown 写回内存与磁盘（有变化才写）。
+        for (slug, newMarkdown) in rewritten where slug != from && slug != into {
+            if newMarkdown != pages[slug]?.markdown {
+                pages[slug] = (newMarkdown, pages[slug]?.description ?? "")
+                try? newMarkdown.write(
+                    toFile: (pagesDirectory as NSString).appendingPathComponent("\(slug).md"),
+                    atomically: true, encoding: .utf8)
+            }
+        }
+        let (_, fromBody) = WikiPageParser.splitFrontmatter(rewritten[from] ?? fromPage.markdown)
+
+        // aliases 待并入集合：源页 slug + 源页既有 aliases；剔除保留页已有的。
+        let (fromFrontmatter, _) = WikiPageParser.splitFrontmatter(fromPage.markdown)
+        let (intoFrontmatter, _) = WikiPageParser.splitFrontmatter(intoPage.markdown)
+        var seen = Set(aliases(inFrontmatter: intoFrontmatter))
+        let aliasesToAdd = ([from] + aliases(inFrontmatter: fromFrontmatter))
+            .filter { !$0.isEmpty && seen.insert($0).inserted }
+
+        let newInto = rebuildMarkdownWithAliases(
+            markdown: rewritten[into] ?? intoPage.markdown,
+            mergedBody: fromBody.trimmingCharacters(in: .whitespacesAndNewlines),
+            mergedFrom: from,
+            aliases: aliasesToAdd)
+
+        let intoDescription = pages[into]?.description ?? ""
+        pages[into] = (newInto, intoDescription)
+        pages.removeValue(forKey: from)
+        try? newInto.write(toFile: intoPath, atomically: true, encoding: .utf8)
+        try? FileManager.default.removeItem(atPath: fromPath)
+    }
+
+    /// 把合并段与 aliases 块写回 frontmatter 结构：aliases 插在收尾 `---` 之前，
+    /// 合并正文段追加在 frontmatter 之后。
+    static func rebuildMarkdownWithAliases(markdown: String, mergedBody: String,
+                                           mergedFrom: String, aliases: [String]) -> String {
+        let (frontmatter, body) = WikiPageParser.splitFrontmatter(markdown)
+        var lines = frontmatter
+        if !aliases.isEmpty {
+            lines.append("aliases:")
+            lines.append(contentsOf: aliases.map { "  - \"\($0)\"" })
+        }
+        let bodyText = body.trimmingCharacters(in: .whitespacesAndNewlines)
+        let merged = bodyText.isEmpty
+            ? mergedBody
+            : bodyText + "\n\n## 合并自 [[\(mergedFrom)]]\n\n" + mergedBody
+        var out = lines.isEmpty ? "" : "---\n" + lines.joined(separator: "\n") + "\n---\n"
+        out += merged + "\n"
+        return out
     }
 }
