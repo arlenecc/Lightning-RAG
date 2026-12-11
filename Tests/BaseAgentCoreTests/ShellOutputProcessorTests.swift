@@ -138,7 +138,9 @@ final class ShellOutputProcessorTests: XCTestCase {
     // MARK: 数据型禁止语义删减
 
     func testDataClassKeepsEveryLineWithoutFolding() {
-        let lines = (1...300).map {
+        // 输入须落在直返线（5K）与兜底预算（8K）之间：DATA 全保留语义
+        // 只在预算内成立，超过 8K 会按预算重排（另行由通用兜底测试覆盖）。
+        let lines = (1...100).map {
             "file-\($0).txt  owner=u\($0)  size=\($0 * 137) bytes  mode=rw-r--r--"
         }
         let result = process(command: "ls -la /data", stdout: lines.joined(separator: "\n"))
@@ -146,7 +148,7 @@ final class ShellOutputProcessorTests: XCTestCase {
         XCTAssertEqual(result.omittedLines, 0, "DATA 输出即答案，不允许省略行")
         XCTAssertTrue(result.rendered.contains("[DATA] 输出即答案"))
         XCTAssertFalse(result.rendered.contains("同模板"), "DATA 不做模板折叠")
-        for index in [1, 150, 300] {
+        for index in [1, 50, 100] {
             XCTAssertTrue(result.rendered.contains("file-\(index).txt"),
                           "第 \(index) 行必须原样保留")
         }
@@ -271,7 +273,7 @@ final class ShellOutputProcessorTests: XCTestCase {
         let raw = lines.joined(separator: "\n")
         let result = process(command: "custom-worker --all", stdout: raw)
         XCTAssertTrue(result.rendered.contains("[通用兜底]"))
-        XCTAssertTrue(result.rendered.contains("head 5000 / tail 5000 / 锚点窗口 10000"))
+        XCTAssertTrue(result.rendered.contains("head 1000 / tail 3000 / 锚点窗口 4000"))
         XCTAssertTrue(result.rendered.contains("… [省略"), "省略必须显式标注")
         XCTAssertTrue(result.rendered.contains("out:1:"))
         XCTAssertTrue(result.rendered.contains("out:2000:"))
@@ -347,7 +349,9 @@ final class ShellOutputProcessorTests: XCTestCase {
     }
 
     func testDataCommandOutputIsNotDemotedToLogByGenre() {
-        let lines = (1...120).map {
+        // 90 行（约 5.2K）：超过直返线进入分类链，但不超过 8K 兜底预算，
+        // 保证「全保留无省略」断言可验证 DATA 的禁止语义删减语义。
+        let lines = (1...90).map {
             "2026-11-30 12:00:0\($0 % 10) INFO worker-\($0) handled request in \($0)ms"
         }
         let result = process(command: "tail -n 200 app.log",
@@ -668,7 +672,7 @@ final class ShellOutputProcessorTests: XCTestCase {
         let result = process(command: "cat big.txt",
                              stdout: outLines.joined(separator: "\n"),
                              stderr: errLines.joined(separator: "\n"))
-        XCTAssertTrue(result.rendered.contains("head 5000 / tail 5000"), "应触发通用兜底")
+        XCTAssertTrue(result.rendered.contains("head 1000 / tail 3000"), "应触发通用兜底")
         for label in ["out:1:", "out:600:", "err:1:", "err:600:"] {
             XCTAssertTrue(result.rendered.contains(label),
                           "两路各自的头尾样本都必须保留，缺了 \(label)")

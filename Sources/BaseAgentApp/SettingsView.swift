@@ -155,6 +155,9 @@ struct SettingsView: View {
     /// wiki Dreaming 模式：主模型空闲且知识源有更新时后台自动重建知识 Wiki。
     /// 默认值与 AgentConfig.wikiDreamingEnabled 一致（默认开启）。
     @State private var wikiDreamingEnabled = true
+    /// 默认值与 AgentConfig.wikiWebResearchEnabled 一致（默认关闭）。
+    @State private var wikiWebResearchEnabled = false
+    @State private var wikiWebResearchHosts = ""
     @State private var kernelDecisionGateEnabled = true
     @State private var kernelFinishGateThreshold = 0.5
     @State private var kernelPlanReviewThreshold = 0.5
@@ -1218,9 +1221,31 @@ struct SettingsView: View {
                 Toggle(L("启用Dreaming模式"), isOn: $wikiDreamingEnabled)
                     .toggleStyle(.checkbox)
                     .help(L("主模型空闲且知识源有更新（同步新文档/重同步）时，后台自动重建知识 Wiki；"
+                        + "知识源没变时每 4 小时随机抽检 10 个词条（回验并修复疑点），"
+                        + "让 wiki 质量持续提升；"
                         + "用户交互或维护任务会在批次边界抢占中断，下次空闲继续；"
                         + "点「应用配置」生效"))
+                Toggle(L("缺口联网查证"), isOn: $wikiWebResearchEnabled)
+                    .toggleStyle(.checkbox)
+                    .help(L("构建时本地切片回答不了的缺口，允许 resolver 检索公开资料补全，"
+                        + "结论会标注网页来源并要求人工复核。"
+                        + "注意：缺口问题源自本地文档，开启意味着问题文本会发往搜索引擎；"
+                        + "确认内容可外发再开。点「应用配置」生效"))
+                if wikiWebResearchEnabled {
+                    TextField(L("主机白名单（逗号分隔，空=不限）"),
+                              text: $wikiWebResearchHosts)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.caption)
+                        .help(L("只保留来自这些站点（含子域名）的检索结果；"
+                            + "建议只列可信来源，不要放行允许任意人发布的站点"))
+                }
                 Spacer(minLength: 8)
+            }
+            // 上次构建报告摘要（护栏计数 + 质检结论）：构建质量一眼可见，不必翻日志。
+            if let summary = model.wikiReportSummary {
+                Text(summary)
+                    .font(.caption2).foregroundStyle(.secondary)
+                    .help(L("来自 build-report.json：构建护栏计数与质检抽验结论；疑点页可在 wiki 目录 pages 下抽查"))
             }
             Text(L("wiki 模式检索：查询用 jieba 分词后按 BM25 加权命中词条"
                 + "（标题10/标签5/双链3/正文1），命中后回读 markdown 原文供模型总结回复。"))
@@ -1911,6 +1936,8 @@ struct SettingsView: View {
         }
         ragMode = config.ragMode
         wikiDreamingEnabled = config.wikiDreamingEnabled
+        wikiWebResearchEnabled = config.wikiWebResearchEnabled
+        wikiWebResearchHosts = config.wikiWebResearchHosts.joined(separator: ",")
         decisionModelBackend = config.decisionModelBackend
         decisionModelKind = config.decisionModelKind
         decisionModelPath = config.decisionModelPath
@@ -2329,6 +2356,11 @@ struct SettingsView: View {
         config.ragRRFVectorWeight = min(max(rrfVectorWeight, 0.1), 0.9)
         config.multiZoneUseDecisionJudge = multiZoneUseDecisionJudge
         config.wikiDreamingEnabled = wikiDreamingEnabled
+        config.wikiWebResearchEnabled = wikiWebResearchEnabled
+        config.wikiWebResearchHosts = wikiWebResearchHosts
+            .split(whereSeparator: { $0 == "," || $0 == "，" })
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
         config.kernelDecisionGateEnabled = kernelDecisionGateEnabled
         config.kernelFinishGateThreshold = kernelFinishGateThreshold
         config.kernelPlanReviewThreshold = kernelPlanReviewThreshold

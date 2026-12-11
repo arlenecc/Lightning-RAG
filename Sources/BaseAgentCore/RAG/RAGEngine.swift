@@ -1490,6 +1490,26 @@ public final class RAGEngine {
         return rows.isEmpty ? "empty" : "\(rows.count)|" + rows.joined(separator: ",")
     }
 
+    /// wiki 断点指纹：由本轮实际参与蒸馏的切片集合推导（id + 来源 + 内容哈希
+    /// 逐一折叠）。不能用文档行指纹：多分区构建时切片来自所有挂载分区，而
+    /// 文档行指纹只覆盖本分区——其它分区文档更新时指纹不变，断点会错误跳过
+    /// 已完成前缀，新内容永远蒸馏不进来。切片集合任何变化都改变指纹。
+    static func wikiCorpusFingerprint(from chunks: [KnowledgeGraphStore.ChunkListItem]) -> String {
+        var combined: UInt64 = 0xcbf29ce484222325
+        for chunk in chunks {
+            for piece in [chunk.id, chunk.source, KnowledgeGraphBuilder.contentHash(chunk.text)] {
+                for byte in piece.utf8 {
+                    combined ^= UInt64(byte)
+                    combined = combined &* 0x100000001b3
+                }
+                // 分段分隔符也参与折叠，防 "a"+"bc" 与 "ab"+"c" 拼接歧义。
+                combined ^= 0x1f
+                combined = combined &* 0x100000001b3
+            }
+        }
+        return "chunks|\(chunks.count)|\(String(combined, radix: 16))"
+    }
+
     /// 构建知识 Wiki：把知识库切片蒸馏成 markdown 词条页 + FTS5 索引。
     ///
     /// LLM 选择与知识图谱构建同策略：辅助模型优先（`auxLLM` 显式传入 >
@@ -1535,9 +1555,14 @@ public final class RAGEngine {
             await Self.collectWikiOutput(service: service, messages: messages,
                                          shouldCancel: shouldCancel)
         }
+        // 批次输入预算按所选模型的窗口自适应：窗口小的辅助模型（如 8k）装不下
+        // 默认 20k 字符批次，超窗会把系统提示截掉，模型失去 SOP 后输出的就是
+        // 无格式垃圾。批次变多但每批都完整可用。
         stats = await builder.build(sourceChunks: chunks,
                                     docOutlines: docOutlines,
-                                    resumeFingerprint: wikiSourceFingerprint(),
+                                    batchCharBudget: Self.wikiBatchCharBudget(
+                                        contextWindowTokens: service.contextWindow),
+                                    resumeFingerprint: Self.wikiCorpusFingerprint(from: chunks),
                                     shouldCancel: { Task.isCancelled },
                                     progress: progress, log: log)
 
@@ -1552,25 +1577,219 @@ public final class RAGEngine {
                 + "（\(consolidated.calls) 次计划调用，合并 \(consolidated.merges) 个词条）")
         }
 
+        // 构建后质检（analyzer Verify 的收缩实现）：抽样回验词条事实是否有
+        // 切片原文支撑，只报告疑点不改写词条。先于 resolver 与索引重建执行
+        // （抽样看的是构建产出的词条页；escalations 页本身不参与抽样）。
+        // 被取消（Dreaming 被抢占）或本轮无产出（纯断点续跑完成）时跳过。
+        var verifySummary: WikiVerifySummary?
+        var gapOutcomes: [WikiResolver.GapOutcome] = []
+        let pagesDir = (wikiDirectory as NSString).appendingPathComponent("pages")
+        var allPages = WikiBuilder.loadExistingPages(in: pagesDir)
+        if !Task.isCancelled, stats.pagesWritten > 0 || stats.mergesApplied > 0 {
+            let verifier = WikiVerifier { messages, shouldCancel in
+                await Self.collectWikiOutput(service: service, messages: messages,
+                                             shouldCancel: shouldCancel)
+            }
+            var (summary, repairs) = await verifier.verify(
+                pages: allPages,
+                chunks: chunks,
+                shouldCancel: { Task.isCancelled },
+                log: log,
+                repair: true)
+            // 修复写回：套用覆写保护（丢事实拒写）；修复后的页面随下方
+            // escalations/_index/FTS 重建一并生效。
+            var applied = 0
+            for repair in repairs {
+                if WikiBuilder.writeRepairedPage(slug: repair.slug,
+                                                 markdown: repair.markdown,
+                                                 sources: repair.sources,
+                                                 pages: &allPages,
+                                                 pagesDirectory: pagesDir) {
+                    applied += 1
+                } else {
+                    summary.repairFailures = (summary.repairFailures ?? 0) + 1
+                }
+            }
+            summary.repairedPages = applied
+            summary.passKind = "build"
+            verifySummary = summary
+            if applied > 0 {
+                log?("[wiki] 质检修复：\(applied)/\(repairs.count) 页已按切片证据修正")
+            }
+            if summary.sampledPages > 0 {
+                log?("[wiki] 质检抽验：\(summary.verifiedPages)/\(summary.sampledPages) 页完成"
+                    + "（通过 \(summary.passPages)，疑点 \(summary.issuePages)，"
+                    + "无法回验 \(summary.failedPages)）")
+            }
+
+            // 缺口解决（wiki-resolver 收缩）：逐条取证作答 → 已答且匹配到词条页
+            // 的机械追加「缺口补全」段 → 结论进疑点清单。
+            if !stats.openGaps.isEmpty {
+                // 联网查证（可选，默认关闭）：只有本地切片答不了的缺口才检索公开
+                // 资料，且只在此处使用；命中按主机白名单过滤后交给 resolver。
+                // 白名单先取出为局部常量，避免在 @Sendable 闭包里捕获整个配置。
+                let allowedHosts = config.wikiWebResearchHosts
+                // 三元表达式里直接写闭包会让类型推导失败（Swift 无法据此推断
+                // @Sendable 闭包类型），这里显式构造。AgentConfig 是值类型
+                // （Sendable），闭包只捕获它，不捕获引擎实例。
+                let webConfig = config
+                var webSearch: WikiResolver.WebSearchFn?
+                if config.wikiWebResearchEnabled {
+                    webSearch = { query in
+                        await Self.searchWebForGap(query, allowedHosts: allowedHosts,
+                                                   config: webConfig)
+                    }
+                }
+                if webSearch != nil {
+                    log?("[wiki] 缺口联网查证已启用：本地切片答不了的缺口将检索公开资料")
+                }
+                let resolver = WikiResolver(webSearch: webSearch, generate: { messages, shouldCancel in
+                    await Self.collectWikiOutput(service: service, messages: messages,
+                                                 shouldCancel: shouldCancel)
+                })
+                gapOutcomes = await resolver.resolve(gaps: stats.openGaps,
+                                                     chunks: chunks,
+                                                     pages: allPages,
+                                                     shouldCancel: { Task.isCancelled },
+                                                     log: log)
+                WikiBuilder.appendGapAnswers(outcomes: gapOutcomes,
+                                             pages: &allPages,
+                                             pagesDirectory: pagesDir)
+                let answered = gapOutcomes.filter { $0.verdict == "answered" }.count
+                log?("[wiki] 缺口解决：\(answered)/\(gapOutcomes.count) 条已答"
+                    + "（未决缺口进疑点清单）")
+            }
+        }
+
+        // 疑点聚合页（escalations.md，参考实现根部红旗清单的收缩版）+ 目录重建：
+        // 都要在索引重建之前落盘，随 FTS 一起可检索。
+        if stats.pagesWritten > 0 || stats.mergesApplied > 0 || !allPages.isEmpty {
+            WikiBuilder.writeEscalations(pagesDirectory: pagesDir,
+                                         verifyPages: verifySummary?.pages ?? [],
+                                         outcomes: gapOutcomes,
+                                         failedBatches: stats.failedBatches,
+                                         pages: &allPages)
+            WikiBuilder.writeIndex(pages: allPages, wikiDirectory: wikiDirectory)
+            WikiBuilder.writeSkill(pages: allPages, wikiDirectory: wikiDirectory)
+        }
+
         // 索引重建：事务内清空后按 pages 目录全量写入（写入失败/取消留下的
         // 页面也会入索引，保证索引与页文件一致）；并发检索不会看到半空索引。
+        var indexPages = 0
         do {
             let store = try ensureWikiStore()
-            let pagesDir = (wikiDirectory as NSString).appendingPathComponent("pages")
             var records: [WikiPageRecord] = []
-            for (slug, page) in WikiBuilder.loadExistingPages(in: pagesDir) {
+            for (slug, page) in allPages {
                 let filePath = (pagesDir as NSString).appendingPathComponent("\(slug).md")
                 records.append(WikiPageParser.parse(markdown: page.markdown,
                                                     filePath: filePath))
             }
             try store.rebuildAll(records: records)
-            log?("[wiki] 索引完成：\(store.pageCount()) 个词条"
+            indexPages = store.pageCount()
+            // 护栏计数：非零时说明模型输出质量有问题（空壳/复读/截断），
+            // 构建慢或词条少时先看这几个数。
+            var guards = ""
+            if stats.skippedShells > 0 { guards += "，拒写空壳 \(stats.skippedShells)" }
+            if stats.loopTrimmedBatches > 0 { guards += "，循环截尾 \(stats.loopTrimmedBatches) 批" }
+            if stats.truncatedBatches > 0 { guards += "，截断丢尾 \(stats.truncatedBatches) 批" }
+            if stats.duplicateEmissions > 0 { guards += "，拒写复写 \(stats.duplicateEmissions)" }
+            log?("[wiki] 索引完成：\(indexPages) 个词条"
                 + "（页 \(stats.pagesWritten)，归并 \(stats.mergesApplied)，"
-                + "失败批 \(stats.failedBatches)）")
+                + "失败批 \(stats.failedBatches)\(guards)）")
         } catch {
             log?("[wiki] 索引重建失败：\(error.localizedDescription)")
         }
+
+        // 构建报告落盘：护栏计数与质检结论持久化（设置页读取展示，排查不再
+        // 依赖翻日志）。
+        WikiBuildReport.save(
+            WikiBuildReport(
+                finishedAt: ISO8601DateFormatter().string(from: Date()),
+                fingerprint: Self.wikiCorpusFingerprint(from: chunks),
+                indexPages: indexPages,
+                batches: stats.batches,
+                failedBatches: stats.failedBatches,
+                pagesWritten: stats.pagesWritten,
+                mergesApplied: stats.mergesApplied,
+                skippedShells: stats.skippedShells,
+                loopTrimmedBatches: stats.loopTrimmedBatches,
+                truncatedBatches: stats.truncatedBatches,
+                duplicateEmissions: stats.duplicateEmissions,
+                usedMainModelFallback: stats.usedMainModelFallback,
+                verify: verifySummary),
+            wikiDirectory: wikiDirectory)
         return stats
+    }
+
+    /// Dreaming 质检抽检（wiki 已是最新时）：随机抽样页回验 + 疑点页修复。
+    /// 时间种子逐轮抽中不同页，多轮逐步覆盖全库；修复写回后重建索引与目录，
+    /// 让 wiki 在无人值守下持续变好。返回质检摘要（无词条/无可用模型返回 nil）。
+    public func wikiQualityPass(shouldCancel: @escaping () -> Bool = { false },
+                                log: ((String) -> Void)? = nil,
+                                extraChunkRefs: [KnowledgeGraphStore.ChunkListItem] = [])
+        async -> WikiVerifySummary? {
+        let pagesDir = (wikiDirectory as NSString).appendingPathComponent("pages")
+        var allPages = WikiBuilder.loadExistingPages(in: pagesDir)
+        guard !allPages.isEmpty else { return nil }
+        guard let selection = resolveKnowledgeGraphLLM(preferred: nil) else {
+            log?("[wiki] 质检抽检：辅助模型与主模型均不可用，跳过")
+            return nil
+        }
+        if selection.usedFallback {
+            log?("[wiki] 质检抽检：辅助模型不可用，用主模型 isolated 兜底")
+            onMainModelFallback?()
+        }
+        // 切片必须与构建同源：多分区挂载时本分区的库只是其中一部分，
+        // 漏掉其它分区的切片会让来源原文取不到、大批页面被记为「无法回验」。
+        var chunks = knowledgeGraphSourceChunks()
+        if !extraChunkRefs.isEmpty {
+            let known = Set(chunks.map(\.id))
+            chunks.append(contentsOf: extraChunkRefs.filter { !known.contains($0.id) })
+        }
+        let service = selection.service
+        let verifier = WikiVerifier { messages, shouldCancel in
+            await Self.collectWikiOutput(service: service, messages: messages,
+                                         shouldCancel: shouldCancel)
+        }
+        var (summary, repairs) = await verifier.verify(
+            pages: allPages,
+            chunks: chunks,
+            shouldCancel: shouldCancel,
+            log: log,
+            randomSeed: nil,
+            mode: .random(10),
+            repair: true)
+        var applied = 0
+        for repair in repairs {
+            if WikiBuilder.writeRepairedPage(slug: repair.slug, markdown: repair.markdown,
+                                             sources: repair.sources,
+                                             pages: &allPages, pagesDirectory: pagesDir) {
+                applied += 1
+            } else {
+                summary.repairFailures = (summary.repairFailures ?? 0) + 1
+            }
+        }
+        summary.repairedPages = applied
+        summary.passKind = "dream"
+        if applied > 0 {
+            // 页面被修复：重建 _index.md / SKILL.md / FTS 索引，保持检索一致。
+            do {
+                let store = try ensureWikiStore()
+                var records: [WikiPageRecord] = []
+                for (slug, page) in allPages {
+                    let filePath = (pagesDir as NSString).appendingPathComponent("\(slug).md")
+                    records.append(WikiPageParser.parse(markdown: page.markdown,
+                                                        filePath: filePath))
+                }
+                try store.rebuildAll(records: records)
+                WikiBuilder.writeIndex(pages: allPages, wikiDirectory: wikiDirectory)
+                WikiBuilder.writeSkill(pages: allPages, wikiDirectory: wikiDirectory)
+                log?("[wiki] 质检修复：\(applied)/\(repairs.count) 页已修正，索引已重建")
+            } catch {
+                log?("[wiki] 质检修复后索引重建失败：\(error.localizedDescription)")
+            }
+        }
+        return summary
     }
 
     /// 一次性 LLM 调用（wiki 抽取）：isolated 优先（不碰主会话 KV），
@@ -1583,8 +1802,11 @@ public final class RAGEngine {
             : LLMRequestOptions(enableThinking: false)
         var output = ""
         do {
+            // 温度 0.35（原 0.2）：本机主模型兜底常为 4B 级小模型，温度过低
+            // 时长文输出极易退化成复读循环（实测整批只解析出 1 页垃圾，同一
+            // 段重复几十遍直到撞止损线）。稍高的温度换稳定性，格式由 SOP 约束。
             for try await event in service.chatStream(messages: messages, tools: [],
-                                                      temperature: 0.2, options: options) {
+                                                      temperature: 0.35, options: options) {
                 if Task.isCancelled || shouldCancel() { break }
                 if event.kind == .content {
                     output += event.content
@@ -1598,6 +1820,57 @@ public final class RAGEngine {
         }
         return output
     }
+
+    /// 按模型上下文窗口估算 wiki 批次输入的字符预算。
+    /// 中文按 ≈1 token/字保守估算；预留系统提示 + 词条清单 + 可合并原文
+    /// （≈9k 字符）与输出止损线（8k 字符）后全部给切片；窗口再小也保底
+    /// 4k 字符（批次变多但每批完整可用）。32k 主模型窗口下约 15.7k，
+    /// 8k 辅助模型窗口下退到 4k。
+    static func wikiBatchCharBudget(contextWindowTokens: Int) -> Int {
+        guard contextWindowTokens > 0 else { return WikiBuilder.batchCharBudget }
+        return max(4_000, min(WikiBuilder.batchCharBudget, contextWindowTokens - 17_000))
+    }
+
+    /// 缺口联网查证：主引擎并发检索（与 web_search 工具同一套聚合后端）→
+    /// 归一化为 WebHit → 主机白名单过滤 → 首个命中用 web_scan 工具抓正文摘录。
+    /// 只服务于 wiki 缺口（resolver），检索失败返回空数组（缺口保持不可解）。
+    static func searchWebForGap(_ query: String,
+                                allowedHosts: [String],
+                                config: AgentConfig) async -> [WikiResolver.WebHit] {
+        let session = WebSearchSession()
+        defer { session.shutdown() }
+        let options = WebSearchOptions(query: query, page: 1, language: "zh-CN",
+                                       timeRange: nil, safeSearch: .off)
+        let (merged, _) = await WebSearchAggregator.search(options: options,
+                                                           engines: WebSearchEngine.primary,
+                                                           session: session)
+        let hits = merged.prefix(10).map { hit in
+            WikiResolver.WebHit(title: hit.title, url: hit.url, snippet: hit.snippet)
+        }
+        var filtered = WikiResolver.filterWebHits(Array(hits), allowedHosts: allowedHosts)
+        guard !filtered.isEmpty else { return filtered }
+        // 检索摘要往往只有一两句，证据不足以断言：直接用现成的 web_scan 工具
+        // 抓首个命中的可见正文（不做 JS 渲染，控制耗时），截断后作为补充证据。
+        if let text = await Self.fetchPageText(url: filtered[0].url, config: config) {
+            filtered[0].pageText = text
+        }
+        return filtered
+    }
+
+    /// 用 web_scan 工具抓取单页可见正文并截断（失败返回 nil，不影响检索结果）。
+    static func fetchPageText(url: String, config: AgentConfig) async -> String? {
+        let tool = WebScanTool(config: config, callbacks: nil)
+        defer { tool.shutdown() }
+        guard let result = try? await tool.run(["url": .string(url),
+                                                "render": .string("never")]),
+              result.success, !result.output.isEmpty else { return nil }
+        let text = result.output.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard text.count > 200 else { return nil }
+        return String(text.prefix(webScanExcerptChars))
+    }
+
+    /// 单页正文摘录上限（字符）：只给查证用，不追求全文。
+    static let webScanExcerptChars = 2_000
 
     /// wiki 模式检索：BM25 加权命中 → 回读 markdown 原文 → 组装检索产出。
     ///
@@ -1615,8 +1888,14 @@ public final class RAGEngine {
                                     source: source)
         guard !hits.isEmpty else {
             let built = store.pageCount() > 0
+            // 参考实现 organizer 把 _index.md 作为「未来智能体第一个读的目录」、
+            // SKILL.md 作为用法说明；零命中时把两者的绝对路径交给模型，
+            // file_tools 可直接通览全部词条后再定位。
+            let dir = wikiDirectory as NSString
             let hint = built
-                ? "（wiki 词条索引中没有命中「\(query)」，可换措辞重试）"
+                ? "（wiki 词条索引中没有命中「\(query)」，可换措辞重试；也可用 file_tools "
+                  + "读取用法说明 \(dir.appendingPathComponent("SKILL.md")) 与目录索引 "
+                  + "\(dir.appendingPathComponent("_index.md")) 通览全部词条后再定位）"
                 : "（知识 Wiki 尚未构建：请先完成知识同步，再在设置 → 知识同步中执行「构建知识 Wiki」）"
             return RAGRetrievalOutcome(context: "wiki 检索无命中。\n\(hint)", citations: [])
         }
@@ -1634,11 +1913,12 @@ public final class RAGEngine {
                 heading: fileName, text: original.markdown,
                 score: hit.score, isPrimary: isPrimary))
             // top-1 给全文（模型据此总结）；其余给「标题 + 描述 + 路径」索引，
-            // 避免多页全文把上下文打爆。
+            // 避免多页全文把上下文打爆。长页按预算截断，保留「当前图景」并标注
+            // 总长（全文可用 file_tools 回读）。
             if isPrimary {
                 contextSections.append("""
                 【wiki 词条 #1】\(original.title)（\(fileName)）
-                \(original.markdown)
+                \(WikiBuilder.retrievalExcerpt(markdown: original.markdown))
                 """)
             } else {
                 let record = WikiPageParser.parse(markdown: original.markdown,
@@ -3031,8 +3311,6 @@ public final class RAGEngine {
             return outcome
         }
 
-        let fileStarted = Date()
-        log("RAG: \(job.label) 开始处理（\(Self.fileSizeText(source))）")
         progress?(job.index + 1, job.total, file.relativePath)
         let signature = Self.fileSignature(source)
 
@@ -3050,7 +3328,8 @@ public final class RAGEngine {
            (canonicalEntry.chunkCount ?? 0) > 0,
            entry.digest.isEmpty || canonicalEntry.digest == entry.digest {
             outcome.skipped = true
-            log("RAG: \(job.label) 跳过（重复副本，保留 \(canonicalEntry.docName)）")
+            // 跳过不打逐文件日志：大库（数千文件）重启同步时逐条刷屏会造成
+            // 数千次 UI 刷新风暴；跳过数量由完成汇总行统一呈现。
             return outcome
         }
 
@@ -3072,7 +3351,6 @@ public final class RAGEngine {
                     redoReason = "文件内容已变更"
                 } else {
                     outcome.skipped = true
-                    log("RAG: \(job.label) 跳过（内容过短，已丢弃）")
                     return outcome
                 }
             } else if entry.chunkCount == nil || (entry.chunkCount ?? 0) <= 0 {
@@ -3109,12 +3387,15 @@ public final class RAGEngine {
         }
         if canSkip {
             outcome.skipped = true
-            log("RAG: \(job.label) 跳过（文件未变化）")
             return outcome
         }
         if let redoReason {
             log("RAG: \(job.label) 重新处理：\(redoReason)")
         }
+        // 只有真正解析的文件才打「开始处理」日志：跳过路径静默，
+        // 进度仍经 progress 回调刷新状态栏，完成汇总行呈现总账。
+        let fileStarted = Date()
+        log("RAG: \(job.label) 开始处理（\(Self.fileSizeText(source))）")
 
         do {
             let options = ParserOptions(config: config)

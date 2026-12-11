@@ -379,6 +379,8 @@ final class AppViewModel: ObservableObject {
     }
     /// 知识 Wiki 词条数（构建完成/进入 wiki 配置块时刷新）。
     @Published var wikiPageCount = 0
+    /// 上次 wiki 构建报告的一行摘要（build-report.json；无报告为 nil）。
+    @Published var wikiReportSummary: String?
     /// 正在对知识图谱做实体消歧（向量语义相似度合并同指实体）。
     @Published var isResolvingEntities = false {
         didSet { if !isResolvingEntities { flushQueuedSends() } }
@@ -438,6 +440,9 @@ final class AppViewModel: ObservableObject {
     private var wikiBuildIsDreaming = false
     /// Dreaming 构建整批失败的最近时间（冷却期内不再自动重试）。
     private var dreamingLastFailureAt: Date?
+    /// 应用启动时间：Dreaming 的启动错峰冷却基准（大库启动期本就吃紧，
+    /// 预热结束后 RSI/摘要/Dreaming 同时被唤醒，构建延迟到启动 3 分钟后）。
+    private let launchedAt = Date()
     private var streamingID: UUID?
     private var pendingToolIndices: [String: [Int]] = [:]
     private var runTask: Task<Void, Never>?
@@ -3048,10 +3053,40 @@ final class AppViewModel: ObservableObject {
         let engine = agent.ragEngine
         Task.detached(priority: .utility) { [weak self] in
             let count = engine.wikiPageCount()
+            let summary = Self.wikiReportSummaryLine(wikiDirectory: engine.wikiDirectory)
             await MainActor.run { [weak self] in
                 self?.wikiPageCount = count
+                self?.wikiReportSummary = summary
             }
         }
+    }
+
+    /// 读取构建报告并整理成一行摘要（无报告/解析失败返回 nil）。质检辅助：
+    /// 护栏计数与质检结论在设置页直接可见，不必翻日志。nonisolated：后台
+    /// 刷新线程直接调用，文件 IO 不需要主线程。
+    nonisolated static func wikiReportSummaryLine(wikiDirectory: String) -> String? {
+        let path = (wikiDirectory as NSString).appendingPathComponent("build-report.json")
+        guard let data = FileManager.default.contents(atPath: path),
+              let report = try? JSONDecoder().decode(WikiBuildReport.self, from: data) else {
+            return nil
+        }
+        var parts = ["词条 \(report.indexPages)"]
+        if report.batches > 0 { parts.append("批次 \(report.batches)") }
+        if report.failedBatches > 0 { parts.append("失败批 \(report.failedBatches)") }
+        if report.mergesApplied > 0 { parts.append("归并 \(report.mergesApplied)") }
+        if report.skippedShells > 0 { parts.append("拒写空壳 \(report.skippedShells)") }
+        if report.truncatedBatches > 0 { parts.append("截断丢尾 \(report.truncatedBatches)") }
+        if (report.duplicateEmissions ?? 0) > 0 {
+            parts.append("拒写复写 \(report.duplicateEmissions ?? 0)")
+        }
+        if let v = report.verify, v.sampledPages > 0 {
+            parts.append("质检 \(v.verifiedPages)/\(v.sampledPages) 页："
+                + "通过 \(v.passPages)，疑点 \(v.issuePages)")
+            if let repaired = v.repairedPages, repaired > 0 {
+                parts.append("修复 \(repaired) 页")
+            }
+        }
+        return parts.joined(separator: " · ")
     }
 
     /// 辅助模型不可用、改用主模型抽图时的用户提示（每个 Agent 生命周期一次）。
@@ -3234,6 +3269,17 @@ final class AppViewModel: ObservableObject {
 
     /// Dreaming 记账键：上次构建完成时的知识源指纹（跨启动持久）。
     private static let dreamingFingerprintKey = "wiki.dreaming.lastBuiltFingerprint"
+    /// Dreaming 质检抽检记账键与冷却：wiki 已是最新时定期随机抽检 + 修复，
+    /// 让 wiki 质量持续提升；4 小时冷却防止空闲轮询频繁唤醒模型，
+    /// 同时保证一天内多轮抽检逐步覆盖全库。
+    private static let qualityPassLastRunKey = "wiki.qualityPass.lastRun"
+    private static let qualityPassCooldownSeconds: TimeInterval = 4 * 3_600
+    /// 质检抽检是否到期（上次完成后超过冷却期）。nonisolated：Dreaming 任务
+    /// 在后台上下文里判断，不能要求主 actor。
+    nonisolated private static func qualityPassDue() -> Bool {
+        let last = UserDefaults.standard.double(forKey: qualityPassLastRunKey)
+        return last == 0 || Date().timeIntervalSince1970 - last >= qualityPassCooldownSeconds
+    }
     /// Dreaming 构建整批失败后的重试冷却：避免同一个确定性错误反复唤醒模型。
     private static let dreamingFailureCooldownSeconds: TimeInterval = 3_600
 
@@ -3242,6 +3288,9 @@ final class AppViewModel: ObservableObject {
     /// 且知识源指纹与上次构建完成时不一致（同步没变就不重跑）。
     private func dreamingEligible() -> Bool {
         guard config.wikiDreamingEnabled, config.ragMode == "wiki" else { return false }
+        // 启动错峰：预热结束后 RSI/闲时摘要/Dreaming 同时被唤醒，大库启动期
+        // 本就吃紧；首次触发推迟到启动 3 分钟后，避免与预热/扫描叠加抢占资源。
+        guard Date().timeIntervalSince(launchedAt) >= 180 else { return false }
         guard let agent else { return false }
         guard isRSIIdle else { return false }
         guard agent.auxLLM != nil || mainModelLoaded else { return false }
@@ -3250,7 +3299,11 @@ final class AppViewModel: ObservableObject {
             return false
         }
         let fingerprint = agent.allZonesWikiSourceFingerprint()
-        return fingerprint != UserDefaults.standard.string(forKey: Self.dreamingFingerprintKey)
+        if fingerprint != UserDefaults.standard.string(forKey: Self.dreamingFingerprintKey) {
+            return true // 有新内容待构建
+        }
+        // wiki 已是最新：质检抽检到期（随机抽样回验 + 修复）也唤醒 Dreaming。
+        return agent.ragEngine.wikiPageCount() > 0 && Self.qualityPassDue()
     }
 
     /// 用户交互抢占 Dreaming 构建（手动构建不受影响）：立即取消，
@@ -3317,6 +3370,58 @@ final class AppViewModel: ObservableObject {
                         }
                     }
                 }
+            }
+            // wiki 已是最新（知识源没变）时：不重跑构建，改为定期质检抽检——
+            // 随机抽样回验 + 疑点页修复，让 wiki 在无人值守下持续提升质量。
+            // 冷却期内静默完成；被抢占不记账，下次空闲重试。
+            if fingerprint == UserDefaults.standard.string(forKey: Self.dreamingFingerprintKey) {
+                let due = Self.qualityPassDue()
+                if due {
+                    await MainActor.run { [weak self] in
+                        self?.statusText = L("Dreaming：质检抽检中…")
+                    }
+                }
+                var summary: WikiVerifySummary?
+                if due {
+                    // 切片与构建同源：多分区时补上其它分区的切片，否则来源原文
+                    // 取不到、整批页面会被判「无法回验」。
+                    summary = await agent.ragEngine.wikiQualityPass(
+                        shouldCancel: { Task.isCancelled },
+                        log: { line in
+                            Task { @MainActor [weak self] in self?.appendLog(line) }
+                        },
+                        extraChunkRefs: agent.allZonesKnowledgeGraphSourceChunks())
+                }
+                let wasCancelled = Task.isCancelled
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    self.isBuildingWiki = false
+                    self.wikiBuildIsDreaming = false
+                    if wasCancelled {
+                        self.appendLog("[wiki] Dreaming 质检抽检被抢占，下次空闲继续")
+                        self.statusText = L("Dreaming 质检抽检已中断")
+                    } else if let summary {
+                        // 只要这轮抽检真正跑过就记冷却：抽到 0 页（页面无来源、
+                        // 切片为空）也必须记账，否则 dreamingNeeded 永远为真，
+                        // 每次空闲轮询都会重新唤醒模型空转。
+                        UserDefaults.standard.set(Date().timeIntervalSince1970,
+                                                  forKey: Self.qualityPassLastRunKey)
+                        if summary.sampledPages > 0 {
+                            self.appendLog("[wiki] Dreaming 质检抽检完成："
+                                + "\(summary.verifiedPages)/\(summary.sampledPages) 页"
+                                + "（通过 \(summary.passPages)，疑点 \(summary.issuePages)，"
+                                + "修复 \(summary.repairedPages ?? 0)）")
+                            self.statusText = L("Dreaming 质检抽检完成")
+                        } else {
+                            self.appendLog("[wiki] Dreaming 质检抽检：没有可抽验的页面"
+                                + "（词条缺少来源或无切片），本轮已记账，4h 后再试")
+                            self.statusText = L("Dreaming 质检抽检无可抽验页面")
+                        }
+                    }
+                    self.refreshWikiPageCount()
+                    self.scheduleIdleUnload()
+                }
+                return
             }
             // 聚合所有挂载分区 + 极速模式 colbert.db 的切片，统一蒸馏成 wiki；
             // 目录树随批下发（仅章节标题），使命名与粒度跨批一致。

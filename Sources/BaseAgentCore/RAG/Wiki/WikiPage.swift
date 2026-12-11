@@ -151,7 +151,7 @@ public enum WikiPageParser {
         for line in frontmatter {
             if let (k, v) = parseFrontmatterField(line) {
                 collecting = (k == key)
-                if collecting { items.append(contentsOf: splitList(v)) }
+                if collecting { items.append(contentsOf: splitListQuoted(v)) }
                 continue
             }
             let trimmed = line.trimmingCharacters(in: .whitespaces)
@@ -163,6 +163,51 @@ public enum WikiPageParser {
             }
         }
         return items
+    }
+
+    /// 引号感知的 flow list 切分：`["…身份、种族.pdf", "b.pdf"]` → 两项。
+    /// 文档路径常含中文顿号/逗号，不加引号感知会把一个路径拆成多段；
+    /// 无引号的旧格式与 splitList 行为一致。
+    static func splitListQuoted(_ value: String) -> [String] {
+        var trimmed = value.trimmingCharacters(in: .whitespaces)
+        guard trimmed.hasPrefix("[") else { return splitList(trimmed) }
+        trimmed = String(trimmed.dropFirst())
+        if trimmed.hasSuffix("]") { trimmed = String(trimmed.dropLast()) }
+        var items: [String] = []
+        var current = ""
+        var inQuotes = false
+        var escaped = false
+        for ch in trimmed {
+            if inQuotes {
+                if escaped {
+                    current.append(ch)
+                    escaped = false
+                } else if ch == "\\" {
+                    escaped = true
+                } else if ch == "\"" {
+                    inQuotes = false
+                    items.append(current)
+                    current = ""
+                } else {
+                    current.append(ch)
+                }
+            } else if ch == "\"" {
+                inQuotes = true
+            } else if ",、;；".contains(ch) {
+                let piece = current.trimmingCharacters(in: .whitespaces)
+                if !piece.isEmpty { items.append(piece) }
+                current = ""
+            } else {
+                current.append(ch)
+            }
+        }
+        if !inQuotes {
+            let tail = current.trimmingCharacters(in: .whitespaces)
+            if !tail.isEmpty { items.append(tail) }
+        }
+        return items
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
     }
 
     // MARK: 双链

@@ -332,4 +332,43 @@ final class EmbeddingSchedulerTests: XCTestCase {
         XCTAssertEqual(options.probeBatches, 1)
         XCTAssertEqual(options.probeSeconds, 0.1)
     }
+
+    // MARK: - AsyncGate 死锁回归
+
+    private struct WatchdogTimeout: Error {}
+
+    /// 回归场景：第二个调用者必然撞上 gate 繁忙路径（第一个还要挂起 250ms）。
+    /// 旧实现在繁忙路径带着互斥量进入 withCheckedContinuation，闭包体同线程
+    /// 二次加锁自死锁——第二个调用者永久卡死并把互斥量占住，第一个的
+    /// release 也随之阻塞。
+    private static func busyPathScenario() async throws {
+        let gate = AsyncGate()
+        let holder = Task {
+            await gate.withLock {
+                try? await Task.sleep(nanoseconds: 300_000_000)
+            }
+        }
+        try await Task.sleep(nanoseconds: 50_000_000)
+        let waiter = Task { await gate.withLock {} }
+        await holder.value
+        await waiter.value
+    }
+
+    /// 用看门狗限时：回归时测试以超时失败收场，而不是挂起整个测试套件。
+    func testAsyncGateBusyPathDoesNotDeadlock() async throws {
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            group.addTask { try await Self.busyPathScenario() }
+            group.addTask {
+                do {
+                    try await Task.sleep(nanoseconds: 10_000_000_000)
+                } catch {
+                    return // 场景先完成，看门狗被取消
+                }
+                throw WatchdogTimeout()
+            }
+            try await group.next()
+            group.cancelAll()
+            try? await group.waitForAll()
+        }
+    }
 }

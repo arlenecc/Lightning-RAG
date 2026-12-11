@@ -540,6 +540,15 @@ public struct AgentConfig: Sendable {
     /// 默认开启：利用模型空闲时间完成 wiki 抽取建库，免去手动构建的长时间等待；
     /// 仅 ragMode == wiki 时生效，不改变向量/极速模式行为。
     public var wikiDreamingEnabled: Bool = true
+    /// wiki 缺口联网查证（参考实现 resolver 的 web research）：本地切片回答不了的
+    /// 缺口，允许 resolver 检索公开资料补全，结论在词条页与 escalations.md 中
+    /// 标注网页来源并要求人工复核。
+    /// 默认关闭：缺口问题源自本地文档，联网意味着把问题文本发给搜索引擎，
+    /// 确认内容可外发后再开启。
+    public var wikiWebResearchEnabled: Bool = false
+    /// 联网查证的主机白名单（逗号分隔，命中后缀即放行含子域名）；空 = 不限制。
+    /// 建议只列出可信站点，尤其不要放行允许任意人发布内容的站点。
+    public var wikiWebResearchHosts: [String] = []
     /// 决策模型后端：mlx-lm / mlx-vlm / gguf。
     public var decisionModelBackend: String = "mlx-vlm"
     /// 决策模型种类：meteor（readout 头）或 valen（MixerHead）。决定 scorer 后端，
@@ -961,6 +970,12 @@ public struct AgentConfig: Sendable {
         }
         if let v = bool("multi_zone_use_decision_judge") { multiZoneUseDecisionJudge = v }
         if let v = bool("wiki_dreaming_enabled") { wikiDreamingEnabled = v }
+        if let v = bool("wiki_web_research_enabled") { wikiWebResearchEnabled = v }
+        if let raw = string("wiki_web_research_hosts") {
+            wikiWebResearchHosts = raw.split(whereSeparator: { $0 == "," || $0 == "，" })
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+        }
         if let v = bool("kernel_decision_gate_enabled") { kernelDecisionGateEnabled = v }
         // 旧键 kernel_decision_gate_threshold 兼容：只作为执行完成度阈值的后备。
         if let v = double("kernel_decision_gate_threshold") {
@@ -1539,6 +1554,8 @@ public struct AgentConfig: Sendable {
             "decision_top_n": decisionTopN,
             "multi_zone_use_decision_judge": multiZoneUseDecisionJudge,
             "wiki_dreaming_enabled": wikiDreamingEnabled,
+            "wiki_web_research_enabled": wikiWebResearchEnabled,
+            "wiki_web_research_hosts": wikiWebResearchHosts.joined(separator: ","),
             "kernel_decision_gate_enabled": kernelDecisionGateEnabled,
             "kernel_decision_gate_threshold": kernelFinishGateThreshold,
             "kernel_finish_gate_threshold": kernelFinishGateThreshold,

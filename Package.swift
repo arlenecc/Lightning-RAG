@@ -1,5 +1,19 @@
 // swift-tools-version: 6.0
 import PackageDescription
+import Foundation
+
+// llama.cpp 二进制目标：网络受限环境可设 LLAMA_LOCAL_ZIP 指向预下载的本地
+// zip（内容需与远程一致，如 .build/local-artifacts/llama-b12651-xcframework.zip）。
+let llamaTarget: Target
+if let localLlama = ProcessInfo.processInfo.environment["LLAMA_LOCAL_ZIP"] {
+    llamaTarget = .binaryTarget(name: "llama", path: localLlama)
+} else {
+    llamaTarget = .binaryTarget(
+        name: "llama",
+        url: "https://github.com/ggml-org/llama.cpp/releases/download/b12651/llama-b12651-xcframework.zip",
+        checksum: "d1905fc189a808a300e265313a9f67d5c21b6f52944f251e0d5d354efc403745"
+    )
+}
 
 let package = Package(
     name: "BaseAgent",
@@ -32,6 +46,10 @@ let package = Package(
         .package(url: "https://github.com/davecom/SwiftGraph", from: "4.0.0"),
     ],
     targets: [
+        // llama.cpp 官方 XCFramework：进程内 GGUF 加载（LLM / VLM / Embedding）。
+        // 网络受限环境可设 LLAMA_LOCAL_ZIP 指向预下载的本地 zip（内容需与远程
+        // 一致，如 .build/local-artifacts/llama-b12651-xcframework.zip）。
+        llamaTarget,
         // sqlite-vec v0.1.9 amalgamation，静态编入进程（SQLITE_CORE 模式）
         .target(
             name: "CSQLiteVec",
@@ -41,12 +59,6 @@ let package = Package(
                 .define("SQLITE_VEC_STATIC"),
             ],
             linkerSettings: [.linkedLibrary("sqlite3")]
-        ),
-        // llama.cpp 官方 XCFramework：进程内 GGUF 加载（LLM / VLM / Embedding）
-        .binaryTarget(
-            name: "llama",
-            url: "https://github.com/ggml-org/llama.cpp/releases/download/b12651/llama-b12651-xcframework.zip",
-            checksum: "d1905fc189a808a300e265313a9f67d5c21b6f52944f251e0d5d354efc403745"
         ),
         // CGPDF C 级 API 的 Swift shim：提取扫描页内嵌整页 JPEG（跳过栅格化）
         .target(

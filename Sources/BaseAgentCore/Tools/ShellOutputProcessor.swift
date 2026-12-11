@@ -420,8 +420,10 @@ public final class ShellOutputLog: @unchecked Sendable {
 /// 规范化 → 分类 → 类型/退出码专用抽取 → 显著性过滤 → 折叠去重 → 通用兜底 → 结构化渲染。
 public enum ShellOutputProcessor {
 
-    /// 通用兜底的正文预算（head 5000 / tail 5000 / 锚点窗口 10000）。
-    public static let contextBudget = 20_000
+    /// 通用兜底的正文预算（head 1000 / tail 3000 / 锚点窗口 4000）。
+    /// 20K 兜底在大输出下显著拖慢模型响应，收紧到 8K：被裁内容仍可按
+    /// log_id 回查，不丢信息。
+    public static let contextBudget = 8_000
     /// 总输出不超过该字符数时直接返回，不做压缩。
     public static let directReturnLimit = 5_000
     /// 超过该字符数的输出跳过逐行体裁/显著性扫描，直接走采样降级。
@@ -429,7 +431,7 @@ public enum ShellOutputProcessor {
     /// （critical/summary/stats/logLevel…）会累计成数秒纯 CPU 卡顿；
     /// 1M 字符（约 10 万行）以下的全扫仍 <1s，超过才降级。
     public static let hugeOutputThreshold = 1_000_000
-    /// 已处理结果在内核 L0 处的豁免上限（正文 20000 + 结构化外壳）。
+    /// 已处理结果在内核 L0 处的豁免上限（正文兜底 8000 + 外壳/notes 余量）。
     public static let l0ExemptCap = 24_000
     /// 单行渲染上限，防止单行 MB 级 JSON 把预算吃光。
     private static let maxRenderedLineChars = 2_000
@@ -564,9 +566,14 @@ public enum ShellOutputProcessor {
             body = renderBody(lines, selection)
         }
         if body.count > contextBudget {
-            body = String(body.prefix(contextBudget))
-                + "\n… [正文达到 \(contextBudget) 字符预算，其余省略；完整输出见 log_id] …"
-            notes.append("[正文硬顶] 渲染后正文仍超过 \(contextBudget) 字符，已按字符数强制截断；"
+            // 保头尾截断：三段预算（head+anchor+tail）叠上行号前缀的渲染放大
+            // 后必然略超 8000，一刀切 prefix 会恰好砍掉 tail 段——尾部是最新
+            // 状态与错误信息，必须保住。
+            let marker = "\n… [正文达到 \(contextBudget) 字符预算，中间省略；完整输出见 log_id] …"
+            let headChars = max(0, (contextBudget - marker.count) / 2)
+            let tailChars = max(0, contextBudget - marker.count - headChars)
+            body = String(body.prefix(headChars)) + marker + String(body.suffix(tailChars))
+            notes.append("[正文硬顶] 渲染后正文仍超过 \(contextBudget) 字符，已按字符数保头尾截断；"
                 + "「已显示/省略」是行级选中统计，与这段字符级截断叠加，"
                 + "实际展示行数以正文为准，完整内容按 log_id 回查。")
         }
@@ -602,12 +609,12 @@ public enum ShellOutputProcessor {
         switch cls {
         case .data, .gitData:
             return "[通用兜底·数据型] 输出超过 \(contextBudget) 字符预算，"
-                + "已保留 head 5000 / tail 5000 / 结构锚点窗口 10000；"
+                + "已保留 head 1000 / tail 3000 / 结构锚点窗口 4000；"
                 + "中间内容是「按预算截断」而非语义删减，未展示部分必须按 log_id 回查，"
                 + "不要据此认为数据只有头尾。"
         case .log, .effect, .generic:
             return "[通用兜底] 已按 \(contextBudget) 字符预算重排："
-                + "head 5000 / tail 5000 / 锚点窗口 10000。"
+                + "head 1000 / tail 3000 / 锚点窗口 4000。"
         }
     }
 
@@ -1359,9 +1366,9 @@ public enum ShellOutputProcessor {
     private static func genericFallback(_ lines: [IndexedLine], cls: OutputClass,
                                         notes: inout [String]) -> Selection {
         var selection = Selection()
-        let headBudget = 5_000
-        let tailBudget = 5_000
-        let anchorBudget = 10_000
+        let headBudget = 1_000
+        let tailBudget = 3_000
+        let anchorBudget = 4_000
         // head/tail 必须按通道分别给预算：原来的 tail 取的是「全部行」的尾部，
         // 一旦 stderr 有内容，stdout 的尾部样本会被整段挤掉（stdout 是数据主体时
         // 恰好丢掉最新结果）。两路都有内容时各分一半，只有一路时用满预算。
@@ -1435,23 +1442,28 @@ public enum ShellOutputProcessor {
         }
 
         // 2) 模板相同（只有数字/路径/时间戳不同）的行做轻量 Drain 式聚类。
-        var groups: [String: [Int]] = [:]
-        for index in selection.kept.sorted() {
-            guard !protect.contains(index) else { continue }
-            let text = lines[index].text
-            guard text.count >= 12, text.split(separator: " ").count >= 3 else { continue }
-            groups[templateKey(text), default: []].append(index)
-        }
+        // 性能护栏：kept 超过该行数时渲染结果必然超过正文预算（每行至少
+        // 1 字符 + 行号前缀），process 会整体重选为通用兜底，聚类成果注定
+        // 被丢弃——跳过逐行正则归一化，避免数万行 × 词典正则的无效 CPU。
         var templateFolded = 0
-        for (key, indices) in groups where indices.count >= 3 {
-            let keep = Set(indices.prefix(1))
-            for index in indices where !keep.contains(index) {
-                selection.kept.remove(index)
-                templateFolded += 1
+        if selection.kept.count <= 8_000 {
+            var groups: [String: [Int]] = [:]
+            for index in selection.kept.sorted() {
+                guard !protect.contains(index) else { continue }
+                let text = lines[index].text
+                guard text.count >= 12, text.split(separator: " ").count >= 3 else { continue }
+                groups[templateKey(text), default: []].append(index)
             }
-            if let first = keep.first {
-                selection.annotations[first, default: []].append(
-                    "↳ [同模板 x\(indices.count)] 已折叠 \(indices.count - 1) 行：\(String(key.prefix(160)))")
+            for (key, indices) in groups where indices.count >= 3 {
+                let keep = Set(indices.prefix(1))
+                for index in indices where !keep.contains(index) {
+                    selection.kept.remove(index)
+                    templateFolded += 1
+                }
+                if let first = keep.first {
+                    selection.annotations[first, default: []].append(
+                        "↳ [同模板 x\(indices.count)] 已折叠 \(indices.count - 1) 行：\(String(key.prefix(160)))")
+                }
             }
         }
         if duplicates > 0 || templateFolded > 0 {

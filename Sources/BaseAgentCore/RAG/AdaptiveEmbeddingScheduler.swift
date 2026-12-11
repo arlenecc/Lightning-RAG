@@ -15,6 +15,13 @@ final class AsyncGate: @unchecked Sendable {
             lock.unlock()
             return
         }
+        // 修复死锁：gate 繁忙时原实现带着 L12 拿到的互斥量直接进入
+        // withCheckedContinuation，而 continuation 闭包体在当前线程同步执行，
+        // 里面的 lock.lock() 变成同线程对非递归 NSLock 二次加锁——自己等自己，
+        // 互斥量被永久占住，之后所有 acquire/release 全部卡死。挂起等待前
+        // 必须先释放互斥量；下方闭包体内的再检查负责覆盖解锁到注册
+        // 之间被 release 的窗口。
+        lock.unlock()
         await withCheckedContinuation { continuation in
             lock.lock()
             // 快速检查与注册之间存在窗口：若此时正好被 release，acquired 已

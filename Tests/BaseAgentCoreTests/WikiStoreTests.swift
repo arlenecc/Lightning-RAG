@@ -311,6 +311,10 @@ final class WikiBuilderTests: XCTestCase {
                        "全非法字符回退固定占位 slug")
         XCTAssertEqual(WikiBuilder.sanitizeSlug(String(repeating: "长", count: 100)).count, 64,
                        "slug 长度收敛到 64")
+        // 真机验证发现的缺陷：模型在 PAGE 分隔符里重复带扩展名，落盘成 x.md.md。
+        XCTAssertEqual(WikiBuilder.sanitizeSlug("kaligat-banque-atm.md"), "kaligat-banque-atm")
+        XCTAssertEqual(WikiBuilder.sanitizeSlug("x.md.md"), "x")
+        XCTAssertEqual(WikiBuilder.sanitizeSlug(".md"), "page")
     }
 
     func testMakeBatchesSplitsOnBudgetAndSourceChange() {
@@ -466,9 +470,11 @@ final class WikiConsolidateTests: XCTestCase {
 
     /// 描述截断 + 双约束：短描述时覆盖面超过旧版 80 条上限。
     func testListingCoversBeyondOldLimitWithBudget() {
-        var existing: [String: (markdown: String, description: String)] = [:]
+        var existing: [String: WikiBuilder.ExistingPage] = [:]
         for i in 0..<200 {
-            existing["s-\(String(format: "%03d", i))"] = (page("s-\(i)", description: "d"), "d")
+            existing["s-\(String(format: "%03d", i))"] =
+                WikiBuilder.ExistingPage(markdown: page("s-\(i)", description: "d"),
+                                         description: "d")
         }
         let messages = WikiBuilder.extractionMessages(
             batch: [], existing: existing)
@@ -481,7 +487,8 @@ final class WikiConsolidateTests: XCTestCase {
     func testListingTruncatesLongDescriptions() {
         let long = String(repeating: "长", count: 300)
         let messages = WikiBuilder.extractionMessages(
-            batch: [], existing: ["a": (page("a", description: long), long)])
+            batch: [], existing: ["a": WikiBuilder.ExistingPage(
+                markdown: page("a", description: long), description: long)])
         let user = messages.last?.content ?? ""
         XCTAssertTrue(user.contains(String(repeating: "长", count: 60)))
         XCTAssertFalse(user.contains(String(repeating: "长", count: 61)))
@@ -489,11 +496,11 @@ final class WikiConsolidateTests: XCTestCase {
 
     /// 字符预算到顶即停：每条长描述时下发的条数有限，总字符不超预算。
     func testListingStopsAtCharBudget() {
-        var existing: [String: (markdown: String, description: String)] = [:]
+        var existing: [String: WikiBuilder.ExistingPage] = [:]
         for i in 0..<300 {
-            existing["s-\(String(format: "%03d", i))"] =
-                (page("s-\(i)", description: String(repeating: "述", count: 60)),
-                 String(repeating: "述", count: 60))
+            existing["s-\(String(format: "%03d", i))"] = WikiBuilder.ExistingPage(
+                markdown: page("s-\(i)", description: String(repeating: "述", count: 60)),
+                description: String(repeating: "述", count: 60))
         }
         let messages = WikiBuilder.extractionMessages(batch: [], existing: existing)
         let user = messages.last?.content ?? ""
@@ -624,12 +631,60 @@ final class WikiBuildBudgetTests: XCTestCase {
     /// SOP 必须带整批输出预算条款（构建慢的主因是无预算长输出）。
     func testSystemPromptCarriesOutputBudget() {
         let prompt = WikiBuilder.extractionSystemPrompt()
-        XCTAssertTrue(prompt.contains("≤ 10000 字符"))
+        XCTAssertTrue(prompt.contains("≤ 6000 字符"))
         XCTAssertTrue(prompt.contains("预算将尽"))
-        // 批次预算 20k（主模型 32k 上下文），输出止损线与预算同量级。
+        // 输出止损线从 12k 下调到 8k：小模型输出越长越容易退化成复读循环。
         XCTAssertEqual(WikiBuilder.batchCharBudget, 20_000)
-        XCTAssertEqual(WikiBuilder.maxOutputChars, 12_000)
-        XCTAssertLessThan(WikiBuilder.maxOutputChars, 20_000)
+        XCTAssertEqual(WikiBuilder.maxOutputChars, 8_000)
+        XCTAssertLessThan(WikiBuilder.maxOutputChars, 10_000)
+        // 时序纪律与长页图景（参考实现 valid_from/valid_to 与 Current picture）：
+        // 旧值不得静默丢弃；长页须维护当前值摘要。
+        XCTAssertTrue(prompt.contains("时序纪律"))
+        XCTAssertTrue(prompt.contains("不得静默删掉旧事实"))
+        XCTAssertTrue(prompt.contains("当前图景"))
+        XCTAssertTrue(prompt.contains("最多 8 条要点"))
+    }
+
+    /// 当前图景小节提取：到下一个二级标题为止；空节视为不存在。
+    func testCurrentPictureSection() {
+        let body = """
+        引言一行。
+
+        ## 当前图景
+        - 单价 46.50 美元（2022 年起）。
+        - 董事会 5 人。
+
+        ## 交易条款
+        - 旧价 44.00 美元（2019 年）。
+        """
+        let picture = WikiBuilder.currentPictureSection(in: body)
+        XCTAssertNotNil(picture)
+        XCTAssertTrue(picture!.contains("46.50"))
+        XCTAssertFalse(picture!.contains("交易条款"))
+        XCTAssertFalse(picture!.contains("旧价"), "图景只到下一个二级标题")
+        XCTAssertNil(WikiBuilder.currentPictureSection(in: "## 当前图景\n\n## 其他\n内容"))
+        XCTAssertNil(WikiBuilder.currentPictureSection(in: "无小节正文"))
+    }
+
+    /// 检索注入：短页原样；长页保留「当前图景 + 正文前缀」并标注截断与回读方式。
+    func testRetrievalExcerpt() {
+        let short = "---\nname: a\n---\n短正文。"
+        XCTAssertEqual(WikiBuilder.retrievalExcerpt(markdown: short), short)
+        let long = "---\nname: big\ntitle: 大页\n---\n\n## 当前图景\n"
+            + (0..<8).map { "- 当前结论\($0)" }.joined(separator: "\n")
+            + "\n\n## 历史\n" + String(repeating: "历史事实句。", count: 2_000)
+        let excerpt = WikiBuilder.retrievalExcerpt(markdown: long)
+        XCTAssertLessThan(excerpt.count, long.count, "长页必须被截断")
+        XCTAssertLessThanOrEqual(excerpt.count,
+                                 WikiBuilder.retrievalBodyCharLimit + 200,
+                                 "截断后不超过预算（含标注）")
+        XCTAssertTrue(excerpt.contains("## 当前图景"), "图景优先保留")
+        XCTAssertTrue(excerpt.contains("当前结论7"), "图景条目完整")
+        XCTAssertTrue(excerpt.contains("已按检索上下文预算截断"))
+        XCTAssertTrue(excerpt.contains("file_tools"), "告知模型可回读全文")
+        XCTAssertEqual(excerpt.components(separatedBy: "## 当前图景").count - 1, 1,
+                       "图景不重复注入")
+        XCTAssertTrue(excerpt.contains("name: big"), "frontmatter 保留")
     }
 
     /// 有目录树的文档：目录随批下发（数据边界外）；无目录时不出现目录段。
@@ -668,7 +723,8 @@ final class WikiBuildBudgetTests: XCTestCase {
                                                       text: "本地检索使用 BM25 加权，标题权重最高。",
                                                       source: "doc.md", heading: "检索")
         let builder = WikiBuilder(wikiDirectory: dir) { _, _ in
-            "---\nname: bm25\ntitle: BM25\ndescription: 词频检索\n---\n正文"
+            "---\nname: bm25\ntitle: BM25\ndescription: 词频检索\n---\n"
+                + String(repeating: "事实句内容，", count: 8)
         }
         var logs: [String] = []
         let stats = await builder.build(sourceChunks: [chunk],
@@ -712,6 +768,857 @@ final class WikiDreamingContractTests: XCTestCase {
                        ["a": "x"], "extra 为空回退本分区")
         XCTAssertEqual(RAGEngine.resolveDocOutlines(own: ["a": "x"], extra: ["a": "y", "b": "z"]),
                        ["a": "y", "b": "z"], "extra 非空视为完整集合")
+    }
+
+    /// wiki 断点指纹必须跟踪实际切片集合：多分区构建时切片来自所有分区，
+    /// 文档行指纹只覆盖本分区——其它分区更新时指纹不变，断点会错误跳过
+    /// 已完成前缀，新内容永远蒸馏不进来。回归：切片文本/来源/增删任一变化
+    /// 都要改变指纹。
+    func testWikiCorpusFingerprintTracksChunkSet() {
+        func chunk(_ id: String, _ source: String, _ text: String) -> KnowledgeGraphStore.ChunkListItem {
+            .init(id: id, text: text, source: source, heading: "")
+        }
+        let a = [chunk("a.md#1", "a.md", "内容一"), chunk("b.md#1", "b.md", "内容二")]
+        XCTAssertEqual(RAGEngine.wikiCorpusFingerprint(from: a),
+                       RAGEngine.wikiCorpusFingerprint(from: a), "同集合指纹确定")
+        // 其它分区内容更新（本分区文档行指纹不变的场景）。
+        let contentChanged = a.map { $0.id == "a.md#1"
+            ? chunk("a.md#1", "a.md", "内容一改写") : $0 }
+        XCTAssertNotEqual(RAGEngine.wikiCorpusFingerprint(from: a),
+                          RAGEngine.wikiCorpusFingerprint(from: contentChanged),
+                          "切片内容变化应改变指纹")
+        XCTAssertNotEqual(RAGEngine.wikiCorpusFingerprint(from: a),
+                          RAGEngine.wikiCorpusFingerprint(from: a + [chunk("c.md#1", "c.md", "内容三")]),
+                          "新增切片应改变指纹")
+        XCTAssertNotEqual(RAGEngine.wikiCorpusFingerprint(from: a),
+                          RAGEngine.wikiCorpusFingerprint(
+                            from: [chunk("a.md#1", "zoneB/a.md", "内容一"),
+                                   chunk("b.md#1", "b.md", "内容二")]),
+                          "来源变化应改变指纹")
+    }
+}
+
+// MARK: - _index.md 分域分组（organizer 的域分组收缩实现）
+
+final class WikiIndexGroupingTests: XCTestCase {
+
+    private func page(_ slug: String, tags: String, description: String) -> WikiBuilder.ExistingPage {
+        let markdown = """
+        ---
+        name: \(slug)
+        title: \(slug)标题
+        description: \(description)
+        \(tags.isEmpty ? "" : "tags: [\(tags)]")
+        ---
+        \(slug) 的实质正文内容，包含若干事实句用于解析与展示。
+        """
+        return WikiBuilder.ExistingPage(markdown: markdown, description: description)
+    }
+
+    /// 首个 tag 为域：组内组间排序确定；无 tag 页归「其他」且排最后；
+    /// 行格式保持 `[[slug]] — description`。
+    func testIndexGroupsByFirstTag() throws {
+        let pages = [
+            "alpha": page("alpha", tags: "推理优化, 内存", description: "甲"),
+            "beta": page("beta", tags: "内存", description: "乙"),
+            "gamma": page("gamma", tags: "", description: "丙"),
+        ]
+        let dir = NSTemporaryDirectory() + "wiki-index-\(UUID().uuidString.prefix(8))"
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        WikiBuilder.writeIndex(pages: pages, wikiDirectory: dir)
+
+        let index = try String(contentsOfFile: (dir as NSString)
+            .appendingPathComponent("_index.md"), encoding: .utf8)
+        let memory = index.range(of: "## 内存")
+        let inference = index.range(of: "## 推理优化")
+        let other = index.range(of: "## 其他")
+        XCTAssertNotNil(memory); XCTAssertNotNil(inference); XCTAssertNotNil(other)
+        // 组间排序：「其他」固定最后；其余按 UTF8 字典序（内 < 推）。
+        XCTAssertLessThan(memory!.lowerBound, inference!.lowerBound)
+        XCTAssertLessThan(inference!.lowerBound, other!.lowerBound)
+        // 组员归属：成员行必须落在自己组标题与其后标题之间。
+        let alphaLine = index.range(of: "[[alpha]] — 甲")!
+        let betaLine = index.range(of: "[[beta]] — 乙")!
+        let gammaLine = index.range(of: "[[gamma]] — 丙")!
+        XCTAssertTrue(alphaLine.lowerBound > inference!.lowerBound)
+        XCTAssertTrue(alphaLine.lowerBound < other!.lowerBound)
+        XCTAssertTrue(betaLine.lowerBound > memory!.lowerBound)
+        XCTAssertTrue(betaLine.lowerBound < inference!.lowerBound)
+        XCTAssertTrue(gammaLine.lowerBound > other!.lowerBound)
+    }
+
+    /// SKILL.md（organizer 规范的确定性收缩）：有关键使用须知（CONFLICT 语义、
+    /// 滞后复核、escalations 盲区、先读 _index.md）；无词条时不写。
+    func testWriteSkill() throws {
+        let dir = NSTemporaryDirectory() + "wiki-skill-\(UUID().uuidString.prefix(8))"
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let pages = ["alpha": page("alpha", tags: "推理优化", description: "甲")]
+        WikiBuilder.writeSkill(pages: pages, wikiDirectory: dir)
+        let content = try String(contentsOfFile: (dir as NSString)
+            .appendingPathComponent("SKILL.md"), encoding: .utf8)
+        XCTAssertTrue(content.contains("CONFLICT:"))
+        XCTAssertTrue(content.contains("滞后"), "必须写明 wiki 可能滞后于知识库")
+        XCTAssertTrue(content.contains("复核"), "关键事实需复核")
+        XCTAssertTrue(content.contains("escalations.md"))
+        XCTAssertTrue(content.contains("_index.md"))
+        XCTAssertTrue(content.contains("name: wiki-skill"))
+        XCTAssertLessThanOrEqual(content.components(separatedBy: "\n").count, 40,
+                                 "organizer 规范：正文 ≤40 行")
+        // 无词条：不写。
+        let emptyDir = NSTemporaryDirectory() + "wiki-skill-\(UUID().uuidString.prefix(8))"
+        WikiBuilder.writeSkill(pages: [:], wikiDirectory: emptyDir)
+        XCTAssertFalse(FileManager.default.fileExists(
+            atPath: (emptyDir as NSString).appendingPathComponent("SKILL.md")))
+    }
+}
+
+// MARK: - 构建后质检（analyzer Verify 收缩实现）
+
+final class WikiVerifierTests: XCTestCase {
+
+    private func makePage(_ slug: String, sources: [String], bodyChars: Int)
+        -> WikiBuilder.ExistingPage {
+        let markdown = """
+        ---
+        name: \(slug)
+        title: \(slug)
+        description: \(slug) 描述
+        ---
+        \(String(repeating: "事实句内容，", count: max(1, bodyChars / 5)))
+        """
+        return WikiBuilder.ExistingPage(markdown: markdown, description: "\(slug) 描述",
+                                        sources: Set(sources))
+    }
+
+    /// 输出解析：容忍 JSON 前后杂文本；空 issues 判通过；无法解析返回 nil。
+    func testParseIssues() {
+        XCTAssertEqual(WikiVerifier.parseIssues("{\"issues\":[]}"), [])
+        let wrapped = "说明文字 {\"issues\":[{\"type\":\"contradicted\",\"fact\":\"页称 X\",\"detail\":\"切片称 Y\"}]}"
+        XCTAssertEqual(WikiVerifier.parseIssues(wrapped),
+                       ["contradicted: 页称 X —— 切片称 Y"])
+        XCTAssertNil(WikiVerifier.parseIssues("完全不是 JSON 的输出"))
+        // 缺 fact/detail 的空条目被剔除。
+        XCTAssertEqual(WikiVerifier.parseIssues(
+            "{\"issues\":[{\"type\":\"x\"},{\"type\":\"y\",\"fact\":\"f\"}]}"),
+            ["y: f"])
+    }
+
+    /// 分层抽样（小库全量）：8 页 → 最大 5 + 最小 5 去重后全抽；无来源页排除。
+    func testVerifySamplesAllWhenSmall() async {
+        var pages: [String: WikiBuilder.ExistingPage] = [:]
+        for i in 0..<8 {
+            pages["p\(i)"] = makePage("p\(i)", sources: ["书.md"], bodyChars: 60 + i * 40)
+        }
+        pages["no-source"] = makePage("no-source", sources: [], bodyChars: 5_000)
+        let llm = WikiVerifier { _, _ in "{\"issues\":[]}" }
+        let (summary, _) = await llm.verify(
+            pages: pages,
+            chunks: [KnowledgeGraphStore.ChunkListItem(id: "c1", text: "KV cache 量化正文。",
+                                                       source: "书.md", heading: "")],
+            randomSeed: 42)
+        XCTAssertEqual(summary.sampledPages, 8)
+        XCTAssertEqual(summary.verifiedPages, 8)
+        XCTAssertEqual(summary.passPages, 8)
+        XCTAssertFalse(summary.pages.contains { $0.slug == "no-source" }, "无来源页不参与")
+    }
+
+    /// 30 页 → 最大 5 + 最小 5 + 随机 10 = 20；两端必中；固定种子可复现；无重复。
+    func testVerifyStratifiedSampling() async {
+        var pages: [String: WikiBuilder.ExistingPage] = [:]
+        for i in 0..<30 {
+            pages["p\(i)"] = makePage("p\(i)", sources: ["书.md"], bodyChars: 60 + i * 40)
+        }
+        let llm = WikiVerifier { _, _ in "{\"issues\":[]}" }
+        let chunks = [KnowledgeGraphStore.ChunkListItem(id: "c1", text: "正文。",
+                                                        source: "书.md", heading: "")]
+        let summary = await llm.verify(pages: pages, chunks: chunks, randomSeed: 42).0
+        XCTAssertEqual(summary.sampledPages, 20)
+        let slugs = summary.pages.map { $0.slug }
+        XCTAssertEqual(Set(slugs).count, 20, "抽样不重复")
+        for i in 25...29 { XCTAssertTrue(slugs.contains("p\(i)"), "最大页 p\(i) 必抽") }
+        for i in 0...4 { XCTAssertTrue(slugs.contains("p\(i)"), "最小页 p\(i) 必抽") }
+        let middleCount = slugs.filter { slug in
+            (5...24).contains(Int(slug.dropFirst()) ?? -1)
+        }.count
+        XCTAssertEqual(middleCount, 10, "随机层恰好 10 页")
+        let again = await llm.verify(pages: pages, chunks: chunks, randomSeed: 42).0
+        XCTAssertEqual(Set(again.pages.map { $0.slug }), Set(slugs), "固定种子可复现")
+    }
+
+    /// 疑点页与无法解析页分别计入 issuePages / failedPages。
+    func testVerifyRecordsIssuesAndFailures() async {
+        let pages = ["bad": makePage("bad", sources: ["书.md"], bodyChars: 100)]
+        var calls = 0
+        let llm = WikiVerifier { _, _ in
+            calls += 1
+            return calls == 1
+                ? "{\"issues\":[{\"type\":\"unverifiable\",\"fact\":\"页断言 42\",\"detail\":\"切片无此数值\"}]}"
+                : "不是 JSON"
+        }
+        let (summary, _) = await llm.verify(pages: pages,
+                                            chunks: [KnowledgeGraphStore.ChunkListItem(
+                                                id: "c1", text: "正文。", source: "书.md",
+                                                heading: "")])
+        XCTAssertEqual(summary.issuePages, 1)
+        XCTAssertEqual(summary.pages.first?.verdict, "issues")
+        XCTAssertEqual(summary.pages.first?.issues.first, "unverifiable: 页断言 42 —— 切片无此数值")
+        // 无法解析：unverified。
+        let (failed, _) = await llm.verify(pages: ["bad2": makePage("bad2", sources: ["书.md"], bodyChars: 100)],
+                                           chunks: [KnowledgeGraphStore.ChunkListItem(
+                                               id: "c1", text: "正文。", source: "书.md", heading: "")])
+        XCTAssertEqual(failed.failedPages, 1)
+        XCTAssertEqual(failed.pages.first?.verdict, "unverified")
+    }
+
+    /// 页面来源在切片集中不存在 → 无法回验，不算失败调用。
+    func testVerifySkipsPagesWithoutMatchingSlices() async {
+        var llmCalls = 0
+        let llm = WikiVerifier { _, _ in llmCalls += 1; return "{\"issues\":[]}" }
+        let (summary, _) = await llm.verify(
+            pages: ["lost": makePage("lost", sources: ["不存在的书.md"], bodyChars: 200)],
+            chunks: [])
+        XCTAssertEqual(summary.sampledPages, 1)
+        XCTAssertEqual(summary.failedPages, 1)
+        XCTAssertEqual(llmCalls, 0, "无切片不应发起 LLM 调用")
+    }
+
+    /// 修复 pass：疑点页 → 依据切片重写；修复输出随元组返回（写回由调用方执行）。
+    func testVerifyRepairsIssuePages() async {
+        var calls = 0
+        let llm = WikiVerifier { _, _ in
+            calls += 1
+            return calls == 1
+                ? "{\"issues\":[{\"type\":\"contradicted\",\"fact\":\"页称 4GB\",\"detail\":\"切片称 8GB\"}]}"
+                : """
+                =====PAGE: kv-cache.md=====
+                ---
+                name: kv-cache
+                title: KV 缓存
+                description: 缓存量化
+                ---
+                KV cache 量化后需要 8GB 显存。
+                """
+        }
+        let pages = ["kv-cache": makePage("kv-cache", sources: ["书.md"], bodyChars: 100)]
+        let chunks = [KnowledgeGraphStore.ChunkListItem(id: "c1", text: "量化后需要 8GB 显存。",
+                                                        source: "书.md", heading: "")]
+        let (summary, repairs) = await llm.verify(pages: pages, chunks: chunks,
+                                                  repair: true)
+        XCTAssertEqual(summary.issuePages, 1)
+        XCTAssertEqual(repairs.count, 1)
+        XCTAssertEqual(repairs[0].slug, "kv-cache")
+        XCTAssertTrue(repairs[0].markdown.contains("需要 8GB 显存"), "修复输出含改正后的事实")
+        XCTAssertEqual(repairs[0].sources, Set(["书.md"]))
+        // repair: false（默认）不产生修复输出。
+        calls = 0
+        let (_, noRepairs) = await llm.verify(pages: pages, chunks: chunks)
+        XCTAssertTrue(noRepairs.isEmpty)
+    }
+
+    /// 修复写回：丢事实拒写、正常写回（sources 并集 + 文件与字典同步）、
+    /// 未知 slug 拒绝。
+    func testWriteRepairedPage() throws {
+        let dir = NSTemporaryDirectory() + "wiki-repair-\(UUID().uuidString.prefix(8))"
+        let pagesDir = (dir as NSString).appendingPathComponent("pages")
+        try FileManager.default.createDirectory(atPath: pagesDir,
+                                                withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        var pages = ["kv-cache": makePage("kv-cache", sources: ["书.md"], bodyChars: 200)]
+        try pages["kv-cache"]!.markdown.write(
+            toFile: (pagesDir as NSString).appendingPathComponent("kv-cache.md"),
+            atomically: true, encoding: .utf8)
+        let fixed = """
+        =====PAGE: kv-cache.md=====
+        ---
+        name: kv-cache
+        title: KV 缓存
+        description: 缓存量化
+        ---
+        \(String(repeating: "事实句内容，", count: 50))
+        修正后的事实：量化后需要 8GB 显存。
+        """
+        XCTAssertTrue(WikiBuilder.writeRepairedPage(slug: "kv-cache", markdown: fixed,
+                                                    sources: ["其他.md"],
+                                                    pages: &pages, pagesDirectory: pagesDir))
+        let onDisk = try String(contentsOfFile: (pagesDir as NSString)
+            .appendingPathComponent("kv-cache.md"), encoding: .utf8)
+        XCTAssertTrue(onDisk.contains("需要 8GB 显存"))
+        XCTAssertTrue(onDisk.contains("sources: [\"书.md\", \"其他.md\"]"), "sources 取并集")
+        XCTAssertEqual(pages["kv-cache"]!.sources, Set(["书.md", "其他.md"]))
+        // 丢事实（新正文远短于旧文）拒写。
+        let shrunken = "=====PAGE: kv-cache.md=====\n---\nname: kv-cache\n---\n太短"
+        XCTAssertFalse(WikiBuilder.writeRepairedPage(slug: "kv-cache", markdown: shrunken,
+                                                     sources: [], pages: &pages,
+                                                     pagesDirectory: pagesDir))
+        // 未知 slug 拒绝。
+        XCTAssertFalse(WikiBuilder.writeRepairedPage(slug: "ghost", markdown: fixed,
+                                                     sources: [], pages: &pages,
+                                                     pagesDirectory: pagesDir))
+    }
+
+    /// Dreaming 抽检模式：.random(n) 纯随机抽样；固定种子可复现。
+    func testRandomSamplingMode() async {
+        var pages: [String: WikiBuilder.ExistingPage] = [:]
+        for i in 0..<30 {
+            pages["p\(i)"] = makePage("p\(i)", sources: ["书.md"], bodyChars: 60)
+        }
+        let llm = WikiVerifier { _, _ in "{\"issues\":[]}" }
+        let chunks = [KnowledgeGraphStore.ChunkListItem(id: "c1", text: "正文。",
+                                                        source: "书.md", heading: "")]
+        let (first, _) = await llm.verify(pages: pages, chunks: chunks,
+                                          randomSeed: 7, mode: .random(10))
+        XCTAssertEqual(first.sampledPages, 10)
+        let (second, _) = await llm.verify(pages: pages, chunks: chunks,
+                                           randomSeed: 7, mode: .random(10))
+        XCTAssertEqual(Set(first.pages.map { $0.slug }), Set(second.pages.map { $0.slug }),
+                       "固定种子可复现")
+    }
+}
+
+// MARK: - 构建报告落盘
+
+final class WikiBuildReportTests: XCTestCase {
+
+    /// save → 解码往返一致；报告文件写在 wiki 目录根。
+    func testReportRoundTrip() throws {
+        let dir = NSTemporaryDirectory() + "wiki-report-\(UUID().uuidString.prefix(8))"
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let report = WikiBuildReport(
+            finishedAt: "2026-12-11T22:00:00Z", fingerprint: "chunks|3|ab12",
+            indexPages: 14, batches: 4, failedBatches: 1, pagesWritten: 12,
+            mergesApplied: 2, skippedShells: 3, loopTrimmedBatches: 1,
+            truncatedBatches: 1, duplicateEmissions: 4,
+            usedMainModelFallback: true,
+            verify: WikiVerifySummary(
+                sampledPages: 6, verifiedPages: 6, passPages: 5, issuePages: 1,
+                failedPages: 0,
+                pages: [WikiVerifyPageReport(slug: "p1", verdict: "issues",
+                                             issues: ["contradicted: 页称 X —— 切片称 Y"])]))
+        WikiBuildReport.save(report, wikiDirectory: dir)
+        let path = (dir as NSString).appendingPathComponent("build-report.json")
+        let data = try Data(contentsOf: URL(fileURLWithPath: path))
+        let decoded = try JSONDecoder().decode(WikiBuildReport.self, from: data)
+        XCTAssertEqual(decoded, report)
+    }
+}
+
+// MARK: - 缺口标记与解决（wiki-resolver 收缩实现）
+
+final class WikiGapResolverTests: XCTestCase {
+
+    private func makePage(_ slug: String, title: String, description: String,
+                          sources: [String] = []) -> WikiBuilder.ExistingPage {
+        let markdown = """
+        ---
+        name: \(slug)
+        title: \(title)
+        description: \(description)
+        ---
+        \(slug) 的实质正文内容，包含若干事实句。
+        """
+        return WikiBuilder.ExistingPage(markdown: markdown, description: description,
+                                        sources: Set(sources))
+    }
+
+    /// 缺口段剥离：有标记时页面文本与问题分开；无标记原样返回；
+    /// `-` 前缀剥离、短残行过滤、单批上限 5 条。
+    func testSplitGaps() {
+        let output = """
+        =====PAGE: a.md=====
+        正文
+        =====GAPS=====
+        - 公司 X 的注册资本是多少？
+        * 谁持有优先股？
+        - 太短
+        - 问题三：董事会成员有谁？
+        - 问题四：什么时候上市？
+        - 问题五：审计机构是谁？
+        - 问题六：不该被收录，超出上限
+        """
+        let (pagesText, questions) = WikiBuilder.splitGaps(output)
+        XCTAssertTrue(pagesText.contains("=====PAGE: a.md====="))
+        XCTAssertFalse(pagesText.contains("GAPS"))
+        XCTAssertEqual(questions.count, 5, "单批硬上限 5 条")
+        XCTAssertEqual(questions.first, "公司 X 的注册资本是多少？")
+        XCTAssertFalse(questions.contains("太短"), "短残行被过滤")
+        let noMarker = WikiBuilder.splitGaps("=====PAGE: a.md=====\n正文")
+        XCTAssertEqual(noMarker.questions, [])
+        XCTAssertEqual(noMarker.pagesText, "=====PAGE: a.md=====\n正文")
+    }
+
+    /// 抽取 SOP 必须携带缺口标记段（否则模型不会输出 GAPS，resolver 永远空转）。
+    func testSystemPromptCarriesGapsSection() {
+        let prompt = WikiBuilder.extractionSystemPrompt()
+        XCTAssertTrue(prompt.contains(WikiBuilder.gapsMarker))
+        XCTAssertTrue(prompt.contains("缺口标记"))
+        XCTAssertTrue(prompt.contains("最多 5 条"))
+    }
+
+    /// 取证排序：CJK 单字成词、拉丁 ≥2 字符成词；按出现次数降序；零分不出现在候选里。
+    func testRankEvidence() {
+        let chunks = [
+            KnowledgeGraphStore.ChunkListItem(id: "c1", text: "KV cache 量化后需要 8GB 显存。",
+                                              source: "gpu.md", heading: ""),
+            KnowledgeGraphStore.ChunkListItem(id: "c2", text: "硬盘转速与接口协议。",
+                                              source: "disk.md", heading: ""),
+            KnowledgeGraphStore.ChunkListItem(id: "c3", text: "KV cache 需要 8GB 显存，另有 4GB 备用显存。",
+                                              source: "gpu2.md", heading: ""),
+        ]
+        let ranked = WikiResolver.rankEvidence(question: "KV cache 需要多少显存？", chunks: chunks)
+        XCTAssertEqual(ranked.map { $0.source }, ["gpu2.md", "gpu.md"], "c3 命中更多关键词")
+        XCTAssertFalse(ranked.contains { $0.source == "disk.md" })
+        XCTAssertTrue(WikiResolver.rankEvidence(question: "？？", chunks: chunks).isEmpty,
+                      "无有效关键词不给候选")
+    }
+
+    /// 页面匹配：命中 slug/标题才落页（≥2 分），仅描述命中（1 分）不匹配。
+    func testMatchPage() {
+        let pages = [
+            "kv-cache": makePage("kv-cache", title: "KV 缓存", description: "缓存量化与显存"),
+            "gpu": makePage("gpu", title: "显卡", description: "显存带宽"),
+        ]
+        XCTAssertEqual(WikiResolver.matchPage(question: "KV cache 量化占多少显存？", pages: pages),
+                       "kv-cache", "slug 命中 kv/cache")
+        XCTAssertNil(WikiResolver.matchPage(question: "月球半径是多少？", pages: pages))
+        // 仅描述命中（1 分）不落页。
+        let onlyDesc = ["gpu": makePage("gpu", title: "显卡", description: "显存带宽")]
+        XCTAssertNil(WikiResolver.matchPage(question: "显存", pages: onlyDesc))
+    }
+
+    /// 答案解析：UNRESOLVABLE → nil；引号剥离；空白 → nil。
+    func testParseAnswer() {
+        XCTAssertNil(WikiResolver.parseAnswer("UNRESOLVABLE"))
+        XCTAssertNil(WikiResolver.parseAnswer("  "))
+        XCTAssertEqual(WikiResolver.parseAnswer("\"需要 8GB 显存（来源：gpu.md）\""),
+                       "需要 8GB 显存（来源：gpu.md）")
+        let long = String(repeating: "长", count: 400)
+        XCTAssertEqual(WikiResolver.parseAnswer(long)?.count, 300, "答案封顶 300 字符")
+    }
+
+    /// 解决流程：有候选切片且可作答 → answered + 落页匹配；无候选切片直接判
+    /// 不可解（不发起 LLM 调用）。
+    func testResolveFlow() async {
+        var calls = 0
+        let llm = WikiResolver { _, _ in
+            calls += 1
+            return "需要 8GB 显存（来源：gpu.md）。"
+        }
+        let chunks = [KnowledgeGraphStore.ChunkListItem(
+            id: "c1", text: "KV cache 量化后需要 8GB 显存。", source: "gpu.md", heading: "")]
+        let pages = ["kv-cache": makePage("kv-cache", title: "KV 缓存",
+                                          description: "缓存量化", sources: ["gpu.md"])]
+        let outcomes = await llm.resolve(
+            gaps: [WikiGap(question: "KV cache 量化后需要多少显存？",
+                           sources: ["gpu.md"]),
+                   WikiGap(question: "月球背面有什么？", sources: ["gpu.md"])],
+            chunks: chunks, pages: pages)
+        XCTAssertEqual(calls, 1, "无候选切片的缺口不应发起调用")
+        XCTAssertEqual(outcomes.count, 2)
+        XCTAssertEqual(outcomes[0].verdict, "answered")
+        XCTAssertEqual(outcomes[0].targetPage, "kv-cache")
+        XCTAssertEqual(outcomes[0].evidenceSource, "gpu.md")
+        XCTAssertEqual(outcomes[1].verdict, "unresolvable")
+    }
+
+    /// 联网查证：本地无候选切片 → 检索网页 → 依据摘要作答，结论带网页来源；
+    /// 本地切片能答时绝不联网。
+    func testResolveWebFallback() async {
+        let capture = WebCapture()
+        let hits = [WikiResolver.WebHit(title: "KV cache 显存占用",
+                                        url: "https://example.com/kv",
+                                        snippet: "量化后约 8GB。")]
+        let resolver = WikiResolver(webSearch: { query in
+            capture.queries.append(query)
+            return hits
+        }, generate: { _, _ in "量化后约 8GB（来源：https://example.com/kv）。" })
+        let pages = ["kv-cache": makePage("kv-cache", title: "KV 缓存",
+                                          description: "缓存量化", sources: ["gpu.md"])]
+        let outcomes = await resolver.resolve(
+            gaps: [WikiGap(question: "KV cache 量化后占多少显存？", sources: ["gpu.md"])],
+            chunks: [], pages: pages)
+        XCTAssertEqual(capture.queries.count, 1, "本地答不了才联网")
+        XCTAssertEqual(outcomes.count, 1)
+        XCTAssertEqual(outcomes[0].verdict, "answered")
+        XCTAssertEqual(outcomes[0].webSources, ["https://example.com/kv"])
+        XCTAssertTrue(outcomes[0].isWebSourced)
+        XCTAssertEqual(outcomes[0].targetPage, "kv-cache")
+
+        // 本地切片能答：不触发联网。
+        let local = WikiResolver(webSearch: { _ in
+            capture.webCalls += 1
+            return []
+        }, generate: { _, _ in "需要 8GB 显存。" })
+        let localOutcomes = await local.resolve(
+            gaps: [WikiGap(question: "KV cache 量化后需要多少显存？", sources: ["gpu.md"])],
+            chunks: [KnowledgeGraphStore.ChunkListItem(
+                id: "c1", text: "KV cache 量化后需要 8GB 显存。", source: "gpu.md", heading: "")],
+            pages: pages)
+        XCTAssertEqual(capture.webCalls, 0, "本地切片能答就不联网")
+        XCTAssertEqual(localOutcomes[0].verdict, "answered")
+        XCTAssertFalse(localOutcomes[0].isWebSourced)
+    }
+
+    /// 联网查证：检索无结果 / 仍判 UNRESOLVABLE 时保持不可解（不写假事实）。
+    func testResolveWebFallbackWithoutEvidence() async {
+        let empty = WikiResolver(webSearch: { _ in [] },
+                                 generate: { _, _ in "不应被调用" })
+        let noHit = await empty.resolve(
+            gaps: [WikiGap(question: "月球背面有什么？", sources: ["gpu.md"])],
+            chunks: [], pages: [:])
+        XCTAssertEqual(noHit[0].verdict, "unresolvable")
+
+        let unresolvable = WikiResolver(webSearch: { _ in
+            [WikiResolver.WebHit(title: "t", url: "https://a.com/x", snippet: "无关内容")]
+        }, generate: { _, _ in "UNRESOLVABLE" })
+        let stillOpen = await unresolvable.resolve(
+            gaps: [WikiGap(question: "月球背面有什么？", sources: ["gpu.md"])],
+            chunks: [], pages: [:])
+        XCTAssertEqual(stillOpen[0].verdict, "unresolvable")
+        XCTAssertFalse(stillOpen[0].isWebSourced)
+    }
+
+    /// web_scan 抓取的正文摘录进入查证证据（检索摘要过短时的主要依据）。
+    func testResolveWebUsesPageText() async {
+        var sent = ""
+        let resolver = WikiResolver(webSearch: { _ in
+            [WikiResolver.WebHit(title: "KV cache 量化",
+                                 url: "https://a.com/x",
+                                 snippet: "短摘要",
+                                 pageText: "正文摘录：量化后占用 8GB 显存。")]
+        }, generate: { messages, _ in
+            sent = messages.last?.content ?? ""
+            return "约 8GB（来源：https://a.com/x）。"
+        })
+        let outcomes = await resolver.resolve(
+            gaps: [WikiGap(question: "量化占用多少显存？", sources: [])],
+            chunks: [], pages: [:])
+        XCTAssertTrue(sent.contains("网页正文摘录"), "正文摘录应下发")
+        XCTAssertTrue(sent.contains("量化后占用 8GB 显存"))
+        XCTAssertTrue(sent.contains("URL：https://a.com/x"))
+        XCTAssertEqual(outcomes[0].verdict, "answered")
+        XCTAssertEqual(outcomes[0].webSources, ["https://a.com/x"])
+    }
+
+    /// 查询清洗与主机白名单（纯函数）。
+    func testWebQueryAndHostFilter() {
+        XCTAssertEqual(WikiResolver.webQuery(from: "  甲\n\n乙  丙  "), "甲 乙 丙")
+        XCTAssertEqual(WikiResolver.webQuery(from: String(repeating: "长", count: 300)).count,
+                       WikiResolver.webQueryCharLimit)
+        let hits = [WikiResolver.WebHit(title: "sec", url: "https://www.sec.gov/x", snippet: ""),
+                    WikiResolver.WebHit(title: "blog", url: "https://blog.example.com/y", snippet: ""),
+                    WikiResolver.WebHit(title: "bad", url: "not-a-url", snippet: "")]
+        XCTAssertEqual(WikiResolver.filterWebHits(hits, allowedHosts: []).count, 3,
+                       "空白名单不限制")
+        XCTAssertEqual(WikiResolver.filterWebHits(hits, allowedHosts: ["sec.gov"]).map(\.title),
+                       ["sec"], "子域名命中后缀")
+        XCTAssertEqual(WikiResolver.filterWebHits(hits, allowedHosts: ["example.com"]).map(\.title),
+                       ["blog"])
+        XCTAssertTrue(WikiResolver.filterWebHits(hits, allowedHosts: ["nowhere.org"]).isEmpty)
+        // 系统提示必须要求标注 URL、禁止编造。
+        let prompt = WikiResolver.webSystemPrompt()
+        XCTAssertTrue(prompt.contains("来源 URL"))
+        XCTAssertTrue(prompt.contains("UNRESOLVABLE"))
+        XCTAssertTrue(prompt.contains("不使用你自己的记忆"))
+    }
+
+    /// 网络结论写入词条页时标注「网络来源 + 未经本地文档核实」。
+    func testAppendWebGapAnswerMarksSource() throws {
+        let dir = NSTemporaryDirectory() + "wiki-webgap-\(UUID().uuidString.prefix(8))"
+        let pagesDir = (dir as NSString).appendingPathComponent("pages")
+        try FileManager.default.createDirectory(atPath: pagesDir,
+                                                withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        var pages = ["kv-cache": makePage("kv-cache", title: "KV 缓存",
+                                          description: "缓存量化", sources: ["gpu.md"])]
+        let outcome = WikiResolver.GapOutcome(
+            question: "量化后占多少显存？", sources: ["gpu.md"], verdict: "answered",
+            answer: "约 8GB。", evidenceSource: "https://example.com/kv",
+            targetPage: "kv-cache", webSources: ["https://example.com/kv"])
+        WikiBuilder.appendGapAnswers(outcomes: [outcome], pages: &pages,
+                                     pagesDirectory: pagesDir)
+        let content = try String(contentsOfFile: (pagesDir as NSString)
+            .appendingPathComponent("kv-cache.md"), encoding: .utf8)
+        XCTAssertTrue(content.contains("网络来源：https://example.com/kv"))
+        XCTAssertTrue(content.contains("未经本地文档核实"))
+        // escalations 里同样标注。
+        var all = pages
+        WikiBuilder.writeEscalations(pagesDirectory: pagesDir, verifyPages: [],
+                                     outcomes: [outcome], pages: &all)
+        let escalations = try String(contentsOfFile: (pagesDir as NSString)
+            .appendingPathComponent("escalations.md"), encoding: .utf8)
+        XCTAssertTrue(escalations.contains("网络来源：https://example.com/kv"))
+        XCTAssertTrue(escalations.contains("采纳前请复核"))
+    }
+
+    /// 已回答缺口机械追加「缺口补全」段（文件与内存字典同步）；无匹配页不写。
+    func testAppendGapAnswers() throws {
+        let dir = NSTemporaryDirectory() + "wiki-gaps-\(UUID().uuidString.prefix(8))"
+        let pagesDir = (dir as NSString).appendingPathComponent("pages")
+        try FileManager.default.createDirectory(atPath: pagesDir,
+                                                withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        var pages = ["kv-cache": makePage("kv-cache", title: "KV 缓存", description: "缓存量化")]
+        let pagePath = (pagesDir as NSString).appendingPathComponent("kv-cache.md")
+        try pages["kv-cache"]!.markdown.write(toFile: pagePath, atomically: true,
+                                              encoding: .utf8)
+        let outcomes = [
+            WikiResolver.GapOutcome(question: "KV cache 量化后需要多少显存？",
+                                    sources: ["gpu.md"], verdict: "answered",
+                                    answer: "需要 8GB 显存。", evidenceSource: "gpu.md",
+                                    targetPage: "kv-cache"),
+            WikiResolver.GapOutcome(question: "月球背面有什么？", sources: [],
+                                    verdict: "unresolvable", answer: nil,
+                                    evidenceSource: nil, targetPage: nil),
+        ]
+        WikiBuilder.appendGapAnswers(outcomes: outcomes, pages: &pages,
+                                     pagesDirectory: pagesDir)
+        let content = try String(contentsOfFile: pagePath, encoding: .utf8)
+        XCTAssertTrue(content.contains("## 缺口补全（resolver）"))
+        XCTAssertTrue(content.contains("需要 8GB 显存。（来源：gpu.md）"))
+        XCTAssertTrue(pages["kv-cache"]!.markdown.contains("缺口补全"))
+        // 目录里不存在的页不写。
+        let ghost = [WikiResolver.GapOutcome(question: "Q", sources: [], verdict: "answered",
+                                             answer: "A", evidenceSource: "s.md",
+                                             targetPage: "ghost")]
+        WikiBuilder.appendGapAnswers(outcomes: ghost, pages: &pages, pagesDirectory: pagesDir)
+        XCTAssertFalse(FileManager.default.fileExists(
+            atPath: (pagesDir as NSString).appendingPathComponent("ghost.md")))
+    }
+
+    /// 疑点聚合页：质检矛盾排最前；未决缺口带来源；已补全带落页双链；
+    /// 全空时写占位文案；页面登记进 pages 字典供索引。
+    func testWriteEscalations() throws {
+        let dir = NSTemporaryDirectory() + "wiki-esc-\(UUID().uuidString.prefix(8))"
+        let pagesDir = (dir as NSString).appendingPathComponent("pages")
+        try FileManager.default.createDirectory(atPath: pagesDir,
+                                                withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        var pages: [String: WikiBuilder.ExistingPage] = [:]
+        let verifyPages = [
+            WikiVerifyPageReport(slug: "unver-page", verdict: "issues",
+                                 issues: ["unverifiable: 页断言 42 —— 切片无此数值"]),
+            WikiVerifyPageReport(slug: "contra-page", verdict: "issues",
+                                 issues: ["contradicted: 页称 X —— 切片称 Y"]),
+        ]
+        let outcomes = [
+            WikiResolver.GapOutcome(question: "董事会成员有谁？", sources: ["治理.md"],
+                                    verdict: "unresolvable", answer: nil,
+                                    evidenceSource: nil, targetPage: nil),
+            WikiResolver.GapOutcome(question: "显存占用？", sources: ["gpu.md"],
+                                    verdict: "answered", answer: "8GB。",
+                                    evidenceSource: "gpu.md", targetPage: "kv-cache"),
+        ]
+        WikiBuilder.writeEscalations(pagesDirectory: pagesDir, verifyPages: verifyPages,
+                                     outcomes: outcomes, pages: &pages)
+        let content = try String(contentsOfFile: (pagesDir as NSString)
+            .appendingPathComponent("escalations.md"), encoding: .utf8)
+        let contra = content.range(of: "contradicted: 页称 X")!
+        let unver = content.range(of: "unverifiable: 页断言 42")!
+        // 带标题前缀匹配，避免命中页面 frontmatter 描述里的同词。
+        let unresolved = content.range(of: "## 未决缺口")!
+        let resolved = content.range(of: "## 已补全缺口")!
+        XCTAssertLessThan(contra.lowerBound, unver.lowerBound, "矛盾排在无依据之前")
+        XCTAssertLessThan(unver.lowerBound, unresolved.lowerBound)
+        XCTAssertLessThan(unresolved.lowerBound, resolved.lowerBound)
+        XCTAssertTrue(content.contains("相关来源：治理.md"))
+        XCTAssertTrue(content.contains("已并入 [[kv-cache]]"))
+        XCTAssertNotNil(pages[WikiBuilder.escalationsSlug], "聚合页登记进词条字典")
+        // 全空 → 占位文案。
+        var empty: [String: WikiBuilder.ExistingPage] = [:]
+        WikiBuilder.writeEscalations(pagesDirectory: pagesDir, verifyPages: [],
+                                     outcomes: [], pages: &empty)
+        let placeholder = try String(contentsOfFile: (pagesDir as NSString)
+            .appendingPathComponent("escalations.md"), encoding: .utf8)
+        XCTAssertTrue(placeholder.contains("未发现疑点"))
+    }
+
+    /// _index.md 顶部「从哪开始」：escalations 红旗入口 + 按被引用次数选出的
+    /// 枢纽词条（参考实现 organizer 的阅读起点要求）。
+    func testIndexStartsWithHubMap() throws {
+        func linked(_ slug: String, links: [String]) -> WikiBuilder.ExistingPage {
+            let body = links.map { "参见 [[\($0)]]。" }.joined(separator: "\n")
+            let markdown = """
+            ---
+            name: \(slug)
+            title: \(slug)标题
+            description: \(slug)描述
+            tags: [主题]
+            ---
+            \(body)
+            """
+            return WikiBuilder.ExistingPage(markdown: markdown, description: "\(slug)描述")
+        }
+        let pages = [
+            "hub": linked("hub", links: []),
+            "a": linked("a", links: ["hub"]),
+            "b": linked("b", links: ["hub"]),
+            "c": linked("c", links: ["a"]),
+            WikiBuilder.escalationsSlug: linked(WikiBuilder.escalationsSlug, links: []),
+        ]
+        let dir = NSTemporaryDirectory() + "wiki-index-hub-\(UUID().uuidString.prefix(8))"
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        WikiBuilder.writeIndex(pages: pages, wikiDirectory: dir)
+        let index = try String(contentsOfFile: (dir as NSString)
+            .appendingPathComponent("_index.md"), encoding: .utf8)
+        let start = index.range(of: "## 从哪开始")!
+        let firstDomain = index.range(of: "## 主题")!
+        XCTAssertLessThan(start.lowerBound, firstDomain.lowerBound, "导航图在分组之前")
+        XCTAssertTrue(index.contains("[[escalations]] — 内容冲突与知识盲区清单"))
+        // hub 被 a、b 引用（2 次），应排在枢纽首位；a 被 c 引用，列其后。
+        let hubRange = index.range(of: "枢纽词条")!
+        let hubLineEnd = index.range(of: "\n", range: hubRange.upperBound..<index.endIndex)!
+        let hubLine = String(index[hubRange.lowerBound..<hubLineEnd.lowerBound])
+        XCTAssertTrue(hubLine.contains("[[hub]]"))
+        XCTAssertLessThan(hubLine.range(of: "[[hub]]")!.lowerBound,
+                          hubLine.range(of: "[[a]]")!.lowerBound, "按被引用次数降序")
+        XCTAssertFalse(hubLine.contains("[[c]]"), "零引用词条不进枢纽列表")
+    }
+
+    /// escalations.md 汇总词条内的 CONFLICT 行（内容层红旗），且不把自身计入。
+    func testEscalationsAggregatesConflicts() throws {
+        let dir = NSTemporaryDirectory() + "wiki-esc-cf-\(UUID().uuidString.prefix(8))"
+        let pagesDir = (dir as NSString).appendingPathComponent("pages")
+        try FileManager.default.createDirectory(atPath: pagesDir,
+                                                withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let body = """
+        ---
+        name: price
+        title: 价格
+        description: 交易价格
+        ---
+        - 成交价为 46.50 美元。
+        - CONFLICT: 年报说 46.50 美元；董事会纪要说 47.00 美元。
+        """
+        var pages: [String: WikiBuilder.ExistingPage] = [
+            "price": WikiBuilder.ExistingPage(markdown: body, description: "交易价格"),
+        ]
+        WikiBuilder.writeEscalations(pagesDirectory: pagesDir, verifyPages: [],
+                                     outcomes: [], pages: &pages)
+        let content = try String(contentsOfFile: (pagesDir as NSString)
+            .appendingPathComponent("escalations.md"), encoding: .utf8)
+        XCTAssertTrue(content.contains("## 内容冲突（词条内 CONFLICT 标记）"))
+        XCTAssertTrue(content.contains("[price.md] - CONFLICT: 年报说 46.50 美元"))
+        // 二次写入：escalations 自身含 CONFLICT 字样也不应被自我汇总。
+        WikiBuilder.writeEscalations(pagesDirectory: pagesDir, verifyPages: [],
+                                     outcomes: [], pages: &pages)
+        let second = try String(contentsOfFile: (pagesDir as NSString)
+            .appendingPathComponent("escalations.md"), encoding: .utf8)
+        XCTAssertFalse(second.contains("[escalations.md]"), "红旗索引不自我收录")
+    }
+
+    /// 批次失败 → 红旗页顶部声明构建不完整，防止把「wiki 未提及」当成
+    /// 「来源没有该内容」。
+    func testEscalationsMarksIncompleteBuild() throws {
+        let dir = NSTemporaryDirectory() + "wiki-esc-inc-\(UUID().uuidString.prefix(8))"
+        let pagesDir = (dir as NSString).appendingPathComponent("pages")
+        try FileManager.default.createDirectory(atPath: pagesDir,
+                                                withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        var pages: [String: WikiBuilder.ExistingPage] = [:]
+        WikiBuilder.writeEscalations(pagesDirectory: pagesDir, verifyPages: [],
+                                     outcomes: [], failedBatches: 2, pages: &pages)
+        let content = try String(contentsOfFile: (pagesDir as NSString)
+            .appendingPathComponent("escalations.md"), encoding: .utf8)
+        XCTAssertTrue(content.contains("## 构建完整性（本次构建不完整）"))
+        XCTAssertTrue(content.contains("有 2 个批次未成功抽取"))
+        XCTAssertTrue(content.contains("不要因 wiki 未提及就断言来源没有"))
+        // 无失败批：不出现该段。
+        var full: [String: WikiBuilder.ExistingPage] = [:]
+        WikiBuilder.writeEscalations(pagesDirectory: pagesDir, verifyPages: [],
+                                     outcomes: [], pages: &full)
+        let fullContent = try String(contentsOfFile: (pagesDir as NSString)
+            .appendingPathComponent("escalations.md"), encoding: .utf8)
+        XCTAssertFalse(fullContent.contains("构建完整性"))
+    }
+
+    /// 文档路径含中文顿号：sources 必须原样往返（真机验证发现被拆成多段，
+    /// 导致溯源污染与「同书相关」判断失效）。
+    func testSourcesWithEnumerationCommaRoundTrip() {
+        let path1 = "/docs/地址的故事：地址簿里隐藏的身份、种族、财富与权力密码.pdf"
+        let path2 = "/docs/另一本,带逗号的书.pdf"
+        let page = WikiBuilder.ParsedPage(slug: "x",
+                                          markdown: "---\nname: x\ntitle: X\ndescription: 描述\n---\n"
+                                              + "这是一条足够长的正文事实句，用于通过空壳判定。",
+                                          description: "描述")
+        let markdown = WikiBuilder.assembleMarkdown(slug: "x", page: page,
+                                                    sources: [path1, path2])
+        XCTAssertTrue(markdown.contains("\"\(path1)\""), "路径必须整体加引号：\(markdown)")
+        let (frontmatter, _) = WikiPageParser.splitFrontmatter(markdown)
+        XCTAssertEqual(Set(WikiBuilder.parseSources(fromFrontmatter: frontmatter)),
+                       Set([path1, path2]), "引号内顿号/逗号不得被切分")
+        // 旧格式（无引号）仍按列表分隔符切分，保持向后兼容。
+        XCTAssertEqual(WikiBuilder.splitQuotedList("[a.pdf, b.pdf]"), ["a.pdf", "b.pdf"])
+        XCTAssertEqual(WikiBuilder.parseSources(fromFrontmatter: ["sources: [a.md, b.md]"]),
+                       ["a.md", "b.md"])
+    }
+
+    /// 影条页（escalations）只收「两侧并列」的 CONFLICT 行：模型偶发写出
+    /// 残缺的元评论（如「CONFLICT: 已有词条 xxx 描述中未包含」），不进红旗清单。
+    func testEscalationsSkipsMalformedConflicts() throws {
+        let dir = NSTemporaryDirectory() + "wiki-esc-mf-\(UUID().uuidString.prefix(8))"
+        let pagesDir = (dir as NSString).appendingPathComponent("pages")
+        try FileManager.default.createDirectory(atPath: pagesDir,
+                                                withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let body = """
+        ---
+        name: a
+        title: A
+        description: 甲
+        ---
+        - 真实冲突：CONFLICT: 年报说 46.50 美元；董事会纪要说 47.00 美元。
+        - CONFLICT: 已有词条 `a` 描述中未包含
+        """
+        var pages: [String: WikiBuilder.ExistingPage] = [
+            "a": WikiBuilder.ExistingPage(markdown: body, description: "甲"),
+        ]
+        WikiBuilder.writeEscalations(pagesDirectory: pagesDir, verifyPages: [],
+                                     outcomes: [], pages: &pages)
+        let content = try String(contentsOfFile: (pagesDir as NSString)
+            .appendingPathComponent("escalations.md"), encoding: .utf8)
+        XCTAssertTrue(content.contains("年报说 46.50 美元"))
+        XCTAssertFalse(content.contains("描述中未包含"), "残缺行不进红旗清单")
+    }
+
+    /// 复写度量：照抄（覆盖高新增低）命中、真增量（新增多）不命中、
+    /// 无关内容不命中。
+    func testCopyMetricsAndNearDuplicate() {
+        let old = "加尔各答的贫民窟缺乏街道地址，居民难以获得公共服务。组织用 GoCode 标记房屋。"
+        // 照抄：原文轻微改写（删几个字）。
+        let copy = "加尔各答的贫民窟缺乏街道地址，居民难以获得公共服务。组织用 GoCode 标记房。"
+        XCTAssertTrue(WikiBuilder.isNearDuplicate(oldBody: old, newBody: copy))
+        // 真增量：追加大量新事实。
+        let enriched = old + "谷歌后来与该组织合作，采用经纬度编码系统，学生志愿者进行人口普查。"
+        XCTAssertFalse(WikiBuilder.isNearDuplicate(oldBody: old, newBody: enriched))
+        // 完全不同的内容。
+        XCTAssertFalse(WikiBuilder.isNearDuplicate(oldBody: old, newBody: "约翰·斯诺绘制霍乱地图。"))
+        let metrics = WikiBuilder.copyMetrics(oldBody: old, newBody: copy)
+        XCTAssertGreaterThan(metrics.coverage, 0.85)
+        XCTAssertLessThan(metrics.novelty, 0.15)
+    }
+
+    /// 相关词条注入必须词面真相关：单一来源文档下，与本批切片无关的
+    /// 已有页不下发原文（防小模型照抄注入内容复写）。
+    func testRelatedInjectionRequiresTermOverlap() {
+        let batch = [KnowledgeGraphStore.ChunkListItem(
+            id: "c1", text: "约翰·斯诺在布罗德街绘制霍乱死亡病例地图，确定水泵是源头。",
+            source: "book.md", heading: "")]
+        let existing = [
+            "snow": makePage("snow", title: "约翰·斯诺与霍乱", description: "流行病学调查",
+                             sources: ["book.md"]),
+            "kalcutta": makePage("kalcutta", title: "加尔各答贫民窟地址系统",
+                                 description: "贫民窟缺乏街道地址", sources: ["book.md"]),
+        ]
+        let messages = WikiBuilder.extractionMessages(batch: batch, existing: existing)
+        let user = messages.last?.content ?? ""
+        XCTAssertTrue(user.contains("约翰·斯诺与霍乱"), "词面相关的词条应下发原文")
+        XCTAssertFalse(user.contains("加尔各答贫民窟地址系统"),
+                       "无关词条不应注入原文（单一来源防复写）")
     }
 }
 
@@ -821,6 +1728,297 @@ final class WikiResumeTests: XCTestCase {
     }
 
     private static func pageOutputText(_ name: String) -> String {
-        "=====PAGE: \(name)=====\n---\nname: \(name)\ntitle: \(name)\ndescription: 词条\n---\n正文"
+        // 正文需超过空壳判定阈值（40 字符），否则会被质量护栏拒写。
+        "=====PAGE: \(name)=====\n---\nname: \(name)\ntitle: \(name)\ndescription: 词条\n---\n"
+            + String(repeating: "事实句内容，", count: 8)
     }
+}
+
+// MARK: - 质量护栏（复读循环 / 空壳 / 截断 / 覆写保护 / 来源溯源）
+
+final class WikiQualityGuardTests: XCTestCase {
+
+    private func makeTempWikiDir(_ pages: [String: String]) -> String {
+        let dir = NSTemporaryDirectory() + "wiki-guard-\(UUID().uuidString.prefix(8))"
+        let pagesDir = (dir as NSString).appendingPathComponent("pages")
+        try? FileManager.default.createDirectory(atPath: pagesDir,
+                                                 withIntermediateDirectories: true)
+        for (slug, markdown) in pages {
+            try? markdown.write(
+                toFile: (pagesDir as NSString).appendingPathComponent("\(slug).md"),
+                atomically: true, encoding: .utf8)
+        }
+        return dir
+    }
+
+    private func page(_ name: String, description: String, body: String) -> String {
+        "---\nname: \(name)\ntitle: \(name)\ndescription: \(description)\n---\n\(body)\n"
+    }
+
+    // MARK: 复读循环
+
+    /// 尾部同一周期（≥4 行 ≥200 字符）连续重复 ≥3 次 → 保留首个完整周期。
+    func testLoopTailKeepCountTrimsRepetition() {
+        // 每行 ≥40 字符，保证 5 行周期 ≥200 字符（判定的字符量下限）。
+        let block = (1...5).map {
+            String(repeating: "事实内容填充", count: 6) + "第 \($0) 行。"
+        }
+        var lines = ["开头行一", "开头行二"]
+        lines.append(contentsOf: block + block + block + block)  // 4 轮循环
+        let keep = WikiBuilder.loopTailKeepCount(lines)
+        XCTAssertEqual(keep, 2 + block.count, "应只保留首个完整周期")
+        let trimmed = WikiBuilder.trimLoopTail(lines.joined(separator: "\n"))
+        let trimmedLines = trimmed.components(separatedBy: "\n")
+        XCTAssertEqual(trimmedLines.count, 2 + block.count, "迭代截尾后无循环残留")
+        XCTAssertTrue(trimmed.contains("开头行一"), "循环前的正常内容保留")
+    }
+
+    /// 正常页的短行交替（表格行）不误判为循环。
+    func testShortAlternatingLinesNotFlaggedAsLoop() {
+        let tableRows = (0..<12).map { "| 行 \($0) | 值 |" }
+        let lines = ["标题", "引言"] + tableRows
+        XCTAssertNil(WikiBuilder.loopTailKeepCount(lines),
+                     "短行交替不构成 ≥200 字符周期，不应判循环")
+    }
+
+    /// 无重复的正常文本返回 nil。
+    func testNormalTextHasNoLoopTail() {
+        let lines = (1..<40).map { "第 \($0) 段不同的正常事实内容。" }
+        XCTAssertNil(WikiBuilder.loopTailKeepCount(lines))
+    }
+
+    // MARK: 空壳判定
+
+    func testShellBodyDetection() {
+        XCTAssertTrue(WikiBuilder.isShellBody(""), "空正文是壳")
+        XCTAssertTrue(WikiBuilder.isShellBody("（无描述）"), "占位符正文是壳")
+        XCTAssertTrue(WikiBuilder.isShellBody("短"), "过短正文是壳")
+        XCTAssertFalse(WikiBuilder.isShellBody(String(repeating: "事实内容，", count: 10)),
+                       "有实质正文不是壳")
+    }
+
+    // MARK: 覆写保护
+
+    func testOverwriteGuardSkipsShrinkingMerge() {
+        let old = String(repeating: "旧事实内容，", count: 20)   // ≈120 字符
+        let shorter = String(repeating: "新事实，", count: 8)     // ≈32 字符
+        XCTAssertTrue(WikiBuilder.shouldSkipOverwrite(oldBody: old, newBody: shorter),
+                      "新正文比旧正文短 40% 以上应拒写")
+        XCTAssertFalse(WikiBuilder.shouldSkipOverwrite(oldBody: old, newBody: old + "补充，"),
+                       "增长的正经合并应放行")
+        XCTAssertFalse(WikiBuilder.shouldSkipOverwrite(oldBody: "", newBody: "新页"),
+                       "无旧内容时放行")
+    }
+
+    // MARK: 重复行清理（归并追加正文）
+
+    func testDedupeRepeatedLinesKeepsFirstAndHeadings() {
+        let text = """
+        ## 合并自 [[a]]
+        事实甲
+        事实乙
+        ## 合并自 [[b]]
+        事实甲
+        事实丙
+        """
+        let out = WikiBuilder.dedupeRepeatedLines(text)
+        XCTAssertTrue(out.contains("## 合并自 [[a]]"))
+        XCTAssertTrue(out.contains("## 合并自 [[b]]"), "标题是结构标记，不去重")
+        let factLines = out.components(separatedBy: "\n").filter { $0.hasPrefix("事实") }
+        XCTAssertEqual(factLines, ["事实甲", "事实乙", "事实丙"], "重复事实行保留首现")
+    }
+
+    // MARK: 开局清理历史垃圾页
+
+    /// 空壳页删除、循环页截尾回写、正常页不动。
+    func testPurgeDegeneratePagesRemovesShellsAndTrimsLoops() throws {
+        let shell = page("shell", description: "（无描述）", body: "")
+        // 每行 ≥40 字符保证 5 行周期 ≥200 字符。
+        let loopBlock = (1...5).map {
+            String(repeating: "循环内容填充", count: 6) + "第 \($0) 行。"
+        }
+        let loopBody = String(repeating: loopBlock.joined(separator: "\n") + "\n", count: 4)
+        let loopPage = page("loopy", description: "循环页", body: loopBody)
+        let good = page("good", description: "正常页",
+                        body: "这一页记录了真实的正文事实内容：词条包含足够长的正文，"
+                            + "不会被质量护栏误判为空壳占位页，属于正常词条页面。")
+        let dir = makeTempWikiDir(["shell": shell, "loopy": loopPage, "good": good])
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let pagesDir = (dir as NSString).appendingPathComponent("pages")
+
+        var pages = WikiBuilder.loadExistingPages(in: pagesDir)
+        let purged = WikiBuilder.purgeDegeneratePages(in: pagesDir, pages: &pages)
+
+        XCTAssertEqual(purged.shellsRemoved, 1)
+        XCTAssertEqual(purged.loopsTrimmed, 1)
+        XCTAssertNil(pages["shell"], "空壳页应从字典移除")
+        XCTAssertFalse(FileManager.default.fileExists(
+            atPath: (pagesDir as NSString).appendingPathComponent("shell.md")),
+            "空壳页文件应删除")
+        let trimmedLoopy = try String(contentsOf: URL(fileURLWithPath:
+            (pagesDir as NSString).appendingPathComponent("loopy.md")), encoding: .utf8)
+        XCTAssertLessThan(trimmedLoopy.count, loopPage.count, "循环页应截尾")
+        XCTAssertEqual(trimmedLoopy.components(separatedBy: "\n")
+            .filter { $0.contains("第 1 行") }.count, 1,
+            "截尾后循环块只保留一轮")
+        XCTAssertEqual(pages["good"]?.description, "正常页", "正常页保留")
+    }
+
+    // MARK: build 全流程护栏
+
+    /// 空壳页拒写 + 正常页落盘；截断输出丢弃尾页。
+    func testBuildRejectsShellsAndDropsTruncatedTailPage() async throws {
+        let dir = makeTempWikiDir([:])
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let chunk = KnowledgeGraphStore.ChunkListItem(id: "c1", text: "切片正文。",
+                                                      source: "doc.md", heading: "")
+        let goodPage = """
+        =====PAGE: good=====
+        ---
+        name: good
+        title: 正常词条
+        description: 有正文
+        ---
+        \(String(repeating: "真实事实内容，", count: 10))
+        """
+        let shellPage = """
+        =====PAGE: shell-entry=====
+        ---
+        name: shell-entry
+        title: 空壳
+        description: （无描述）
+        ---
+        """
+        // 尾页顶到止损线：构建应丢弃该页（视为被截断）。正文用单条超长行，
+        // 避免「同一行重复」被复读循环检测先截掉、凑不到止损线。
+        let truncatedPage = """
+        =====PAGE: truncated-tail=====
+        ---
+        name: truncated-tail
+        title: 被截断
+        ---
+        \(String(repeating: "单行长内容填充", count: 1300))
+        """
+        let output = goodPage + "\n" + shellPage + "\n" + truncatedPage
+        XCTAssertGreaterThanOrEqual(output.count, WikiBuilder.maxOutputChars,
+                                    "测试输出必须顶到止损线")
+        let builder = WikiBuilder(wikiDirectory: dir) { _, _ in output }
+        let stats = await builder.build(sourceChunks: [chunk])
+        XCTAssertEqual(stats.skippedShells, 1, "空壳页应被拒写")
+        XCTAssertEqual(stats.truncatedBatches, 1, "顶线输出应丢弃尾页")
+        let pagesDir = (dir as NSString).appendingPathComponent("pages")
+        XCTAssertTrue(FileManager.default.fileExists(
+            atPath: (pagesDir as NSString).appendingPathComponent("good.md")))
+        XCTAssertFalse(FileManager.default.fileExists(
+            atPath: (pagesDir as NSString).appendingPathComponent("shell-entry.md")),
+            "空壳不应落盘")
+        XCTAssertFalse(FileManager.default.fileExists(
+            atPath: (pagesDir as NSString).appendingPathComponent("truncated-tail.md")),
+            "被截断尾页不应落盘")
+    }
+
+    /// 覆写保护：已有长正文页遇到明显变短的"合并"输出，保留旧页。
+    func testBuildKeepsExistingPageWhenMergeShrinksBody() async throws {
+        let longBody = String(repeating: "既有事实内容，", count: 20)
+        let dir = makeTempWikiDir(["keeper": page("keeper", description: "已有", body: longBody)])
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let chunk = KnowledgeGraphStore.ChunkListItem(id: "c1", text: "切片正文。",
+                                                      source: "doc.md", heading: "")
+        let output = """
+        ---
+        name: keeper
+        title: 已有
+        description: 已有
+        ---
+        \(String(repeating: "少量新事实内容，", count: 6))
+        """
+        let builder = WikiBuilder(wikiDirectory: dir) { _, _ in output }
+        let stats = await builder.build(sourceChunks: [chunk])
+        let pagesDir = (dir as NSString).appendingPathComponent("pages")
+        let onDisk = try String(contentsOf: URL(fileURLWithPath:
+            (pagesDir as NSString).appendingPathComponent("keeper.md")), encoding: .utf8)
+        XCTAssertTrue(onDisk.contains("既有事实内容"), "旧页正文应保留")
+        XCTAssertFalse(onDisk.contains("少量新事实"), "变短合并应被拒写")
+        XCTAssertEqual(stats.pagesWritten, 0)
+    }
+
+    /// 来源溯源：写入时把批次来源写进 frontmatter sources；
+    /// 相关批次能收到「可合并词条原文」，且清单相关词条排最前。
+    func testSourcesProvenanceAndRelatedFirstListing() async throws {
+        let dir = makeTempWikiDir([:])
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let chunkA = KnowledgeGraphStore.ChunkListItem(id: "c1", text: "第一本书的切片。",
+                                                       source: "book-a.md", heading: "")
+        let output = """
+        ---
+        name: topic
+        title: 主题
+        description: 跨批主题
+        ---
+        \(String(repeating: "主题事实内容，", count: 10))
+        """
+        let builder = WikiBuilder(wikiDirectory: dir) { _, _ in output }
+        _ = await builder.build(sourceChunks: [chunkA])
+
+        let pages = WikiBuilder.loadExistingPages(
+            in: (dir as NSString).appendingPathComponent("pages"))
+        XCTAssertEqual(pages["topic"]!.sources, ["book-a.md"], "来源应写入溯源")
+        let onDisk = try String(contentsOf: URL(fileURLWithPath:
+            (dir as NSString).appendingPathComponent("pages/topic.md")), encoding: .utf8)
+        // sources 统一以带引号的 flow list 落盘（路径可能含顿号/逗号）。
+        let (diskFrontmatter, _) = WikiPageParser.splitFrontmatter(onDisk)
+        XCTAssertEqual(WikiBuilder.parseSources(fromFrontmatter: diskFrontmatter),
+                       ["book-a.md"], "sources 应落盘且可原样解析")
+        XCTAssertTrue(onDisk.contains("sources: [\"book-a.md\"]"), "sources 应落盘")
+
+        // 同书批次：topic 应作为可合并词条下发原文；无关批次只进清单尾部。
+        // （相关过滤 = 来源相交 + 词面相关：切片文本须与词条名/标题有交集，
+        //  防单一来源文档把全部已有页原文整批注入、诱导模型照抄复写。）
+        let chunkB = KnowledgeGraphStore.ChunkListItem(id: "c2", text: "同一本书介绍主题的新切片。",
+                                                       source: "book-a.md", heading: "")
+        let relatedMessages = WikiBuilder.extractionMessages(
+            batch: [chunkB], existing: ["topic": pages["topic"]!])
+        let relatedUser = relatedMessages.last?.content ?? ""
+        XCTAssertTrue(relatedUser.contains("可合并词条原文"), "同书且词面相关的批次应下发原文段")
+        XCTAssertTrue(relatedUser.contains("主题事实内容"), "原文段应含词条正文")
+        XCTAssertTrue(relatedUser.contains("- topic — 跨批主题"), "清单里相关词条排最前")
+        let bodySection = relatedUser.range(of: "=== 可合并词条原文")
+        let listingSection = relatedUser.range(of: "=== 已有词条清单")
+        XCTAssertNotNil(bodySection)
+        XCTAssertNotNil(listingSection)
+        XCTAssertLessThan(bodySection!.lowerBound, listingSection!.lowerBound,
+                          "原文段在清单之前")
+        // 同书但词面无关（谈的是别的主题）：不下发原文，防整本注入。
+        let chunkB2 = KnowledgeGraphStore.ChunkListItem(id: "c4", text: "同一本书的无关章节内容。",
+                                                        source: "book-a.md", heading: "")
+        let sameBookUnrelated = WikiBuilder.extractionMessages(
+            batch: [chunkB2], existing: ["topic": pages["topic"]!])
+        XCTAssertFalse(sameBookUnrelated.last?.content.contains("可合并词条原文") ?? true,
+                       "同书但词面无关不下发原文")
+
+        let otherChunk = KnowledgeGraphStore.ChunkListItem(id: "c3", text: "另一本书。",
+                                                           source: "book-z.md", heading: "")
+        let unrelated = WikiBuilder.extractionMessages(
+            batch: [otherChunk], existing: ["topic": pages["topic"]!])
+        XCTAssertFalse(unrelated.last?.content.contains("可合并词条原文") ?? true,
+                       "无关批次不下发原文段")
+    }
+
+    // MARK: 批次预算自适应
+
+    func testWikiBatchCharBudgetAdaptsToContextWindow() {
+        XCTAssertEqual(RAGEngine.wikiBatchCharBudget(contextWindowTokens: 32_768), 15_768)
+        XCTAssertEqual(RAGEngine.wikiBatchCharBudget(contextWindowTokens: 8_192), 4_000,
+                       "8k 辅助模型窗口退到保底值")
+        XCTAssertEqual(RAGEngine.wikiBatchCharBudget(contextWindowTokens: 400_000),
+                       WikiBuilder.batchCharBudget, "超大窗口不超过默认上限")
+        XCTAssertEqual(RAGEngine.wikiBatchCharBudget(contextWindowTokens: 0),
+                       WikiBuilder.batchCharBudget, "未知窗口用默认值")
+    }
+}
+
+/// 联网查证测试的可变捕获盒：@Sendable 闭包里记录查询与调用次数。
+private final class WebCapture: @unchecked Sendable {
+    var queries: [String] = []
+    var webCalls = 0
 }
