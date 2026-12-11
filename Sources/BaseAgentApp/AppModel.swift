@@ -3217,6 +3217,15 @@ final class AppViewModel: ObservableObject {
     private func dreamingWikiBuild() async {
         guard !isBuildingWiki else { return }
         cancelIdleUnload()
+        // Dreaming 优先：RSI 周期若在跑，请求其在最近探针边界中断让路，
+        // 并等待实际停下（上限 90s ≈ 一个探针的收尾时间，超时不死等）。
+        // 构建期间 isBuildingWiki 挡住 RSI 重启，结束后 RSI 从检查点自然续跑。
+        rsiCoordinator?.suspendForMaintenance()
+        var waited = 0
+        while rsiCoordinator?.isCycleRunning == true, waited < 90 {
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            waited += 1
+        }
         wikiBuildIsDreaming = true
         isBuildingWiki = true
         statusText = L("Dreaming：后台构建知识 Wiki…")

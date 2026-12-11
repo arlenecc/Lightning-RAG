@@ -194,6 +194,20 @@ final class RSIAppCoordinator {
         scheduler?.noteUserInteraction()
     }
 
+    /// 周期是否在跑（Dreaming 等维护任务的让路判定用）。
+    var isCycleRunning: Bool {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return cycleTask != nil
+    }
+
+    /// 维护任务（wiki Dreaming 构建）请求让路：空闲计时归零 = 抢占信号，
+    /// 当前周期在最近探针边界存检查点中断。构建期间 isBusy 闸门（含
+    /// isBuildingWiki）持续为真，周期不会重启；构建结束后空闲计时重新
+    /// 走满，中断的周期从检查点自然续跑。
+    func suspendForMaintenance() {
+        scheduler?.noteUserInteraction()
+    }
+
     // MARK: 轮询与周期启动
 
     private func pollingLoop() async {
