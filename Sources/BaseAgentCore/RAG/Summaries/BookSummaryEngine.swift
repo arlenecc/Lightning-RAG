@@ -403,7 +403,12 @@ public final class BookSummaryEngine: @unchecked Sendable {
             return Self.fallbackSummary(for: section)
         }
         if summaryMode == .coreSentences {
-            let core = CoreOpinionExtractor.compressed(body, topN: 3)
+            // 大部头的粗层级章节可达数十万字：整段 extract 的 TextRank 是
+            // O(n²)（数千句 → 分钟级 + 数百 MB 图矩阵），改接分窗版并每窗
+            // 检查取消，取消延迟从"不可中断"降到单窗约 0.2s。
+            let core = try CoreOpinionExtractor.extractScanningAll(
+                body, topN: 3, isCancelled: { cancellation.cancelled })
+                .joined(separator: "\n")
             return core.isEmpty ? Self.fallbackSummary(for: section) : core
         }
         guard let llm else {
@@ -573,7 +578,12 @@ public final class BookSummaryEngine: @unchecked Sendable {
             let joined = chapters
                 .map { "【\($0.heading)】\($0.summary)" }
                 .joined(separator: "\n")
-            var summary = CoreOpinionExtractor.compressed(joined, topN: 5)
+            // 千章大部头的章节摘要拼接可达上千句：同样走分窗提取，
+            // 避免整段 TextRank 的 O(n²)；分窗后最终摘要更均匀地覆盖
+            // 全书前中后段（旧版容易集中在开头）。
+            var summary = try CoreOpinionExtractor.extractScanningAll(
+                joined, topN: 5, isCancelled: { cancellation.cancelled })
+                .joined(separator: "\n")
             if summary.isEmpty {
                 summary = chapters.prefix(5)
                     .map { "\($0.heading)：\($0.summary)" }

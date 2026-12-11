@@ -4895,7 +4895,8 @@ public final class RAGEngine {
                 query: query, text: citation.text, count: 5)
             // 极速检索切片可达 8000 字：按句窗扫描全文（不截断头部），
             // 尾部信息同样参与核心句提取，同时避免整段 TextRank 的 O(n²) 开销。
-            let core = CoreOpinionExtractor.extractScanningAll(citation.text, topN: 5)
+            // 此处无取消语义（isCancelled 为 nil 不会抛错）。
+            let core = (try? CoreOpinionExtractor.extractScanningAll(citation.text, topN: 5)) ?? []
             var seen = Set<String>()
             let merged = (relevant + core).filter { seen.insert($0).inserted }
             let body = merged.map { "- \($0)" }.joined(separator: "\n")

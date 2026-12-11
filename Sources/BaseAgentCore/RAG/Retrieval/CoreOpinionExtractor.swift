@@ -107,7 +107,11 @@ public enum CoreOpinionExtractor {
     /// 全局选择。不截断原文，尾部内容同样参与提取；同时把 TextRank 的
     /// O(n²) 控制在窗口规模内（极速检索切片可达 8000 字，整段直接构图
     /// 单条约 0.5s，分窗后可降到约 0.2s）。
-    static func extractScanningAll(_ text: String, topN: Int = perMethodTopN) -> [String] {
+    /// - Parameter isCancelled: 可选取消检查，每个窗口处理前调用一次——
+    ///   大部头（数十万字、数百窗口）提取期间可及时中断，取消延迟 ≈ 单窗 0.2s。
+    ///   取消抛 `CancellationError`；传 nil 则行为与取消无关（不会抛错）。
+    static func extractScanningAll(_ text: String, topN: Int = perMethodTopN,
+                                   isCancelled: (() -> Bool)? = nil) throws -> [String] {
         let sentences = splitSentences(text)
         // 窗口按句数切分：80 句约 2000~3000 字，是 TextRank 成本与
         // 抽取粒度的平衡点。短文本直接走原路径，行为不变。
@@ -120,6 +124,7 @@ public enum CoreOpinionExtractor {
         var seen = Set<String>()
         var start = 0
         while start < sentences.count {
+            if let isCancelled, isCancelled() { throw CancellationError() }
             let end = min(start + windowSize, sentences.count)
             let window = sentences[start..<end].joined(separator: "\n")
             for sentence in extract(window, query: nil, topN: topN)
@@ -129,6 +134,7 @@ public enum CoreOpinionExtractor {
             start = end
         }
         guard candidates.count > topN else { return candidates }
+        if let isCancelled, isCancelled() { throw CancellationError() }
         // 候选句保持原文顺序；在候选集上再选一次，避免尾部窗口的代表句
         // 被前面的窗口整体挤掉。
         return extract(candidates.joined(separator: "\n"), query: nil, topN: topN)

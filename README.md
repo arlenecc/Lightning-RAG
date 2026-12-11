@@ -65,9 +65,9 @@ scripts/package-app.sh release && scripts/package-dmg.sh
 只产出单一形态：应用本体不含任何内置模型，potion 语义切片 / jina embedding /
 jina reranker 均在首次启动时从 hf-mirror 自动下载；cppjieba 词典（约 13MB）随 App
 内置，不参与下载。主模型、辅助模型与 OCR 需在配置中指定本地模型路径。按「打包 App
-→ 打包 DMG」顺序构建，当前发布标签 `v1.5.2` 对应的验证产物为
-`dist/Lightning-RAG-1.5.2.dmg`（约 44MB）。两个脚本的默认 `VERSION` 仍是 `1.4.17`，
-发布时建议显式传 `VERSION=1.5.2`，也可通过 `package-dmg.sh` 的参数覆盖。
+→ 打包 DMG」顺序构建，当前发布标签 `v1.5.3` 对应的验证产物为
+`dist/Lightning-RAG-1.5.3.dmg`（约 44MB）。两个脚本的默认 `VERSION` 仍是 `1.4.17`，
+发布时建议显式传 `VERSION=1.5.3`，也可通过 `package-dmg.sh` 的参数覆盖。
 
 测试覆盖（当前约 1800 个 XCTest；真实模型 E2E 在本地权重存在时随每次测试自动运行，缺少权重或需要外网/GGUF 等环境的用例会跳过）：sqlite-vec 事务写入/回滚、两段式 KNN、二值签名编码与 LSB-first 位打包、
     bin 表同 rowid 写入与覆盖率计数器、两阶段粗筛精排与 ANN 旁路、

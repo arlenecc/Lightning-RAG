@@ -69,14 +69,14 @@ final class CoreOpinionExtractorTests: XCTestCase {
 
     /// 超长文本必须全文扫描：位于尾部（窗口之外）的核心句也要参与抽取，
     /// 不能只截取头部 3000 字。
-    func testLongTextScanCoversTail() {
+    func testLongTextScanCoversTail() throws {
         let filler = (0..<200).map {
             "第\($0)句是普通的背景描述，介绍环境与用途，语气平缓没有观点。"
         }.joined()
         let tail = "综上所述，尾部的核心结论是必须启用双写校验，因此数据完整性才有保障。"
         let text = filler + tail
 
-        let result = CoreOpinionExtractor.extractScanningAll(text, topN: 5)
+        let result = try CoreOpinionExtractor.extractScanningAll(text, topN: 5)
         XCTAssertFalse(result.isEmpty)
         XCTAssertTrue(result.contains { $0.contains("双写校验") },
                       "尾部核心句应参与抽取，不能因只看头部而遗漏")
@@ -85,13 +85,40 @@ final class CoreOpinionExtractorTests: XCTestCase {
         XCTAssertTrue(result.allSatisfy { text.contains($0) })
     }
 
+    /// 取消检查：每个窗口处理前调用一次，取消即抛 CancellationError。
+    /// 大部头（数百窗口）提取期间可及时中断，取消延迟 ≈ 单窗 0.2s。
+    func testScanningAllThrowsOnCancellation() {
+        let text = (0..<300).map {
+            "第\($0)句是普通的背景描述，介绍环境与用途，语气平缓没有观点。"
+        }.joined(separator: "。")
+        XCTAssertGreaterThan(CoreOpinionExtractor.splitSentences(text).count, 80)
+
+        XCTAssertThrowsError(try CoreOpinionExtractor.extractScanningAll(
+            text, topN: 5, isCancelled: { true })) { error in
+            XCTAssertTrue(error is CancellationError,
+                          "取消应抛 CancellationError，实际：\(error)")
+        }
+    }
+
+    /// 未取消时不抛错，结果与无取消参数时一致（isCancelled=nil 路径不变）。
+    func testScanningAllNotCancelledCompletes() throws {
+        let text = (0..<300).map {
+            "第\($0)句是普通的背景描述，介绍环境与用途，语气平缓没有观点。"
+        }.joined(separator: "。")
+        let cancelled = try CoreOpinionExtractor.extractScanningAll(
+            text, topN: 5, isCancelled: { false })
+        let plain = try CoreOpinionExtractor.extractScanningAll(text, topN: 5)
+        XCTAssertEqual(cancelled, plain)
+        XCTAssertFalse(cancelled.isEmpty)
+    }
+
     /// 短文本（单窗口以内）直接复用原提取逻辑，行为不变。
     func testScanningAllMatchesExtractForShortText() {
         let text = (0..<30).map {
             "第\($0)句是普通叙述内容，用于说明背景与环境。"
         }.joined()
         XCTAssertEqual(CoreOpinionExtractor.splitSentences(text).count, 30)
-        XCTAssertEqual(CoreOpinionExtractor.extractScanningAll(text, topN: 5),
+        XCTAssertEqual(try CoreOpinionExtractor.extractScanningAll(text, topN: 5),
                        CoreOpinionExtractor.extract(text, topN: 5))
     }
 }
