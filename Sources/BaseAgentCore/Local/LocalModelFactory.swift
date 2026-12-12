@@ -89,6 +89,31 @@ public final class LocalModelFactory: @unchecked Sendable {
         }
     }
 
+    /// 为超大权重模型放宽 MLX 内存上限。
+    ///
+    /// MiniCPM5-15B-A2.5B 的 4bit 权重约 8.6GB，默认自动上限 9.6GB 几乎
+    /// 没有余量给 KV / prefill 激活，Metal 会因内存压力报 GPU Timeout。
+    /// 测试（MiniCPM5MoELoadTests）已验证放宽到物理内存 70% 可正常加载生成。
+    /// 这里在加载大模型前按权重占物理内存比例自动放宽，上限仍不超过
+    /// 物理内存 - 2GB（给系统留余量）。
+    public func ensureMemoryHeadroom(for modelDirectory: URL) {
+        guard configuredMemoryLimitMB > 0 else { return }  // 未初始化时不干预
+        let weightMB = Int(MLXLLMService.modelWeightBytes(in: modelDirectory) / 1_024 / 1_024)
+        guard weightMB > 0 else { return }
+        let physicalMB = Int(ProcessInfo.processInfo.physicalMemory / 1_024 / 1_024)
+        let ratio = Double(weightMB) / Double(max(1, physicalMB))
+        guard ratio > 0.45 else { return }
+        let needed = max(configuredMemoryLimitMB,
+                         Int(Double(physicalMB) * 0.70),
+                         weightMB + 2_048)  // 权重 + 至少 2GB 给 KV/激活
+        let capped = min(needed, max(1_024, physicalMB - 2_048))
+        guard capped > configuredMemoryLimitMB else { return }
+        MLX.Memory.memoryLimit = capped * 1_024 * 1_024
+        configuredMemoryLimitMB = capped
+        AgentLog.info("[memory] 大模型 \(weightMB)MB 放宽 MLX 上限至 \(capped)MB"
+            + "（物理 \(physicalMB)MB）")
+    }
+
     private var configuredMemoryLimitMB = -1
 
     /// 配置变更 / 模型切换时释放缓存，避免旧 MLX/ONNX 实例常驻内存。
@@ -478,6 +503,7 @@ public final class LocalModelFactory: @unchecked Sendable {
                     value: factor,
                     config: config
                 )
+                ensureMemoryHeadroom(for: directory)
                 return MLXLLMService(
                     directory: directory,
                     modelName: factor,
@@ -667,6 +693,7 @@ public final class LocalModelFactory: @unchecked Sendable {
                     value: value,
                     config: config
                 )
+                ensureMemoryHeadroom(for: directory)
                 return MLXLLMService(
                     directory: directory,
                     modelName: value,

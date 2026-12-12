@@ -114,4 +114,15 @@ final class MiniCPM5MoELoadTests: XCTestCase {
         XCTAssertFalse(output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                        "模型应产出非空文本")
     }
+
+    /// modelWeightBytes 只统计目录顶层 safetensors，不依赖真实权重。
+    func testModelWeightBytesCountsSafetensorsOnly() throws {
+        let dir = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("minicpm5-weights-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try Data(repeating: 0, count: 1024).write(to: dir.appendingPathComponent("model.safetensors"))
+        try Data(repeating: 0, count: 64).write(to: dir.appendingPathComponent("config.json"))
+        XCTAssertEqual(MLXLLMService.modelWeightBytes(in: dir), 1024)
+    }
 }

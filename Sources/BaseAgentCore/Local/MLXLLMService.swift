@@ -496,7 +496,7 @@ public final class MLXLLMService: LLMService, PreloadableLLMService,
                         maxTokens: min(maxTokens, tokenBudget),
                         temperature: temperature, topP: topP, topK: topK,
                         minP: minP, repetitionPenalty: repetitionPenalty,
-                        promptBatchSize: promptBatchSize,
+                        promptBatchSize: effectivePrefillStepSize(requested: promptBatchSize),
                         kvInt8: kvInt8)
 
                     let cache: [KVCache]
@@ -985,7 +985,44 @@ public final class MLXLLMService: LLMService, PreloadableLLMService,
         }
         activeWarmup = task
         warmupLock.unlock()
-        try await task.value
+        // GPU 工作不可取消（Metal command buffer 一旦提交只能等它结束），但
+        // 调用方不能被拖死：大模型在内存紧张时 prefill 可能触发驱动超时，
+        // 错误到达前阻塞数分钟。这里给等待加墙钟上限，超时后记录警告并让
+        // 上层继续；Task 本身仍在后台跑完并自行清理缓存。
+        do {
+            try await Self.awaitWarmupTask(task, seconds: 120)
+        } catch is WarmupTimeout {
+            AgentLog.warning("[mlx-warmup] 预热等待超过 120s，GPU 工作仍在后台执行")
+        }
+    }
+
+    private struct WarmupTimeout: Error {}
+
+    /// 给预热等待加墙钟超时。**不取消**预热 Task（GPU command buffer 一旦
+    /// 提交无法取消，取消只会让 Swift 侧提前抛错、引用提前释放，反而更危险）。
+    /// 用一个独立的 sleep Task 竞速：预热先完成就取消 sleep；sleep 先到就
+    /// 返回超时，让调用方继续，预热 Task 仍在后台跑完并自行 defer 清理。
+    private static func awaitWarmupTask(
+        _ task: Task<Void, Error>, seconds: Double
+    ) async throws {
+        let timeoutTask = Task {
+            try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+        }
+        defer { timeoutTask.cancel() }
+        let winner = await withTaskGroup(of: Int.self) { group in
+            group.addTask {
+                do { try await task.value; return 0 } catch { return 1 }
+            }
+            group.addTask {
+                do { try await timeoutTask.value; return 2 } catch { return 1 }
+            }
+            let first = await group.next() ?? 1
+            group.cancelAll()
+            return first
+        }
+        if winner == 2 { throw WarmupTimeout() }
+        // winner==0 成功；winner==1 预热自身抛错，重新 await 以传播原始错误。
+        if winner == 1 { try await task.value }
     }
 
     private func performWarmup(systemPrompt: String, tools: [JSONValue]) async throws {
@@ -1039,7 +1076,7 @@ public final class MLXLLMService: LLMService, PreloadableLLMService,
         let parameters = Self.parameters(
             maxTokens: 1, temperature: 0, topP: topP, topK: topK,
             minP: minP, repetitionPenalty: repetitionPenalty,
-            promptBatchSize: promptBatchSize,
+            promptBatchSize: effectivePrefillStepSize(requested: promptBatchSize),
             kvInt8: kvInt8)
         try Task.checkCancellation()
         let cache = Self.stabilizeQuantizedCache(
@@ -1130,7 +1167,8 @@ public final class MLXLLMService: LLMService, PreloadableLLMService,
             let inferParameters = Self.parameters(
                 maxTokens: 2, temperature: 0.7, topP: topP, topK: topK,
                 minP: minP, repetitionPenalty: repetitionPenalty,
-                promptBatchSize: promptBatchSize, kvInt8: kvInt8)
+                promptBatchSize: effectivePrefillStepSize(requested: promptBatchSize),
+                kvInt8: kvInt8)
             let decodeCache = cache.map { $0.copy() }
             let extra = Array(tokens.prefix(min(32, tokens.count)))
             // kernel 预热同样会走 asyncEval；包进 withError 后底层错误由下面
@@ -1527,6 +1565,46 @@ public final class MLXLLMService: LLMService, PreloadableLLMService,
                 result[key] = toJSON(value)
             }
             return .object(result)
+        }
+    }
+
+    // MARK: prefill 自适应
+
+    /// 根据模型权重大小与物理内存，给出安全的 prefill stepSize。
+    ///
+    /// 大 MoE 模型（如 MiniCPM5-15B-A2.5B，4bit 权重约 8.6GB）在 16GB 机器上
+    /// 权重 + KV + 激活几乎顶满 MLX 内存上限（默认 9.6GB）。此时 2048 token 的
+    /// 单块 prefill 会让 Metal command buffer 执行超时
+    /// （kIOGPUCommandBufferCallbackErrorTimeout），且 GPU 工作不可取消，
+    /// 错误到来前会阻塞数分钟。按剩余内存比例压低 stepSize 可显著缩短单块
+    /// 执行时间，避免触发驱动超时。
+    public func effectivePrefillStepSize(requested: Int) -> Int {
+        let base = requested > 0 ? max(64, requested) : 512  // 库默认 512
+        let weightBytes = Self.modelWeightBytes(in: directory)
+        guard weightBytes > 0 else { return base }
+        let physical = Int64(ProcessInfo.processInfo.physicalMemory)
+        // 权重占物理内存比例：>45% 视为大模型，按剩余余量收紧。
+        let ratio = Double(weightBytes) / Double(max(1, physical))
+        guard ratio > 0.45 else { return base }
+        let cap = ratio > 0.60 ? 256 : 512
+        if base > cap {
+            AgentLog.info("[mlx] 大模型 prefill 自适应：stepSize \(base) → \(cap)"
+                + "（权重 \(weightBytes / 1_024 / 1_024)MB，占物理内存 \(Int(ratio * 100))%）")
+        }
+        return min(base, cap)
+    }
+
+    /// 模型目录内 safetensors 权重的总字节数（只统计 .safetensors 文件）。
+    public static func modelWeightBytes(in directory: URL) -> Int64 {
+        let fm = FileManager.default
+        guard let files = try? fm.contentsOfDirectory(
+            at: directory, includingPropertiesForKeys: [.fileSizeKey]) else { return 0 }
+        return files.reduce(Int64(0)) { total, url in
+            guard url.pathExtension == "safetensors",
+                  let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize else {
+                return total
+            }
+            return total + Int64(size)
         }
     }
 
