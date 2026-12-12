@@ -247,9 +247,10 @@ struct MainView: View {
             model.refreshRAGStatus()
             // 首启提醒：默认模型缺失时弹窗引导联网下载（可稍后，状态栏保留入口）。
             model.promptModelDownloadIfNeeded()
-            if model.config.ragAutoIngest, model.missingDefaultModels.isEmpty {
-                model.syncAllKnowledge(force: false)
-            }
+            // 启动不再自动同步知识库：全量同步会卸载主模型并逐分区 ingest，
+            // 分区/文件多时长时间占用 embedding 与磁盘 IO，造成启动后交互卡顿。
+            // 需要同步时用工具栏「同步所有知识库」手动触发；上次中断留下的
+            // 向量回填仍由 preloadRAGModels 末尾的 kickAllRAGBackfills() 续做。
         }
     }
 

@@ -19,6 +19,10 @@ public final class MLXLLMService: LLMService, PreloadableLLMService,
     public var supportsConcurrentIsolatedRequests: Bool { true }
     public let directory: URL
     public let modelName: String
+    /// MiniCPM5-15B MoE 在 16GB 机器上需要分段同步 prefill；其他模型保持库默认路径。
+    private let isMiniCPM5: Bool
+    /// 辅助主模型：目标 stepSize 2048、实际 chunk 512；主模型为 4096 / 1024。
+    private let isAuxiliary: Bool
 
     private let maxTokens: Int
     private let topP: Float
@@ -146,10 +150,13 @@ public final class MLXLLMService: LLMService, PreloadableLLMService,
         promptBatchSize: Int = 0,
         kvReuse: Bool = true,
         kvInt8: Bool = true,
-        guidedToolArguments: Bool = false
+        guidedToolArguments: Bool = false,
+        auxiliary: Bool = false
     ) {
         self.directory = directory
         self.modelName = modelName
+        self.isMiniCPM5 = Self.isMiniCPM5Directory(directory)
+        self.isAuxiliary = auxiliary
         self.identifier = "local:mlx:\(modelName)"
         self.maxTokens = max(1, maxTokens)
         self.contextWindow = max(1024, contextWindow)
@@ -172,6 +179,8 @@ public final class MLXLLMService: LLMService, PreloadableLLMService,
                  kvReuse: Bool = false) {
         self.directory = other.directory
         self.modelName = other.modelName
+        self.isMiniCPM5 = other.isMiniCPM5
+        self.isAuxiliary = other.isAuxiliary
         self.identifier = other.identifier
         self.maxTokens = other.maxTokens
         self.topP = other.topP
@@ -215,6 +224,7 @@ public final class MLXLLMService: LLMService, PreloadableLLMService,
     ) -> AsyncThrowingStream<LLMStreamEvent, Error> {
         AsyncThrowingStream { continuation in
             let directory = self.directory
+            let isMiniCPM5 = self.isMiniCPM5
             let enableThinking = self.enableThinking
             let maxTokens = self.maxTokens
             let topP = self.topP
@@ -225,6 +235,7 @@ public final class MLXLLMService: LLMService, PreloadableLLMService,
             let contextWindow = self.contextWindow
             let kvReuse = self.kvReuse
             let kvInt8 = self.kvInt8
+            let promptBatchSize = self.promptBatchSize
             let state = self.state
             // 文本兜底只接受本请求声明过的工具名，避免模型把普通 JSON
             // （例如回答里的 {"name": ...}）误判成工具调用。
@@ -496,7 +507,7 @@ public final class MLXLLMService: LLMService, PreloadableLLMService,
                         maxTokens: min(maxTokens, tokenBudget),
                         temperature: temperature, topP: topP, topK: topK,
                         minP: minP, repetitionPenalty: repetitionPenalty,
-                        promptBatchSize: effectivePrefillStepSize(requested: promptBatchSize),
+                        promptBatchSize: effectivePrefillChunkSize(requested: promptBatchSize),
                         kvInt8: kvInt8)
 
                     let cache: [KVCache]
@@ -515,6 +526,30 @@ public final class MLXLLMService: LLMService, PreloadableLLMService,
                         state = nil
                     }
 
+                    // MiniCPM5 + 16GB：库默认 prepare 把整段 prompt 的多个 chunk
+                    // 异步排进 GPU 队列后才统一 eval，单个 command buffer 会触发
+                    // Metal GPU Timeout。这里改成每块同步排空；只用 MiniCPM5 的
+                    // 隐藏态前向，跳过从未使用的 lm_head，降低临时显存峰值。
+                    var stagedProcessed = 0
+                    var stagedMS = 0
+                    var iteratorInput = input
+                    var iteratorState = state
+                    if isMiniCPM5 {
+                        let tokens = input.text.tokens.asArray(Int.self)
+                        let staged = try withError {
+                            try stagedMiniCPM5Prefill(
+                                tokens: tokens, model: model, cache: cache,
+                                stepSize: promptBatchSize,
+                                reserveLast: 1)
+                        }
+                        stagedProcessed = staged.processed
+                        stagedMS = Int(staged.elapsed * 1000)
+                        if stagedProcessed > 0 {
+                            iteratorInput = LMInput(
+                                tokens: input.text.tokens[stagedProcessed...])
+                        }
+                    }
+
                     // prefill 阶段的 TokenIterator.init 内部走裸 eval()，MLX 底层错误
                     // （如与上一轮 decode 并发时的 "eval an array without a primitive"）
                     // 若不经 task-local handler 就会落到全局 fatalError 直接杀进程。
@@ -522,7 +557,7 @@ public final class MLXLLMService: LLMService, PreloadableLLMService,
                     // 交由下方 catch 统一取消生成/丢弃缓存，而不是崩溃。
                     let iterator = try withError {
                         try TokenIterator(
-                            input: input, model: model, cache: cache, state: state,
+                            input: iteratorInput, model: model, cache: cache, state: iteratorState,
                             parameters: parameters,
                             components: guided?.components ?? GenerationComponents())
                     }
@@ -549,7 +584,7 @@ public final class MLXLLMService: LLMService, PreloadableLLMService,
                         innerTask.cancel()
                     }) {
                         MLXLMCommon.generateTask(
-                            promptTokenCount: input.text.tokens.size,
+                            promptTokenCount: stagedProcessed + iteratorInput.text.tokens.size,
                             modelConfiguration: modelConfiguration,
                             tokenizer: tokenizer,
                             iterator: wrapped,
@@ -569,6 +604,7 @@ public final class MLXLLMService: LLMService, PreloadableLLMService,
                     AgentLog.info("[mlx-kv] reuse=\(reuseCache || prefixReuse) cached=\(cachedPromptTokens) "
                         + "delta=\(totalPromptTokens - cachedPromptTokens) "
                         + "prefill_ms=\(Int(wrapped.promptPrefillTime * 1000)) "
+                        + "staged_ms=\(stagedMS) staged=\(stagedProcessed) "
                         + "common=\(common) transcript=\(sessionTranscript.count)")
 
                     var thinkSplitter = ThinkSplitter(startInThink: probe.startInThink)
@@ -1076,7 +1112,7 @@ public final class MLXLLMService: LLMService, PreloadableLLMService,
         let parameters = Self.parameters(
             maxTokens: 1, temperature: 0, topP: topP, topK: topK,
             minP: minP, repetitionPenalty: repetitionPenalty,
-            promptBatchSize: effectivePrefillStepSize(requested: promptBatchSize),
+            promptBatchSize: effectivePrefillChunkSize(requested: promptBatchSize),
             kvInt8: kvInt8)
         try Task.checkCancellation()
         let cache = Self.stabilizeQuantizedCache(
@@ -1130,20 +1166,38 @@ public final class MLXLLMService: LLMService, PreloadableLLMService,
         // asyncEval，预热此前漏了：Metal 命令缓冲超时（GPU Timeout Error）经
         // _mlx_error 会落到全局 fatalError → SIGTRAP 直接杀进程。转成 Swift 错误
         // 后由上层按「预热失败」退化成冷缓存，而不是崩溃。
-        let wrapped: StatefulTokenIterator
+        // MiniCPM5 的 7k-token 前缀在 16GB 机器上走库默认整段异步 prefill 必超时；
+        // 这里按 256 token 分块、每块 eval + synchronize，避免单个巨型 command buffer。
+        var wrapped: StatefulTokenIterator?
+        var stagedProcessed = 0
+        var stagedMS = 0
         do {
-            wrapped = try withError { errorBox in
-                let iterator = try TokenIterator(
-                    input: LMInput(tokens: MLXArray(prefixTokens)),
-                    model: model, cache: cache, state: nil, parameters: parameters)
-                // 底层报错后不能继续 eval 已失效的 KV 数组。
-                try errorBox.check()
-                return StatefulTokenIterator(iterator: iterator)
+            if isMiniCPM5 {
+                let staged = try withError { errorBox in
+                    let result = try stagedMiniCPM5Prefill(
+                        tokens: prefixTokens, model: model, cache: cache,
+                        stepSize: promptBatchSize,
+                        reserveLast: 0, progress: progress)
+                    try errorBox.check()
+                    return result
+                }
+                stagedProcessed = staged.processed
+                stagedMS = Int(staged.elapsed * 1000)
+            } else {
+                wrapped = try withError { errorBox in
+                    let iterator = try TokenIterator(
+                        input: LMInput(tokens: MLXArray(prefixTokens)),
+                        model: model, cache: cache, state: nil, parameters: parameters)
+                    // 底层报错后不能继续 eval 已失效的 KV 数组。
+                    try errorBox.check()
+                    return StatefulTokenIterator(iterator: iterator)
+                }
             }
         } catch {
             AgentLog.error("[mlx-warmup] prefill 失败：\(error.localizedDescription)")
             throw error
         }
+        let stateSnapshot = wrapped?.state
 
         // MLX 惰性求值：TokenIterator.prepare()/next() 内部只用 asyncEval（异步提交），
         // cache.copy() 也只是惰性切片。若此时就返回，状态栏会提前显示「预热结束」，
@@ -1152,6 +1206,10 @@ public final class MLXLLMService: LLMService, PreloadableLLMService,
         // 因此预热必须把 GPU 工作真正做完再返回。
         // 1) 强制求值：让「已 prefill」的 KV 状态不再是欠条。
         try withError { eval(cache.flatMap { $0.state }) }
+        if stagedProcessed > 0 {
+            AgentLog.info("[mlx-minicpm5] warmup staged=\(stagedProcessed)/\(prefixTokens.count) "
+                + "ms=\(stagedMS)")
+        }
         stage("prefill-eval", label: "模型预热中… 计算 system 前缀 2/3（最耗时）")
 
         // 2) 牺牲性 decode：从「已 prefill 的 system 前缀缓存」复制一份，追加
@@ -1167,7 +1225,7 @@ public final class MLXLLMService: LLMService, PreloadableLLMService,
             let inferParameters = Self.parameters(
                 maxTokens: 2, temperature: 0.7, topP: topP, topK: topK,
                 minP: minP, repetitionPenalty: repetitionPenalty,
-                promptBatchSize: effectivePrefillStepSize(requested: promptBatchSize),
+                promptBatchSize: effectivePrefillChunkSize(requested: promptBatchSize),
                 kvInt8: kvInt8)
             let decodeCache = cache.map { $0.copy() }
             let extra = Array(tokens.prefix(min(32, tokens.count)))
@@ -1200,7 +1258,7 @@ public final class MLXLLMService: LLMService, PreloadableLLMService,
         // 快照本身是常驻 KV：前缀过大时不再复制，避免内存直接翻倍。
         if keepCount <= Self.warmupSnapshotMaxTokens {
             warmupCacheSnapshot = cache.map { $0.copy() }
-            warmupStateSnapshot = wrapped.state
+            warmupStateSnapshot = stateSnapshot
             warmupTokens = Array(tokens.prefix(keepCount))
             warmupToolsKey = toolsKey
             warmupSystemPrompt = systemPrompt
@@ -1209,7 +1267,7 @@ public final class MLXLLMService: LLMService, PreloadableLLMService,
         }
 
         rawCache = cache
-        rawState = wrapped.state
+        rawState = stateSnapshot
         cachedTokenCount = keepCount
         cachedTokens = Array(tokens.prefix(keepCount))
         sessionTranscript = [ChatMessage(role: .system, content: systemPrompt)]
@@ -1568,6 +1626,76 @@ public final class MLXLLMService: LLMService, PreloadableLLMService,
         }
     }
 
+    // MARK: MiniCPM5 分段 prefill
+
+    /// 只按配置识别 MiniCPM5 MoE，避免误伤其他模型。
+    public static func isMiniCPM5Directory(_ directory: URL) -> Bool {
+        guard let data = try? Data(contentsOf: directory.appendingPathComponent("config.json")),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let modelType = object["model_type"] as? String else { return false }
+        return modelType == "minicpm5_moe"
+    }
+
+    /// MiniCPM5-15B 是 4bit MoE：总权重 8.8GB、激活约 2.5B。
+    /// 真实 7417-token A/B：2048/1024 staged 44.6s、gpu_ready 74.3s；
+    /// 4096/1024 staged 46.6s、gpu_ready 77.2s，且两者都无 GPU Timeout。
+    /// 4096 没有收益，因此保留 stepSize 2048 + chunk 1024。
+    public static let miniCPM5PrefillStepSizeLimit = 2_048
+    public static let miniCPM5PrefillChunkLimit = 1_024
+
+    /// GenerateParameters 使用的 prefill stepSize。requested<=0 时也明确给
+    /// MiniCPM5 2048，避免退回库默认 512；其他模型不走这里。
+    public static func miniCPM5PrefillStepSize(requested: Int) -> Int {
+        guard requested > 0 else { return miniCPM5PrefillStepSizeLimit }
+        return max(64, min(miniCPM5PrefillStepSizeLimit, requested))
+    }
+
+    /// 分段同步 prefill 的块大小。库默认 chunk 异步排队，16GB + 15B MoE
+    /// 容易累积成超时 command buffer；这里每块显式 eval + synchronize，
+    /// 上限 1024，确保单块不会重新变回 2048 那样的大图。
+    public static func miniCPM5ChunkSize(requested: Int) -> Int {
+        guard requested > 0 else { return miniCPM5PrefillChunkLimit }
+        return max(64, min(miniCPM5PrefillChunkLimit, requested))
+    }
+
+    /// MiniCPM5 专用预填：每块单独 eval + synchronize，避免 Metal GPU Timeout。
+    /// 返回实际处理的 token 数与耗时；调用方把剩余 token 交给 TokenIterator 产生 logits。
+    private func stagedMiniCPM5Prefill(
+        tokens: [Int],
+        model: any LanguageModel,
+        cache: [KVCache],
+        stepSize: Int,
+        reserveLast: Int,
+        progress: ((String) -> Void)? = nil
+    ) throws -> (processed: Int, elapsed: TimeInterval) {
+        let started = Date()
+        let chunkSize = Self.miniCPM5ChunkSize(requested: stepSize)
+        var processed = 0
+        while tokens.count - processed > reserveLast {
+            let count = min(chunkSize, tokens.count - processed - reserveLast)
+            guard count > 0 else { break }
+            let chunk = MLXArray(Array(tokens[processed ..< processed + count]))[.newAxis]
+            if let minicpm = model as? MiniCPM5MoEModel {
+                // 隐藏态前向：跳过本轮从不消费的 lm_head，降低临时显存峰值。
+                _ = minicpm.prefillHidden(chunk, cache: cache)
+            } else {
+                _ = model(chunk, cache: cache)
+            }
+            try withError {
+                // 强制每块排空：asyncEval 只打包工作，驱动看到的单个 command buffer
+                // 仍可能横跨整段 prompt 而超时。
+                eval(cache.flatMap { $0.state })
+                Stream.defaultStream.synchronize()
+            }
+            MLX.Memory.clearCache()
+            processed += count
+            let message = "模型预热中… 分段 prefill \(processed)/\(tokens.count)"
+            AgentLog.info("[mlx-minicpm5] \(message) chunk=\(count)")
+            progress?(message)
+        }
+        return (processed, Date().timeIntervalSince(started))
+    }
+
     // MARK: prefill 自适应
 
     /// 根据模型权重大小与物理内存，给出安全的 prefill stepSize。
@@ -1580,30 +1708,73 @@ public final class MLXLLMService: LLMService, PreloadableLLMService,
     /// 执行时间，避免触发驱动超时。
     public func effectivePrefillStepSize(requested: Int) -> Int {
         let weightBytes = Self.modelWeightBytes(in: directory)
-        let effective = Self.adaptivePrefillStepSize(requested: requested,
+        let effective: Int
+        if isMiniCPM5 {
+            effective = Self.miniCPM5PrefillStepSize(requested: requested)
+        } else if isAuxiliary {
+            effective = Self.auxiliaryPrefillStepSize(requested: requested)
+        } else {
+            effective = Self.adaptivePrefillStepSize(requested: requested,
                                                     weightBytes: weightBytes,
                                                     physicalMemoryBytes: Int64(
                                                         ProcessInfo.processInfo.physicalMemory))
-        if effective < requested {
-            AgentLog.info("[mlx] 大模型 prefill 自适应：stepSize \(requested) → \(effective)"
+        }
+        if effective != requested {
+            let kind = isMiniCPM5 ? "MiniCPM5 MoE" : isAuxiliary ? "辅助模型" : "主模型"
+            AgentLog.info("[mlx] \(kind) prefill stepSize：\(requested) → \(effective)"
                 + "（权重 \(weightBytes / 1_024 / 1_024)MB）")
         }
         return effective
     }
 
-    /// 纯函数：任意模型/内存配置下的 stepSize 决策，便于单测覆盖各档。
-    /// 只有权重 > 物理内存 45% 的大模型才收紧；其他模型与 requested<=0 原样返回。
+    /// 真正传给 `GenerateParameters.prefill.stepSize` 的 chunk 上限。
+    /// stepSize 是目标/账目口径，chunk 是单次前向的显存峰值口径：
+    /// 主模型 4096/1024、>60% 权重主模型 2048/1024、辅助 2048/512、MiniCPM5 4096/1024。
+    public func effectivePrefillChunkSize(requested: Int) -> Int {
+        let target = effectivePrefillStepSize(requested: requested)
+        guard target > 0 else { return 0 }
+        let chunk: Int
+        if isMiniCPM5 {
+            chunk = Self.miniCPM5ChunkSize(requested: target)
+        } else if isAuxiliary {
+            chunk = Self.auxiliaryPrefillChunkSize(requested: target)
+        } else {
+            chunk = Self.mainPrefillChunkSize(requested: target)
+        }
+        if chunk != target {
+            AgentLog.info("[mlx] prefill chunk：stepSize \(target) → \(chunk)")
+        }
+        return chunk
+    }
+
+    /// 主模型目标 stepSize：默认 4096；权重 >60% 物理内存时降到 2048。
+    /// 45%~60% 不再压缩到 512/256——MoE 激活参数较小，限制 chunk 即可控峰值。
     public static func adaptivePrefillStepSize(requested: Int, weightBytes: Int64,
                                                 physicalMemoryBytes: Int64) -> Int {
-        // requested <= 0 表示"沿用 MLX 默认值"——必须原样返回 0，
-        // 让 parameters() 不设置 stepSize（库默认 512），避免改变其他模型行为。
         guard requested > 0 else { return 0 }
         let base = max(64, requested)
         guard weightBytes > 0, physicalMemoryBytes > 0 else { return base }
         let ratio = Double(weightBytes) / Double(physicalMemoryBytes)
-        guard ratio > 0.45 else { return base }
-        let cap = ratio > 0.60 ? 256 : 512
-        return min(base, cap)
+        guard ratio > 0.60 else { return base }
+        return min(base, 2_048)
+    }
+
+    /// 辅助模型目标 stepSize 上限 2048。
+    public static func auxiliaryPrefillStepSize(requested: Int) -> Int {
+        guard requested > 0 else { return 0 }
+        return min(max(64, requested), 2_048)
+    }
+
+    /// 主模型实际 chunk 上限 1024。
+    public static func mainPrefillChunkSize(requested: Int) -> Int {
+        guard requested > 0 else { return 0 }
+        return min(max(64, requested), 1_024)
+    }
+
+    /// 辅助模型实际 chunk 上限 512。
+    public static func auxiliaryPrefillChunkSize(requested: Int) -> Int {
+        guard requested > 0 else { return 0 }
+        return min(max(64, requested), 512)
     }
 
     /// 模型目录内 safetensors 权重的总字节数（只统计 .safetensors 文件）。

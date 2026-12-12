@@ -11,7 +11,7 @@ import MLXLLM
 // mlx-swift-lm 内置表里只有 `minicpm`（MiniCPM v1/v2/v4 稠密），没有这个
 // MoE + gated attention 架构。实现严格对齐 transformers 的
 // `modeling_minicpm5_moe.py`（唯一权威参考）：
-//   - `q_proj` 输出 2×heads×head_dim，前一半是 query，后一半是 attention 输出门；
+//   - `q_proj` 输出 2×heads×head_dim，按 [q0, gate0, q1, gate1, ...] 交错排布；
 //   - router 先 sigmoid，再加 `e_score_correction_bias` 选专家；路由权重取**未修正**
 //     分数，按 `norm_topk_prob` 归一化后乘 `routed_scaling_factor`；
 //   - 1 个共享专家与路由专家输出直接相加（没有 shared_expert_gate）；
@@ -43,6 +43,9 @@ public struct MiniCPM5MoEConfiguration: Codable, Sendable {
     var normTopkProb: Bool
     var tieWordEmbeddings: Bool
     var attentionBias: Bool
+    var useGatedAttention: Bool
+    var nGroup: Int
+    var topkGroup: Int
 
     enum CodingKeys: String, CodingKey {
         case hiddenSize = "hidden_size"
@@ -64,6 +67,9 @@ public struct MiniCPM5MoEConfiguration: Codable, Sendable {
         case normTopkProb = "norm_topk_prob"
         case tieWordEmbeddings = "tie_word_embeddings"
         case attentionBias = "attention_bias"
+        case useGatedAttention = "use_gated_attention"
+        case nGroup = "n_group"
+        case topkGroup = "topk_group"
     }
 
     public init(from decoder: Decoder) throws {
@@ -88,6 +94,10 @@ public struct MiniCPM5MoEConfiguration: Codable, Sendable {
         normTopkProb = try c.decodeIfPresent(Bool.self, forKey: .normTopkProb) ?? true
         tieWordEmbeddings = try c.decodeIfPresent(Bool.self, forKey: .tieWordEmbeddings) ?? false
         attentionBias = try c.decodeIfPresent(Bool.self, forKey: .attentionBias) ?? false
+        useGatedAttention =
+            try c.decodeIfPresent(Bool.self, forKey: .useGatedAttention) ?? true
+        nGroup = try c.decodeIfPresent(Int.self, forKey: .nGroup) ?? 1
+        topkGroup = try c.decodeIfPresent(Int.self, forKey: .topkGroup) ?? 1
         headDim = try c.decodeIfPresent(Int.self, forKey: .headDim)
             ?? (hiddenSize / attentionHeads)
     }
@@ -118,71 +128,97 @@ final class MiniCPM5MoEMLP: Module, UnaryLayer {
 /// 属性名必须是 snake_case：MLX Swift 按属性名匹配 checkpoint 键，
 /// `mlp.gate.e_score_correction_bias` 才能落到这个缓冲上（与内置 DeepseekV3 一致）。
 final class MiniCPM5MoERouter: Module {
-    var weight: MLXArray
-    var e_score_correction_bias: MLXArray
+    @ParameterInfo(key: "weight") var weight: MLXArray
+    @ParameterInfo(key: "e_score_correction_bias") var e_score_correction_bias: MLXArray
 
+    private let config: MiniCPM5MoEConfiguration
     private let topK: Int
-    private let routedScalingFactor: Float
-    private let normTopkProb: Bool
-    private let numExperts: Int
 
     init(config: MiniCPM5MoEConfiguration) {
-        self.numExperts = max(config.routedExperts, 1)
-        self.topK = min(max(config.expertsPerToken, 1), numExperts)
-        self.routedScalingFactor = config.routedScalingFactor
-        self.normTopkProb = config.normTopkProb
-        self.weight = zeros([numExperts, config.hiddenSize], dtype: .float32)
-        self.e_score_correction_bias = zeros([numExperts], dtype: .float32)
+        self.config = config
+        self.topK = min(max(config.expertsPerToken, 1), max(config.routedExperts, 1))
+        _weight.wrappedValue = zeros(
+            [max(config.routedExperts, 1), config.hiddenSize], dtype: .float32)
+        _e_score_correction_bias.wrappedValue = zeros(
+            [max(config.routedExperts, 1)], dtype: .float32)
+        super.init()
     }
 
-    /// 返回 (专家下标 [B, L, k], 路由权重 [B, L, k])。
-    ///
-    /// 未实现 HF 的 `n_group` / `topk_group` 组受限路由：该权重未提供这两个
-    /// 字段，默认 1/1 即「不限制」，与这里的全局 top-k 完全等价。
+    /// 返回 (专家下标 [B, L, k], 归一化但未缩放的路由权重 [B, L, k])。
+    /// `routed_scaling_factor` 由 MoE block 在专家求和之后统一乘，和参考实现一致。
     func callAsFunction(_ x: MLXArray) -> (MLXArray, MLXArray) {
-        // 参考实现把 hidden 与 weight 都转 fp32 再算 logits：bf16 下 sigmoid 分数
-        // 与 correction bias 相加会塌缩成少数几个可取值，改变专家选择。
-        let logits = x.asType(.float32).matmul(weight.asType(.float32).T)
-        let scores = sigmoid(logits)
-        let scoresForChoice = scores + e_score_correction_bias.asType(.float32)
+        let batch = x.dim(0)
+        let length = x.dim(1)
+        let experts = max(config.routedExperts, 1)
 
-        let inds = argPartition(-scoresForChoice, kth: topK - 1, axis: -1)[.ellipsis, ..<topK]
-        var weights = takeAlong(scores, inds, axis: -1)
-        if topK > 1, normTopkProb {
+        // router logits 必须保持 float32：correction bias 的数值接近 200，
+        // bfloat16 无法分辨各专家之间很小的增量。
+        let logits = x.asType(.float32).matmul(weight.asType(.float32).T)
+        let scores = MLX.sigmoid(logits)
+        var ranking = scores + e_score_correction_bias.asType(.float32)
+
+        // HF 的 n_group / topk_group 组受限路由；1/1 时等价于全局 top-k。
+        if config.topkGroup < config.nGroup, config.nGroup > 0 {
+            let groups = config.nGroup
+            let perGroup = experts / groups
+            if perGroup > 0 {
+                let grouped = ranking.reshaped(batch, length, groups, perGroup)
+                let groupScores = MLX.top(grouped, k: 2, axis: -1).sum(axis: -1)
+                let kept = MLX.argPartition(
+                    -groupScores, kth: config.topkGroup - 1, axis: -1
+                )[.ellipsis, ..<config.topkGroup]
+                let mask = MLX.putAlong(
+                    MLXArray.zeros(groupScores.shape, dtype: .bool),
+                    MLX.stopGradient(kept),
+                    values: MLXArray(true),
+                    axis: -1
+                )
+                ranking = MLX.where(
+                    mask.expandedDimensions(axis: -1), grouped, MLXArray(-Float.infinity)
+                ).reshaped(batch, length, experts)
+            }
+        }
+
+        let indices = MLX.stopGradient(
+            MLX.argPartition(-ranking, kth: topK - 1, axis: -1)[.ellipsis, ..<topK])
+        var weights = MLX.takeAlong(scores, indices, axis: -1)
+        if topK > 1, config.normTopkProb {
             weights = weights / (weights.sum(axis: -1, keepDims: true) + 1e-20)
         }
-        weights = weights * routedScalingFactor
-        // 权重回到激活 dtype，专家求和保持原精度。
-        return (inds, weights.asType(x.dtype))
+        return (indices, weights)
     }
 }
 
 // MARK: - MoE 块
 
 final class MiniCPM5MoEBlock: Module, UnaryLayer {
+    @ModuleInfo(key: "gate") var gate: MiniCPM5MoERouter
     @ModuleInfo(key: "switch_mlp") var switchMLP: SwitchGLU
     @ModuleInfo(key: "shared_experts") var sharedExperts: MiniCPM5MoEMLP
-    var gate: MiniCPM5MoERouter
+    let routedScalingFactor: Float
 
     init(config: MiniCPM5MoEConfiguration) {
         let experts = max(config.routedExperts, 1)
+        _gate.wrappedValue = MiniCPM5MoERouter(config: config)
+        self.routedScalingFactor = config.routedScalingFactor
         _switchMLP.wrappedValue = SwitchGLU(
             inputDims: config.hiddenSize,
             hiddenDims: config.moeIntermediateSize,
             numExperts: experts
         )
-        gate = MiniCPM5MoERouter(config: config)
         _sharedExperts.wrappedValue = MiniCPM5MoEMLP(
             dimensions: config.hiddenSize,
             hiddenDimensions: config.moeIntermediateSize * max(config.sharedExperts, 1)
         )
+        super.init()
     }
 
     func callAsFunction(_ x: MLXArray) -> MLXArray {
         let (indices, weights) = gate(x)
-        var routed = switchMLP(x, indices)
-        routed = weightedExpertSum(routed, weights).asType(routed.dtype)
-        return routed + sharedExperts(x)
+        let routed = switchMLP(x, indices)
+        var y = weightedExpertSum(routed, weights)
+        y = (y * routedScalingFactor).asType(routed.dtype)
+        return y + sharedExperts(x)
     }
 }
 
@@ -193,6 +229,7 @@ final class MiniCPM5MoEAttention: Module {
     let kvHeads: Int
     let headDim: Int
     let scale: Float
+    let useGatedAttention: Bool
 
     /// 同时产出 query 与 attention 输出门（参考实现里叫 `q_gate_proj`，
     /// MLX 权重沿用 `q_proj` 命名）。
@@ -201,16 +238,18 @@ final class MiniCPM5MoEAttention: Module {
     @ModuleInfo(key: "v_proj") var vProj: Linear
     @ModuleInfo(key: "o_proj") var oProj: Linear
 
-    let rope: RoPELayer
+    let rope: RoPE
 
     init(_ config: MiniCPM5MoEConfiguration) {
         self.heads = config.attentionHeads
         self.kvHeads = config.kvHeads
         self.headDim = config.headDim
         self.scale = pow(Float(config.headDim), -0.5)
+        self.useGatedAttention = config.useGatedAttention
 
         _qGateProj.wrappedValue = Linear(
-            config.hiddenSize, config.attentionHeads * config.headDim * 2,
+            config.hiddenSize,
+            config.attentionHeads * config.headDim * (config.useGatedAttention ? 2 : 1),
             bias: config.attentionBias)
         _kProj.wrappedValue = Linear(
             config.hiddenSize, config.kvHeads * config.headDim, bias: config.attentionBias)
@@ -221,12 +260,9 @@ final class MiniCPM5MoEAttention: Module {
             bias: config.attentionBias)
 
         // rope_scaling 为 null，走默认 RoPE（整头维度旋转，rotate_half 语义）。
-        self.rope = initializeRope(
-            dims: config.headDim,
-            base: config.ropeTheta,
-            traditional: false,
-            scalingConfig: nil,
-            maxPositionEmbeddings: config.maxPositionEmbeddings)
+        self.rope = RoPE(
+            dimensions: config.headDim, traditional: false, base: config.ropeTheta)
+        super.init()
     }
 
     func callAsFunction(
@@ -235,25 +271,39 @@ final class MiniCPM5MoEAttention: Module {
         let B = x.dim(0)
         let L = x.dim(1)
 
-        let qg = qGateProj(x).reshaped(B, L, heads, 2 * headDim)
-        let split = qg.split(parts: 2, axis: -1)
-        let queries = split[0].transposed(0, 2, 1, 3)
-        let gate = split[1].reshaped(B, L, -1)
+        var queries: MLXArray
+        var gate: MLXArray?
+        if useGatedAttention {
+            // checkpoint 的 q_proj 按 [q0, gate0, q1, gate1, ...] 交错排布，
+            // 不是「前半 query、后半 gate」。参考实现按此切片，输出才正确。
+            let queryGate = qGateProj(x).reshaped(B, L, heads, 2 * headDim)
+            queries = queryGate[.ellipsis, 0..<headDim]
+            gate = queryGate[.ellipsis, headDim..<(2 * headDim)]
+        } else {
+            queries = qGateProj(x).reshaped(B, L, heads, headDim)
+        }
 
         let keys = kProj(x).reshaped(B, L, kvHeads, headDim).transposed(0, 2, 1, 3)
         let values = vProj(x).reshaped(B, L, kvHeads, headDim).transposed(0, 2, 1, 3)
 
         let offset = cache?.ropeOffset
-        let q = applyRotaryPosition(rope, to: queries, offset: offset)
+        // q/k 必须先从 [B,L,heads,head_dim] 转成 [B,heads,L,head_dim]：
+        // attentionWithCacheUpdate 按这个布局返回，随后 transpose 回来才能和
+        // gate 的 [B,L,heads,head_dim] 相乘。head 数 == L 时旧代码碰巧能过。
+        let q = applyRotaryPosition(
+            rope, to: queries.transposed(0, 2, 1, 3), offset: offset)
         let k = applyRotaryPosition(rope, to: keys, offset: offset)
 
         let out = attentionWithCacheUpdate(
             queries: q, keys: k, values: values,
             cache: cache, scale: scale, mask: mask)
 
-        let merged = out.transposed(0, 2, 1, 3).reshaped(B, L, -1)
-        // 门控：attn 输出乘 sigmoid(gate)，再做 o_proj。
-        return oProj(merged * sigmoid(gate))
+        var output = out.transposed(0, 2, 1, 3)
+        if let gate {
+            output = output * sigmoid(gate)
+        }
+        let merged = output.reshaped(B, L, -1)
+        return oProj(merged)
     }
 }
 
@@ -344,6 +394,56 @@ public class MiniCPM5MoEModel: Module, LLMModel, KVCacheDimensionProvider {
             return lmHead(hidden)
         }
         return model.embedTokens.asLinear(hidden)
+    }
+
+    /// checkpoint 把量化 scales/biases 存成 float32。若不转换，4bit matmul
+    /// 与后续 decode 链会跟随 float32，内存和耗时都会显著变差；官方 MLX
+    /// loader 同样把它们转成 bfloat16。`e_score_correction_bias` 必须保留
+    /// float32，否则接近 200 的 bias 上微小差异会被抹平，改变专家选择。
+    public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
+        var sanitized: [String: MLXArray] = [:]
+        sanitized.reserveCapacity(weights.count)
+        for (key, value) in weights {
+            if key.contains("e_score_correction_bias") {
+                sanitized[key] = value
+            } else if value.dtype == .float32 {
+                sanitized[key] = value.asType(.bfloat16)
+            } else {
+                sanitized[key] = value
+            }
+        }
+        return sanitized
+    }
+
+    /// 模型级 prefill：只跑 transformer 主体，跳过 130k 词表的 lm_head；
+    /// 1024-token 分块压低 MoE gather 峰值内存，同时避免 128 分块带来的
+    /// chunk 数量过多、prefill 过慢。上限由 `maximumStepSize` 卡住，
+    /// 即使 GenerateParameters 给了 2048 stepSize 也不会变成单个大块。
+    public func prepare(
+        _ input: LMInput, cache: [KVCache], state _: LMOutput.State? = nil,
+        prefill: PrefillParameters = .init()
+    ) throws -> PrepareResult {
+        let text = input.text
+        guard text.tokens.size > 0 else { return .tokens(text) }
+        let chunkLimit = MLXLLMService.miniCPM5PrefillChunkLimit
+        let processed = try prefill.forEachChunk(
+            total: text.tokens.size,
+            defaultStepSize: chunkLimit,
+            maximumStepSize: chunkLimit
+        ) { range in
+            _ = model(text[.newAxis, range].tokens, cache: cache)
+            asyncEval(cache)
+        }
+        return .tokens(text[processed...])
+    }
+
+    /// 分段预热专用：只跑 transformer 主体、跳过 lm_head。
+    ///
+    /// prefill chunk 的 logits 从不被使用；大词表投影会给每个 chunk 增加
+    /// 一次无用的 `[tokens, vocab]` 分配，在 16GB 机器上正是 GPU Timeout
+    /// 的内存压力来源。缓存更新与位置编码仍需走同一套前向。
+    public func prefillHidden(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
+        model(inputs, cache: cache)
     }
 
     public func newCache(parameters: GenerateParameters?) throws -> [KVCache] {

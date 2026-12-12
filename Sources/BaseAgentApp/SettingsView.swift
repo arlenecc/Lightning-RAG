@@ -114,7 +114,6 @@ struct SettingsView: View {
     /// 知识库只读查询超时（0 = 关闭）。
     @State private var queryTimeoutSeconds = 5.0
     @State private var semanticChunking = true
-    @State private var autoIngest = false
     /// 同步并发、Vision OCR 并发与 MLX 内存上限。
     @State private var ingestConcurrency = 10
     @State private var visionConcurrency = 4
@@ -945,8 +944,6 @@ struct SettingsView: View {
                         ViewThatFits(in: .horizontal) {
                             HStack(spacing: 14) {
                                 syncSettingsLabel
-                                Toggle(L("启动时自动同步"), isOn: $autoIngest)
-                                    .help(L("启动后自动执行一次知识增量同步"))
                                 syncResourceControls()
                                     .font(.caption)
                                 Spacer(minLength: 8)
@@ -954,8 +951,6 @@ struct SettingsView: View {
                             VStack(alignment: .leading, spacing: 6) {
                                 HStack(spacing: 14) {
                                     syncSettingsLabel
-                                    Toggle(L("启动时自动同步"), isOn: $autoIngest)
-                                        .help(L("启动后自动执行一次知识增量同步"))
                                     Spacer(minLength: 8)
                                 }
                                 syncResourceControls()
@@ -1895,7 +1890,6 @@ struct SettingsView: View {
         rerankThreshold = config.ragRerankThreshold
         queryTimeoutSeconds = config.ragQueryTimeoutSeconds
         semanticChunking = config.ragSemanticChunking
-        autoIngest = config.ragAutoIngest
         ingestConcurrency = config.ragIngestConcurrency
         visionConcurrency = config.ragVisionConcurrency
         ragMCPScope = config.ragMCPListenLan
@@ -2303,7 +2297,6 @@ struct SettingsView: View {
         config.ragRerankThreshold = min(max(0, rerankThreshold), 1)
         config.ragQueryTimeoutSeconds = min(max(0, queryTimeoutSeconds), 300)
         config.ragSemanticChunking = semanticChunking
-        config.ragAutoIngest = autoIngest
         config.ragIngestConcurrency = min(max(1, ingestConcurrency), 10)
         config.ragVisionConcurrency = min(max(1, visionConcurrency), 8)
         config.ragVectorElementType = effectiveElementType

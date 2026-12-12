@@ -49,6 +49,15 @@ public final class LlamaCppLLMService: LLMService, PreloadableLLMService,
     private var loadFailure: Error?
     private var cachedTokens: [llama_token] = []
     private var cachedToolsKey: String?
+    /// 工具轮/长 assistant 轮的“消息边界续写”凭据。
+    /// cachedTokens 在生成收尾时是 prompt + 本轮生成 token（KV 同样停在这里），
+    /// 其中 assistant 原始输出与下一轮重新渲染的消息不会逐 token 相同，
+    /// 所以不能靠 token 公共前缀/stale 长度判断是否可复用。
+    /// 这里记录上一轮 prompt 的消息前缀签名 + 工具签名；下一轮只要该前缀
+    /// 未变、新增消息都是 user/tool，就按消息边界追加增量，避免整段 prefill。
+    private var cachedPromptSignature: String?
+    private var cachedAssistantToolSignature: String?
+    private var cachedEndsAtAssistant = false
     /// 上次成功预热的前缀签名。GGUF 无法像 MLX 那样复制 KV 快照，折叠后
     /// 必须重新 prefill 前缀；但缓存仍完好时的重复 warmup（配置切换/重复
     /// 调用）不该再算一遍整段 7k token。
@@ -165,8 +174,7 @@ public final class LlamaCppLLMService: LLMService, PreloadableLLMService,
         lock.lock()
         loaded = nil
         loadFailure = nil
-        cachedTokens = []
-        cachedToolsKey = nil
+        resetKVAccountingLocked()
         warmupSystemPrompt = nil
         warmupToolsKey = nil
         warmupTokens = []
@@ -182,8 +190,7 @@ public final class LlamaCppLLMService: LLMService, PreloadableLLMService,
     public func invalidateKVCache() {
         lock.lock()
         defer { lock.unlock() }
-        cachedTokens = []
-        cachedToolsKey = nil
+        resetKVAccountingLocked()
         if let loaded, let memory = loaded.memory {
             llama_memory_clear(memory, true)
         }
@@ -240,14 +247,16 @@ public final class LlamaCppLLMService: LLMService, PreloadableLLMService,
                 if Self.restoreSequenceState(snapshot, context: loaded.context) {
                     cachedTokens = mainPrefixTokens
                     cachedToolsKey = toolsKey
+                    cachedPromptSignature = nil
+                    cachedAssistantToolSignature = nil
+                    cachedEndsAtAssistant = false
                     restored = true
                     warmupProgressHandler?("模型预热中… 复用已有前缀快照（跳过全量 prefill）")
                     AgentLog.info("[gguf-warmup] 恢复主对话前缀快照 tokens=\(mainPrefixTokens.count) "
                         + "（跳过全量 prefill）")
                 } else {
                     mainPrefixStateData = nil
-                    cachedTokens = []
-                    cachedToolsKey = nil
+                    resetKVAccountingLocked()
                     AgentLog.warning("[gguf-warmup] 前缀快照恢复失败，回退全量预热")
                 }
             }
@@ -310,8 +319,7 @@ public final class LlamaCppLLMService: LLMService, PreloadableLLMService,
                 + "（跳过全量 prefill）")
             return
         }
-        cachedTokens = []
-        cachedToolsKey = nil
+        resetKVAccountingLocked()
 
         // 部分模板要求至少有一条 user 消息；多渲染一条占位 user，
         // system+tools 前缀仍然可复用，正式请求会裁掉占位尾巴。
@@ -353,6 +361,9 @@ public final class LlamaCppLLMService: LLMService, PreloadableLLMService,
                                    chunkSize: loaded.batchSize)
         cachedTokens = tokens
         cachedToolsKey = toolsKey
+        cachedPromptSignature = nil
+        cachedAssistantToolSignature = nil
+        cachedEndsAtAssistant = false
         warmupSystemPrompt = systemPrompt
         warmupToolsKey = toolsKey
         warmupTokens = tokens
@@ -474,6 +485,9 @@ public final class LlamaCppLLMService: LLMService, PreloadableLLMService,
                         if Self.restoreSequenceState(snapshot, context: loaded.context) {
                             cachedTokens = warmupTokens
                             cachedToolsKey = toolsKey
+                            cachedPromptSignature = nil
+                            cachedAssistantToolSignature = nil
+                            cachedEndsAtAssistant = false
                             restoredPrefix = true
                             AgentLog.info("[gguf-kv] 恢复前缀快照 tokens=\(warmupTokens.count) "
                                 + "只 prefill \(tokens.count - warmupTokens.count)")
@@ -502,12 +516,14 @@ public final class LlamaCppLLMService: LLMService, PreloadableLLMService,
                 if Self.restoreSequenceState(snapshot, context: loaded.context) {
                     cachedTokens = mainPrefixTokens
                     cachedToolsKey = toolsKey
+                    cachedPromptSignature = nil
+                    cachedAssistantToolSignature = nil
+                    cachedEndsAtAssistant = false
                     AgentLog.info("[gguf-kv] 主对话恢复前缀快照 tokens=\(mainPrefixTokens.count) "
                         + "只 prefill \(tokens.count - mainPrefixTokens.count)")
                 } else {
                     // 恢复失败：清账目，让既有 rebuild 路径整段重建（不破坏正确性）。
-                    cachedTokens = []
-                    cachedToolsKey = nil
+                    resetKVAccountingLocked()
                     mainPrefixStateData = nil
                     AgentLog.warning("[gguf-kv] 主对话快照恢复失败，回退整段重建")
                 }
@@ -516,53 +532,72 @@ public final class LlamaCppLLMService: LLMService, PreloadableLLMService,
                 // 关闭复用或一次性请求：丢弃上一轮缓存并整段重建，
                 // 避免把其它分片/会话的 KV 当作当前 prompt 的前缀。
                 llama_memory_clear(loaded.memory, true)
-                cachedTokens = []
-                cachedToolsKey = nil
+                resetKVAccountingLocked()
             }
             let toolsMatch = (reuseAllowed || restoredPrefix) && cachedToolsKey == toolsKey
+            // 生成前缓存中实际存在的完整 token 序列；增量路径基于它续写。
+            let prefixTokens = cachedTokens
             var common = toolsMatch
-                ? LlamaCppContext.commonPrefix(cachedTokens, tokens) : 0
+                ? LlamaCppContext.commonPrefix(prefixTokens, tokens) : 0
             if common == tokens.count {
                 common = max(0, tokens.count - 1)
             }
             // 形态标注（对齐 [mlx-kv]）：
             // append = 缓存是严格前缀（形态①）；trim = 裁到公共前缀
             // （形态②新 prompt 更短 / ③中途分叉）；rebuild = 全量重建。
-            let mode: String
+            var mode: String
             if common == 0 {
                 mode = "rebuild"
-            } else if common >= cachedTokens.count {
+            } else if common >= prefixTokens.count {
                 mode = "append"
             } else {
                 mode = "trim"
             }
-            AgentLog.info("[gguf-kv] mode=\(mode) common=\(common) "
-                + "cached=\(cachedTokens.count) prompt=\(tokens.count) "
-                + "tools_match=\(toolsMatch)")
-            // 生成前缓存中实际存在的完整 token 序列；增量路径基于它续写。
-            let prefixTokens = cachedTokens
+
             var deltaTokens: [llama_token]? = nil
-            if mode == "trim" {
-                var trimmed = false
-                if seqRmSupported, let memory = loaded.memory {
-                    let removed = llama_memory_seq_rm(memory, 0, llama_pos(common), -1)
-                    trimmed = removed
-                    if !removed {
-                        // 混合 SSM 等结构不支持按位置裁剪 KV；记住能力，
-                        // 后续不再白试，改走消息级增量。
-                        AgentLog.warning("[gguf-kv] seq_rm(\(common)) 失败，"
-                            + "改用消息级增量 append")
-                        seqRmSupported = false
+            var messageBoundaryAppend = false
+            // 工具结果轮/长 assistant 轮：assistant 原始生成 token 与下一轮
+            // 重新渲染出的 assistant 必然不同，token-level commonPrefix 只能
+            // 回到 system 段，stale 会很大。只要上一轮 prompt 的消息前缀和
+            // 工具清单没变、新增消息都是 user/tool，就按消息边界安全续写。
+            if reuseAllowed, toolsMatch,
+               let delta = assistantContinuationDeltaTokens(
+                   messages: messages, loaded: loaded, tools: tools, toolsKey: toolsKey) {
+                deltaTokens = delta
+                messageBoundaryAppend = true
+                common = prefixTokens.count
+                mode = "append"
+                AgentLog.info("[gguf-kv] mode=append common=\(common) "
+                    + "cached=\(prefixTokens.count) prompt=\(tokens.count) "
+                    + "tools_match=true message-boundary=1")
+                AgentLog.info("[gguf-kv] message-boundary append cached=\(common) "
+                    + "delta=\(delta.count)（工具轮免整段重建）")
+            } else {
+                AgentLog.info("[gguf-kv] mode=\(mode) common=\(common) "
+                    + "cached=\(prefixTokens.count) prompt=\(tokens.count) "
+                    + "tools_match=\(toolsMatch)")
+                if mode == "trim" {
+                    var trimmed = false
+                    if seqRmSupported, let memory = loaded.memory {
+                        let removed = llama_memory_seq_rm(memory, 0, llama_pos(common), -1)
+                        trimmed = removed
+                        if !removed {
+                            // 混合 SSM 等结构不支持按位置裁剪 KV；记住能力，
+                            // 后续不再白试，改走消息级增量。
+                            AgentLog.warning("[gguf-kv] seq_rm(\(common)) 失败，"
+                                + "改用消息级增量 append")
+                            seqRmSupported = false
+                        }
                     }
-                }
-                if !trimmed {
-                    let stale = prefixTokens.count - common
-                    if let delta = makeDeltaTokens(
-                        messages: messages, loaded: loaded, tools: tools, stale: stale) {
-                        deltaTokens = delta
-                    } else {
-                        common = 0
-                        AgentLog.warning("[gguf-kv] 增量不可用，回退整段重建")
+                    if !trimmed {
+                        let stale = prefixTokens.count - common
+                        if let delta = makeDeltaTokens(
+                            messages: messages, loaded: loaded, tools: tools, stale: stale) {
+                            deltaTokens = delta
+                        } else {
+                            common = 0
+                            AgentLog.warning("[gguf-kv] 增量不可用，回退整段重建")
+                        }
                     }
                 }
             }
@@ -570,8 +605,10 @@ public final class LlamaCppLLMService: LLMService, PreloadableLLMService,
                 // 不清内存：上一轮 assistant 的原始输出仍在缓存里，
                 // 直接把新消息增量接在后面，等于形态① append。
                 common = prefixTokens.count
-                AgentLog.info("[gguf-kv] delta-append cached=\(common) "
-                    + "delta=\(delta.count)（免整段重建）")
+                if !messageBoundaryAppend {
+                    AgentLog.info("[gguf-kv] delta-append cached=\(common) "
+                        + "delta=\(delta.count)（免整段重建）")
+                }
             } else if common == 0 {
                 llama_memory_clear(loaded.memory, true)
             }
@@ -590,8 +627,7 @@ public final class LlamaCppLLMService: LLMService, PreloadableLLMService,
                 if let memory = loaded.memory {
                     llama_memory_clear(memory, true)
                 }
-                cachedTokens = []
-                cachedToolsKey = nil
+                resetKVAccountingLocked()
                 throw error
             }
             let prefillMilliseconds = Int(Date().timeIntervalSince(prefillStart) * 1_000)
@@ -634,8 +670,7 @@ public final class LlamaCppLLMService: LLMService, PreloadableLLMService,
                 if let memory = loaded.memory {
                     llama_memory_clear(memory, true)
                 }
-                cachedTokens = []
-                cachedToolsKey = nil
+                resetKVAccountingLocked()
                 throw error
             }
 
@@ -656,11 +691,16 @@ public final class LlamaCppLLMService: LLMService, PreloadableLLMService,
             if !isolated {
                 cachedTokens = effectiveTokens + generated
                 cachedToolsKey = toolsKey
+                // 生成后 KV 停在本轮 assistant 末尾；记录本轮 prompt 的
+                // 消息签名，下一轮工具结果即可走消息边界续写，不再被 stale 卡住。
+                cachedPromptSignature = Self.promptSignature(
+                    messages, toolsKey: toolsKey, enableThinking: enableThinking)
+                cachedAssistantToolSignature = Self.toolCallSignature(toolCalls)
+                cachedEndsAtAssistant = true
             } else {
                 // 本轮生成了切片正文与输出，内存已偏离前缀快照；
                 // 账目标记为未知，下次隔离请求从快照恢复。
-                cachedTokens = []
-                cachedToolsKey = nil
+                resetKVAccountingLocked()
             }
             continuation.yield(LLMStreamEvent(
                 kind: .done,
@@ -668,6 +708,50 @@ public final class LlamaCppLLMService: LLMService, PreloadableLLMService,
                 usage: usage,
                 rawContent: rawContent))
         }
+    }
+
+    /// 消息边界续写：校验上一轮 prompt 的消息前缀未被改写，且新消息都是
+    /// user/tool，然后按 chat template 生成这些新消息自身的 token 增量。
+    /// 这样缓存可以停在上一个 assistant 的原始生成 token 上不动，
+    /// 与 stale（生成长度）彻底解耦。
+    private func assistantContinuationDeltaTokens(
+        messages: [ChatMessage], loaded: Loaded,
+        tools: [JSONValue], toolsKey: String
+    ) -> [llama_token]? {
+        guard cachedEndsAtAssistant,
+              let signature = cachedPromptSignature,
+              let lastAssistant = messages.lastIndex(where: { $0.role == .assistant })
+        else { return nil }
+
+        // 上一轮 prompt 就是「本轮最后一个 assistant 之前」的全部消息。
+        let prefix = Array(messages[..<lastAssistant])
+        guard signature == Self.promptSignature(
+            prefix, toolsKey: toolsKey, enableThinking: enableThinking) else {
+            AgentLog.info("[gguf-kv] message-boundary reject: prompt-prefix-changed")
+            return nil
+        }
+        let delta = Array(messages[(lastAssistant + 1)...])
+        guard !delta.isEmpty else {
+            AgentLog.info("[gguf-kv] message-boundary reject: no-new-messages")
+            return nil
+        }
+        guard delta.allSatisfy({ $0.role == .user || $0.role == .tool }) else {
+            AgentLog.info("[gguf-kv] message-boundary reject: roles="
+                + delta.map(\.role.rawValue).joined(separator: ","))
+            return nil
+        }
+        if let expected = cachedAssistantToolSignature, !expected.isEmpty {
+            // 生成过工具调用时，工具 ID/名字/参数必须逐字段一致；
+            // 上一轮纯文本回复（expected 为空）不再强制比对注入的调用，
+            // 否则内核补发工具结果会被误判为历史改写。
+            let actual = Self.toolCallSignature(messages[lastAssistant].toolCalls ?? [])
+            guard actual == expected else {
+                AgentLog.info("[gguf-kv] message-boundary reject: tool-call-changed")
+                return nil
+            }
+        }
+        // stale 不传：此路径已通过消息前缀签名校验，生成长度不该限制复用。
+        return makeDeltaTokens(messages: messages, loaded: loaded, tools: tools, stale: nil)
     }
 
     /// 混合 SSM / recurrent memory 无法按位置裁剪 KV（`llama_memory_seq_rm`
@@ -681,14 +765,14 @@ public final class LlamaCppLLMService: LLMService, PreloadableLLMService,
     /// 的部分正是「消息尾 + 新消息 + generation prompt」。任何一步不匹配
     /// 都返回 nil，调用方回退到 seq_rm / 全量重建，不会破坏正确性。
     private func makeDeltaTokens(messages: [ChatMessage], loaded: Loaded,
-                                 tools: [JSONValue], stale: Int) -> [llama_token]? {
+                                 tools: [JSONValue], stale: Int?) -> [llama_token]? {
         func reject(_ why: String, quiet: Bool = false) -> [llama_token]? {
             if !quiet { AgentLog.info("[gguf-kv] delta-reject \(why)") }
             return nil
         }
-        // stale 是缓存里需要丢弃的尾部长度，应只是上一轮生成的几十~几百
-        // token；大跨度改写说明历史被折叠/回滚，增量不可信。
-        guard stale > 0, stale <= 1_024 else { return reject("stale=\(stale)") }
+        // 未经过消息前缀签名校验的兜底路径仍保留保守阈值；
+        // assistantContinuationDeltaTokens 传 nil，长工具回复不受此限制。
+        if let stale, stale > 1_024 { return reject("stale=\(stale)") }
         guard messages.first?.role == .system else { return reject("no-system") }
         // 首轮还没有 assistant，本来就该走 rebuild，不必刷日志。
         guard let lastAssistant = messages.lastIndex(where: { $0.role == .assistant })
@@ -1019,6 +1103,41 @@ public final class LlamaCppLLMService: LLMService, PreloadableLLMService,
             if let vision { mtmd_free(vision) }
             llama_free(context)
         }
+    }
+
+    /// 消息边界续写凭据：只包含「上一轮 prompt 的消息」+ tools + thinking。
+    /// 下一轮工具结果里这些消息必须逐字段相同；assistant 由服务端生成，
+    /// 不参与签名（其 KV 已在缓存里）。
+    private static func promptSignature(
+        _ messages: [ChatMessage], toolsKey: String, enableThinking: Bool
+    ) -> String {
+        var fields = [enableThinking ? "think" : "nothink", toolsKey]
+        for message in messages {
+            let calls = (message.toolCalls ?? []).map {
+                "\($0.id)\u{1}\($0.name)\u{1}\(JSONValue.object($0.arguments).jsonString())"
+            }.joined(separator: "\u{2}")
+            fields.append([
+                message.role.rawValue, message.name ?? "", message.toolCallID ?? "",
+                message.content, calls,
+            ].joined(separator: "\u{1}"))
+        }
+        return fields.joined(separator: "\u{3}")
+    }
+
+    private static func toolCallSignature(_ calls: [ToolCall]) -> String {
+        calls.map {
+            "\($0.id)\u{1}\($0.name)\u{1}\(JSONValue.object($0.arguments).jsonString())"
+        }.joined(separator: "\u{2}")
+    }
+
+    /// 统一的 KV 账目重置：所有清 cachedTokens 的路径都必须同时清掉
+    /// 消息边界凭据，否则下一轮可能把“已失效”的缓存当成可续写前缀。
+    private func resetKVAccountingLocked() {
+        cachedTokens = []
+        cachedToolsKey = nil
+        cachedPromptSignature = nil
+        cachedAssistantToolSignature = nil
+        cachedEndsAtAssistant = false
     }
 
     /// toolsKey 用于 KV 前缀签名：必须与工具内容逐字节一致，

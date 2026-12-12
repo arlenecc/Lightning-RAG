@@ -719,7 +719,8 @@ public final class LocalModelFactory: @unchecked Sendable {
                     contextWindow: config.effectiveAuxContextTokens,
                     promptBatchSize: config.auxPromptBatchSize,
                     kvReuse: config.auxKvReuse,
-                    kvInt8: config.effectiveAuxKVInt8
+                    kvInt8: config.effectiveAuxKVInt8,
+                    auxiliary: true
                 )
             } catch {
                 AgentLog.warning("本地辅助 LLM 不可用：\(error.localizedDescription)")

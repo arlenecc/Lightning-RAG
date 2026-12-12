@@ -195,7 +195,7 @@ public struct AgentConfig: Sendable {
     public var maxHistory: Int = 50
     public var maxContextTokens: Int = 32768
     /// prompt prefill 每次前向的 token 上限（0 = 使用 MLX 默认值）。
-    public var promptBatchSize: Int = 1024
+    public var promptBatchSize: Int = 4_096
     /// MLX 空闲 buffer cache 上限（MB）。只限制可复用 buffer，不含模型权重与 KV；
     /// 运行时夹在 256...2048，默认 1024：实测 1GB 让 decode 快 5–8%，
     /// 且仍未超过 embedding 的复用工作集。
@@ -430,8 +430,9 @@ public struct AgentConfig: Sendable {
     /// 章节/全书摘要生成方式：默认核心句压缩，
     /// `aux_model` 时回退到辅助模型摘要。
     public var bookSummaryMode: TextDigestMode = .coreSentences
-    /// 启动时自动同步知识库。默认关闭：首次全量同步会长时间占用
-    /// embedding 模型与磁盘 IO，容易与对话争抢资源；需要时手动触发。
+    /// 兼容旧配置：启动自动同步已移除（全量同步会卸载模型并逐分区 ingest，
+    /// 造成启动后卡顿）。需要同步时用工具栏「同步所有知识库」手动触发。
+    /// 该字段仍参与读写，但不再有任何启动副作用。
     public var ragAutoIngest: Bool = false
     public var ragPDFEngine: PDFEngine = .vision
     /// 扫描版 EPUB 的 OCR 后端：vision（Apple Vision）/ ovis（OvisOCR3）。
@@ -741,7 +742,7 @@ public struct AgentConfig: Sendable {
     public var auxMaxTokens: Int = 32768
     /// 辅助调用默认 8k 上下文：缩短 prefill、降低 KV 内存，加快响应。
     public var auxMaxContextTokens: Int = 8_192
-    public var auxPromptBatchSize: Int = 512
+    public var auxPromptBatchSize: Int = 2_048
     public var auxTopP: Double = 0.95
     public var auxMinP: Double = 0.05
     public var auxTopK: Int = 20
@@ -1274,6 +1275,11 @@ public struct AgentConfig: Sendable {
         }
         // 保持 colbertReaderEnabled 与 ragMode 一致（供旧代码路径兼容）。
         colbertReaderEnabled = (ragMode == "colbert")
+        // prefill 目标步长默认值上调：只迁移恰好等于旧默认值的配置；
+        // 其它数值（包括用户显式设置的非旧默认值）保持不动。
+        // 实际 chunk 由后端另行夹紧。
+        if promptBatchSize == 1_024 { promptBatchSize = 4_096 }
+        if auxPromptBatchSize == 512 { auxPromptBatchSize = 2_048 }
         // 决策判定字段收口到合法档位。
         if !["mlx-lm", "mlx-vlm", "gguf"].contains(decisionModelBackend) {
             decisionModelBackend = "mlx-vlm"

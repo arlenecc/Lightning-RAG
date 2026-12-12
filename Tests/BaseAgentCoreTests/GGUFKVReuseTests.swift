@@ -177,6 +177,60 @@ final class GGUFKVReuseTests: XCTestCase {
         }
     }
 
+    /// 工具调用长回复/工具结果轮：assistant 原始生成 token 与下一轮重新渲染
+    /// 的 assistant 不同，token-level commonPrefix 只能回到 system 段。
+    /// 新路径应按消息边界续写，不能因 stale 很大而整段 prefill。
+    func testToolResultRoundsReuseKVCache() async throws {
+        let modelURL = try modelURL()
+        let service = LlamaCppLLMService(
+            modelPath: modelURL.path,
+            contextWindow: 8_192, maxTokens: 24,
+            topP: 1, minP: 0, topK: 0, repetitionPenalty: 1,
+            enableThinking: false, gpuLayers: 99)
+        defer { service.close() }
+
+        let collector = LogBox()
+        let system = ChatMessage(role: .system, content: "你是测试助手，回答必须极简。")
+        let user = ChatMessage(role: .user, content: "直接回答：北京是中国的首都吗？")
+        let tools = [Self.echoTool]
+        func logged(_ messages: [ChatMessage]) async throws -> [ToolCall] {
+            try await AgentLog.withTaskSink({ collector.append($0) }) {
+                let (_, calls) = try await collect(service, messages: messages, tools: tools)
+                return calls
+            }
+        }
+
+        let firstCalls = try await logged([system, user])
+        let call1 = firstCalls.isEmpty
+            ? ToolCall(id: "c1", name: "echo",
+                       arguments: ["text": .string("alpha")],
+                       rawArguments: #"{"text":"alpha"}"#)
+            : firstCalls[0]
+        let tool1 = ChatMessage(role: .tool,
+                                content: String(repeating: "长工具结果，", count: 120),
+                                name: call1.name, toolCallID: call1.id)
+        let assistant1 = ChatMessage(role: .assistant, content: "", toolCalls: [call1])
+
+        let secondCalls = try await logged([system, user, assistant1, tool1])
+        let call2 = secondCalls.isEmpty
+            ? ToolCall(id: "c2", name: "echo",
+                       arguments: ["text": .string("beta")],
+                       rawArguments: #"{"text":"beta"}"#)
+            : secondCalls[0]
+        let tool2 = ChatMessage(role: .tool,
+                                content: String(repeating: "第二份长工具结果，", count: 120),
+                                name: call2.name, toolCallID: call2.id)
+        let assistant2 = ChatMessage(role: .assistant, content: "", toolCalls: [call2])
+        _ = try await logged([system, user, assistant1, tool1, assistant2, tool2])
+
+        let boundary = collector.lines.filter { $0.contains("message-boundary append") }
+        XCTAssertEqual(boundary.count, 2,
+                       "两轮工具结果都应走消息边界续写：\(collector.lines)")
+        let rebuilds = collector.lines.filter { $0.contains("[gguf-kv] mode=rebuild") }
+        XCTAssertEqual(rebuilds.count, 1,
+                       "除首轮外不应整段重建：\(collector.lines)")
+    }
+
     /// 隔离请求（知识图谱抽取）：system 前缀整轮相同，首次预热抓快照，
     /// 之后每次恢复快照，只 prefill 切片正文。
     func testIsolatedRequestsReuseWarmPrefix() async throws {
@@ -218,6 +272,39 @@ final class GGUFKVReuseTests: XCTestCase {
         let warmups = collector.lines.filter { $0.contains("[gguf-warmup] prefill") }
         XCTAssertEqual(warmups.count, 1,
                        "同一 system 前缀只应预热一次：\(collector.lines)")
+    }
+
+    private static var echoTool: JSONValue {
+        .object([
+            "type": .string("function"),
+            "function": .object([
+                "name": .string("echo"),
+                "description": .string("Echo the provided text."),
+                "parameters": .object([
+                    "type": .string("object"),
+                    "properties": .object([
+                        "text": .object(["type": .string("string")]),
+                    ]),
+                    "required": .array([.string("text")]),
+                ]),
+            ]),
+        ])
+    }
+
+    private func collect(_ service: LlamaCppLLMService,
+                         messages: [ChatMessage],
+                         tools: [JSONValue]) async throws -> (String, [ToolCall]) {
+        var output = ""
+        var calls: [ToolCall] = []
+        for try await event in service.chatStream(messages: messages, tools: tools,
+                                                  temperature: 0.1) {
+            if event.kind == .content { output += event.content }
+            if event.kind == .done {
+                calls = event.toolCalls
+                break
+            }
+        }
+        return (output, calls)
     }
 
     private final class LogBox: @unchecked Sendable {
