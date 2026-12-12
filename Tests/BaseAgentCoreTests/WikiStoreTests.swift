@@ -1604,7 +1604,9 @@ final class WikiGapResolverTests: XCTestCase {
 
     /// 相关词条注入必须词面真相关：单一来源文档下，与本批切片无关的
     /// 已有页不下发原文（防小模型照抄注入内容复写）。
-    func testRelatedInjectionRequiresTermOverlap() {
+    /// 清单排序按词面相关度：真相关词条排最前（命名一致性与去重最相关），
+    /// 无关词条靠后；任何词条都不注入整页正文。
+    func testRelatedListingOrderRequiresTermOverlap() {
         let batch = [KnowledgeGraphStore.ChunkListItem(
             id: "c1", text: "约翰·斯诺在布罗德街绘制霍乱死亡病例地图，确定水泵是源头。",
             source: "book.md", heading: "")]
@@ -1616,9 +1618,12 @@ final class WikiGapResolverTests: XCTestCase {
         ]
         let messages = WikiBuilder.extractionMessages(batch: batch, existing: existing)
         let user = messages.last?.content ?? ""
-        XCTAssertTrue(user.contains("约翰·斯诺与霍乱"), "词面相关的词条应下发原文")
-        XCTAssertFalse(user.contains("加尔各答贫民窟地址系统"),
-                       "无关词条不应注入原文（单一来源防复写）")
+        let snowLine = user.range(of: "- snow — ")!
+        let kalcuttaLine = user.range(of: "- kalcutta — ")!
+        XCTAssertLessThan(snowLine.lowerBound, kalcuttaLine.lowerBound,
+                          "词面相关的词条排在清单最前（追加目标）")
+        XCTAssertFalse(user.contains("流行病学调查的实质正文"),
+                       "任何词条都不注入整页正文")
     }
 }
 
@@ -1659,6 +1664,7 @@ final class WikiResumeTests: XCTestCase {
         let firstStats = await builder.build(
             sourceChunks: chunks,
             resumeFingerprint: "fp-1",
+            roundsPerBatch: 1,
             shouldCancel: { checks += 1; return checks >= 3 },
             log: nil)
         XCTAssertEqual(firstStats.batches, 2)
@@ -1669,6 +1675,7 @@ final class WikiResumeTests: XCTestCase {
         // 续跑：同指纹 → 跳过前 2 批，只补跑第 3 批（LLM 累计 3 次调用）。
         let resumeStats = await builder.build(sourceChunks: chunks,
                                               resumeFingerprint: "fp-1",
+                                              roundsPerBatch: 1,
                                               log: nil)
         XCTAssertEqual(calls, 3, "续跑只应补跑未完成的批次（第 3 批）")
         XCTAssertEqual(resumeStats.batches, 1)
@@ -1699,6 +1706,7 @@ final class WikiResumeTests: XCTestCase {
         ]
         let stats = await builder.build(sourceChunks: chunks,
                                         resumeFingerprint: "fp-new",
+                                        roundsPerBatch: 1,
                                         log: nil)
         XCTAssertEqual(stats.batches, 3, "指纹不一致应全量重跑")
         XCTAssertEqual(calls, 3)
@@ -1903,7 +1911,7 @@ final class WikiQualityGuardTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(output.count, WikiBuilder.maxOutputChars,
                                     "测试输出必须顶到止损线")
         let builder = WikiBuilder(wikiDirectory: dir) { _, _ in output }
-        let stats = await builder.build(sourceChunks: [chunk])
+        let stats = await builder.build(sourceChunks: [chunk], roundsPerBatch: 1)
         XCTAssertEqual(stats.skippedShells, 1, "空壳页应被拒写")
         XCTAssertEqual(stats.truncatedBatches, 1, "顶线输出应丢弃尾页")
         let pagesDir = (dir as NSString).appendingPathComponent("pages")
@@ -1915,6 +1923,73 @@ final class WikiQualityGuardTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(
             atPath: (pagesDir as NSString).appendingPathComponent("truncated-tail.md")),
             "被截断尾页不应落盘")
+    }
+
+    /// 多轮补抽：模型每轮只肯写 1 页时，应在同一批上继续补抽，直到某轮无新页。
+    /// （真机诊断：4B 模型单轮只产出 1 页就写缺口段收尾，覆盖塌缩。）
+    func testBuildContinuesRoundsUntilNoNewPage() async throws {
+        let dir = NSTemporaryDirectory() + "wiki-rounds-\(UUID().uuidString.prefix(8))"
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let chunk = KnowledgeGraphStore.ChunkListItem(id: "c1", text: "切片正文。",
+                                                      source: "doc.md", heading: "")
+        // 第 1/2/3 轮各写一页（模拟「一轮一页」），第 4 轮重复第 3 轮 →
+        // 复写被拒、本轮无新增 → 停止补抽。
+        let scripted = ["alpha", "beta", "gamma", "gamma"]
+        var calls = 0
+        let builder = WikiBuilder(wikiDirectory: dir) { _, _ in
+            let name = scripted[min(calls, scripted.count - 1)]
+            calls += 1
+            return "=====PAGE: \(name)=====\n---\nname: \(name)\ntitle: \(name)\n"
+                + "description: 词条\n---\n" + String(repeating: "事实句内容，", count: 8)
+        }
+        let stats = await builder.build(sourceChunks: [chunk], roundsPerBatch: 4)
+        XCTAssertEqual(calls, 4, "第 4 轮无新增后应停止补抽")
+        XCTAssertEqual(stats.pagesWritten, 3, "三轮各补一个新主题页")
+        XCTAssertEqual(stats.batches, 1, "同一批多轮只记 1 个批次")
+        let pages = WikiBuilder.loadExistingPages(
+            in: (dir as NSString).appendingPathComponent("pages"))
+        XCTAssertEqual(Set(pages.keys), ["alpha", "beta", "gamma"])
+    }
+
+    /// 同主题收敛：同一主题被写成不同 slug 时收敛到一个页（真机实测一本书
+    /// 产出三个标题变体页）。收敛后由覆写护栏决定保留哪一版（变长才覆写）。
+    func testBuildCollapsesSameTopicTitleVariants() async throws {
+        let dir = NSTemporaryDirectory() + "wiki-topic-\(UUID().uuidString.prefix(8))"
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let chunk = KnowledgeGraphStore.ChunkListItem(id: "c1", text: "切片正文。",
+                                                      source: "doc.md", heading: "")
+        // 第一个变体（短 slug、带书名号前缀），第二个变体标题前缀更长。
+        let first = """
+        =====PAGE: 地址簿里隐藏的身份种族财富与权力密码.md=====
+        ---
+        name: 地址簿里隐藏的身份种族财富与权力密码
+        title: 地址簿里隐藏的身份、种族、财富与权力密码
+        description: 同一本书
+        ---
+        \(String(repeating: "书里的事实句，", count: 30))
+        """
+        let second = """
+        =====PAGE: 地址的故事地址簿里隐藏的身份种族财富与权力密码.md=====
+        ---
+        name: 地址的故事地址簿里隐藏的身份种族财富与权力密码
+        title: 地址的故事：地址簿里隐藏的身份、种族、财富与权力密码
+        description: 同一本书（换了写法）
+        ---
+        \(String(repeating: "书里的新事实句，", count: 5))
+        """
+        var calls = 0
+        let builder = WikiBuilder(wikiDirectory: dir) { _, _ in
+            calls += 1
+            return calls == 1 ? first : second
+        }
+        let stats = await builder.build(sourceChunks: [chunk], roundsPerBatch: 2)
+        let pages = WikiBuilder.loadExistingPages(
+            in: (dir as NSString).appendingPathComponent("pages"))
+        XCTAssertEqual(pages.count, 1, "同主题变体应收敛为一页：\(pages.keys)")
+        // 第二个变体正文明显更短 → 覆写保护拒写，保留第一版。
+        XCTAssertEqual(stats.pagesWritten, 1)
     }
 
     /// 覆写保护：已有长正文页遇到明显变短的"合并"输出，保留旧页。
@@ -1942,8 +2017,8 @@ final class WikiQualityGuardTests: XCTestCase {
         XCTAssertEqual(stats.pagesWritten, 0)
     }
 
-    /// 来源溯源：写入时把批次来源写进 frontmatter sources；
-    /// 相关批次能收到「可合并词条原文」，且清单相关词条排最前。
+    /// 来源溯源：写入时把批次来源写进 frontmatter sources；相关批次**只给
+    /// slug+描述清单**（不下发整页原文，防小模型照抄复写），相关词条排最前。
     func testSourcesProvenanceAndRelatedFirstListing() async throws {
         let dir = makeTempWikiDir([:])
         defer { try? FileManager.default.removeItem(atPath: dir) }
@@ -1971,37 +2046,25 @@ final class WikiQualityGuardTests: XCTestCase {
                        ["book-a.md"], "sources 应落盘且可原样解析")
         XCTAssertTrue(onDisk.contains("sources: [\"book-a.md\"]"), "sources 应落盘")
 
-        // 同书批次：topic 应作为可合并词条下发原文；无关批次只进清单尾部。
-        // （相关过滤 = 来源相交 + 词面相关：切片文本须与词条名/标题有交集，
-        //  防单一来源文档把全部已有页原文整批注入、诱导模型照抄复写。）
+        // 同书且词面相关的批次：清单里相关词条排最前，但**不下发整页原文**。
+        // （整页原文注入实测诱导小模型照抄：批次 3-5 覆盖 97-100%、新增 0%，
+        //  覆盖塌缩到 13 页；APPEND 追加通道实测更差（3 页）。合并只由归并阶段做。）
         let chunkB = KnowledgeGraphStore.ChunkListItem(id: "c2", text: "同一本书介绍主题的新切片。",
                                                        source: "book-a.md", heading: "")
         let relatedMessages = WikiBuilder.extractionMessages(
             batch: [chunkB], existing: ["topic": pages["topic"]!])
         let relatedUser = relatedMessages.last?.content ?? ""
-        XCTAssertTrue(relatedUser.contains("可合并词条原文"), "同书且词面相关的批次应下发原文段")
-        XCTAssertTrue(relatedUser.contains("主题事实内容"), "原文段应含词条正文")
+        XCTAssertFalse(relatedUser.contains("可合并词条原文"), "不再下发整页原文")
+        XCTAssertFalse(relatedUser.contains("主题事实内容"), "正文不得注入批次")
         XCTAssertTrue(relatedUser.contains("- topic — 跨批主题"), "清单里相关词条排最前")
-        let bodySection = relatedUser.range(of: "=== 可合并词条原文")
-        let listingSection = relatedUser.range(of: "=== 已有词条清单")
-        XCTAssertNotNil(bodySection)
-        XCTAssertNotNil(listingSection)
-        XCTAssertLessThan(bodySection!.lowerBound, listingSection!.lowerBound,
-                          "原文段在清单之前")
-        // 同书但词面无关（谈的是别的主题）：不下发原文，防整本注入。
-        let chunkB2 = KnowledgeGraphStore.ChunkListItem(id: "c4", text: "同一本书的无关章节内容。",
-                                                        source: "book-a.md", heading: "")
-        let sameBookUnrelated = WikiBuilder.extractionMessages(
-            batch: [chunkB2], existing: ["topic": pages["topic"]!])
-        XCTAssertFalse(sameBookUnrelated.last?.content.contains("可合并词条原文") ?? true,
-                       "同书但词面无关不下发原文")
+        XCTAssertFalse(relatedUser.contains("APPEND"), "任务段不再指向追加通道")
 
         let otherChunk = KnowledgeGraphStore.ChunkListItem(id: "c3", text: "另一本书。",
                                                            source: "book-z.md", heading: "")
         let unrelated = WikiBuilder.extractionMessages(
             batch: [otherChunk], existing: ["topic": pages["topic"]!])
-        XCTAssertFalse(unrelated.last?.content.contains("可合并词条原文") ?? true,
-                       "无关批次不下发原文段")
+        XCTAssertFalse(unrelated.last?.content.contains("主题事实内容") ?? true,
+                       "任何批次都不再注入整页原文")
     }
 
     // MARK: 批次预算自适应

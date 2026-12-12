@@ -67,6 +67,13 @@ public final class WikiBuilder {
     /// （实测 4B/2bit 模型会循环重复同一段直到撞线），止损线越低，垃圾
     /// 暴露面与耗时越小；截断的尾页由 build() 直接丢弃。
     static let maxOutputChars = 8_000
+    /// 单批最多抽取轮数：真机诊断显示 4B 级模型每批只肯产出 1 页就收尾
+    /// （输出 ~1KB 后直接写缺口清单结束），单轮抽取的覆盖与「模型这一轮愿意
+    /// 写几页」强相关，不可控。多轮补抽把「覆盖」从一次生成里解耦出来：
+    /// 每轮都会看到上一轮的词条清单，因此只补新主题；某一轮没有新页即停。
+    /// 实测 3 轮里第 3 轮几乎不再产出（且第 2 轮起改写已有页居多），取 2 轮：
+    /// 拿到绝大部分增量，成本控制在 2 倍调用内。
+    static let maxRoundsPerBatch = 2
     /// 与本批来源相关的词条原文下发预算（字符）：让「合并保留既有事实」
     /// 真正可执行——模型此前只见过 slug+描述，"合并"实际等于重写丢事实。
     static let relatedPageBodyCharBudget = 4_000
@@ -129,10 +136,13 @@ public final class WikiBuilder {
     /// `resumeFingerprint`：知识源指纹（文档清单+内容哈希）。提供时维护批次级
     /// 断点：与落盘检查点的指纹/批次数一致则跳过已完成前缀（makeBatches 确定
     /// 性分批保证同指纹同边界），中断后续跑；指纹不一致全量重跑。
+    /// `roundsPerBatch`：单批抽取轮数（默认 2，与 `maxRoundsPerBatch` 一致）。
+    /// 测试可固定为 1 以断言单轮语义（脚本化桩输出通常只准备了一轮的内容）。
     public func build(sourceChunks: [KnowledgeGraphStore.ChunkListItem],
                       docOutlines: [String: String] = [:],
                       batchCharBudget: Int? = nil,
                       resumeFingerprint: String? = nil,
+                      roundsPerBatch: Int = 2,
                       shouldCancel: @escaping () -> Bool = { false },
                       progress: ((Int, Int, String) -> Void)? = nil,
                       log: ((String) -> Void)? = nil) async -> WikiBuildStats {
@@ -178,6 +188,18 @@ public final class WikiBuilder {
                     + "截尾复读 \(purged.loopsTrimmed) 页")
             }
         }
+        // 标题归一索引：小模型会把同一主题写成多个 slug 变体（实测《地址的故事》
+        // 一本书产出 3 个页：`地址簿里隐藏的…`、`地址的故事地址簿里隐藏的…`、
+        // `地址的故事身份…`），slug 不同就绕过了复写/覆写护栏，最终 wiki 里
+        // 三页讲同一件事。这里按「归一化标题相同 / 互相包含」把新页收敛到已有
+        // slug 上，再交给原有护栏判断保留哪一版（变长才覆写，变短拒写），
+        // 等价于「同主题只留最全的一版」。
+        var titleIndex: [String: String] = [:]
+        for (slug, page) in pages {
+            let record = WikiPageParser.parse(markdown: page.markdown, filePath: "\(slug).md")
+            let key = Self.normalizedTitleKey(record.title.isEmpty ? slug : record.title)
+            if !key.isEmpty { titleIndex[key] = slug }
+        }
 
         for (index, batch) in batches.enumerated() {
             if shouldCancel() {
@@ -186,99 +208,152 @@ public final class WikiBuilder {
             }
             guard index >= startBatch else { continue }
             let batchLabel = (batch.first?.source as NSString?)?.lastPathComponent ?? "?"
-            progress?(index + 1, batches.count, "抽取 wiki 词条（\(batchLabel)）")
-            let batchStart = Date()
-            let output = await generate(Self.extractionMessages(batch: batch,
-                                                                existing: pages,
-                                                                docOutlines: docOutlines),
-                                        shouldCancel)
-            let batchSeconds = Int(Date().timeIntervalSince(batchStart))
-            let trimmed = output.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else {
-                stats.failedBatches += 1
-                log?("[wiki] 批次 \(index + 1) 输出为空（取消或调用失败），跳过")
-                continue
-            }
-            // 复读循环截尾：小模型长输出会退化成同一段循环重复，保留首个
-            // 完整周期即可，循环尾巴只会把页撑爆并污染词条。
-            let unlooped = Self.trimLoopTail(trimmed)
-            if unlooped != trimmed { stats.loopTrimmedBatches += 1 }
-            // 缺口清单段在词条页之后，先剥出来再解析页面。
-            let (pagesText, gapQuestions) = Self.splitGaps(unlooped)
-            if !gapQuestions.isEmpty {
-                let gapSources = Set(batch.map { $0.source }).sorted()
-                openGaps.append(contentsOf: gapQuestions.map {
-                    WikiGap(question: $0, sources: gapSources)
-                })
-            }
-            var parsed = Self.parsePages(pagesText)
-            // 输出撞上止损线 = 尾页被拦腰截断，直接丢弃（残页落盘只会产生
-            // 嵌套 frontmatter 的烂页，实测 container-2003.md 即此形态）。
-            if trimmed.count >= Self.maxOutputChars, !parsed.isEmpty {
-                parsed.removeLast()
-                stats.truncatedBatches += 1
-                log?("[wiki] 批次 \(index + 1) 输出顶到止损线，丢弃被截断的尾页")
-            }
-            guard !parsed.isEmpty else {
-                stats.failedBatches += 1
-                log?("[wiki] 批次 \(index + 1) 未解析出可用词条页（输出格式不符或被截断）")
-                continue
-            }
-            stats.batches += 1
             let batchSources = Set(batch.map { $0.source })
-            for page in parsed {
-                let slug = Self.sanitizeSlug(page.slug)
-                let fileName = "\(slug).md"
-                let filePath = (pagesDirectory as NSString).appendingPathComponent(fileName)
-                let (_, newBody) = WikiPageParser.splitFrontmatter(page.markdown)
-                // 空壳拒写：只有 frontmatter 没有实质正文的占位页一律不入库，
-                // 否则会进入词条清单诱导后续批次续编系列空页。
-                if Self.isShellBody(newBody) {
-                    stats.skippedShells += 1
-                    continue
+            var batchPrinted = false
+            var batchChars = 0
+            var batchSeconds = 0
+            var batchWritten = 0
+            // 多轮补抽：一轮只抽到「模型这一轮愿意写的那几页」。每轮都带上
+            // 最新词条清单（含上一轮产出），所以只会补新主题；某轮无新页即停。
+            var round = 0
+            while round < max(1, roundsPerBatch) {
+                // 补抽轮才开始前查一次取消（首轮的取消由批次循环负责，避免
+                // 多消耗调用方的取消检查次数）。
+                if round > 0, shouldCancel() { break }
+                round += 1
+                progress?(index + 1, batches.count,
+                          round == 1 ? "抽取 wiki 词条（\(batchLabel)）"
+                                     : "补抽 wiki 词条（\(batchLabel)，第 \(round) 轮）")
+                let roundStart = Date()
+                let output = await generate(Self.extractionMessages(batch: batch,
+                                                                    existing: pages,
+                                                                    docOutlines: docOutlines),
+                                            shouldCancel)
+                batchSeconds += Int(Date().timeIntervalSince(roundStart))
+                let trimmed = output.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else {
+                    if round == 1 {
+                        stats.failedBatches += 1
+                        log?("[wiki] 批次 \(index + 1) 输出为空（取消或调用失败），跳过")
+                    }
+                    break
                 }
-                // 近似复写拒写：小模型会把注入的「可合并词条原文」照抄回来
-                // （实测批次 3-5 全部复写批次 2 的页面，覆盖塌缩且每次覆写
-                // 丢约 24% 事实——60% 长度保护拦不住这种接近等长复写）。
-                // 正文是散文段落、行比对无效，用字符 n-gram 口径：旧文被
-                // 新文覆盖率 ≥85% 且新增率 ≤15% 视为照抄，拒写并计数。
-                if let old = pages[slug] {
-                    let metrics = Self.copyMetrics(oldBody: Self.bodyText(old.markdown),
-                                                   newBody: newBody)
-                    if metrics.coverage >= 0.85 && metrics.novelty <= 0.15 {
-                        stats.duplicateEmissions += 1
-                        log?("[wiki] 跳过 \(fileName)：疑似复写已有词条"
-                            + "（覆盖 \(Int(metrics.coverage * 100))%，"
-                            + "新增 \(Int(metrics.novelty * 100))%），拒绝落盘")
+                batchChars += trimmed.count
+                // 复读循环截尾：小模型长输出会退化成同一段循环重复，保留首个
+                // 完整周期即可，循环尾巴只会把页撑爆并污染词条。
+                let unlooped = Self.trimLoopTail(trimmed)
+                if unlooped != trimmed { stats.loopTrimmedBatches += 1 }
+                // 缺口清单段在词条页之后，先剥出来再解析页面。
+                let (pagesText, gapQuestions) = Self.splitGaps(unlooped)
+                if !gapQuestions.isEmpty {
+                    let gapSources = batchSources.sorted()
+                    openGaps.append(contentsOf: gapQuestions.map {
+                        WikiGap(question: $0, sources: gapSources)
+                    })
+                }
+                var parsed = Self.parsePages(pagesText)
+                // 输出撞上止损线 = 尾页被拦腰截断，直接丢弃（残页落盘只会产生
+                // 嵌套 frontmatter 的烂页，实测 container-2003.md 即此形态）。
+                // 撞线也说明本轮输出已在退化（复读/堆砌），不再继续补抽。
+                var hitOutputCap = false
+                if trimmed.count >= Self.maxOutputChars, !parsed.isEmpty {
+                    parsed.removeLast()
+                    hitOutputCap = true
+                    stats.truncatedBatches += 1
+                    log?("[wiki] 批次 \(index + 1) 输出顶到止损线，丢弃被截断的尾页")
+                }
+                guard !parsed.isEmpty else {
+                    if round == 1 {
+                        stats.failedBatches += 1
+                        log?("[wiki] 批次 \(index + 1) 未解析出可用词条页（输出格式不符或被截断）")
+                    }
+                    break
+                }
+                if !batchPrinted {
+                    stats.batches += 1
+                    batchPrinted = true
+                }
+                var writtenThisRound = 0
+                for page in parsed {
+                    var slug = Self.sanitizeSlug(page.slug)
+                    let (_, newBody) = WikiPageParser.splitFrontmatter(page.markdown)
+                    // 同主题收敛：新页标题与某已有页同题（同一变体写法）时，
+                    // 改写到已有 slug 上，避免同一主题散成多页。
+                    let titleKey = Self.normalizedTitleKey(
+                        Self.pageTitle(of: page.markdown) ?? slug)
+                    if let sameTopic = Self.sameTopicSlug(for: titleKey,
+                                                          existing: titleIndex),
+                       sameTopic != slug {
+                        log?("[wiki] \(slug) 与已有词条 \(sameTopic) 同主题，收敛到已有页")
+                        slug = sameTopic
+                    }
+                    let fileName = "\(slug).md"
+                    let filePath = (pagesDirectory as NSString).appendingPathComponent(fileName)
+                    // 空壳拒写：只有 frontmatter 没有实质正文的占位页一律不入库，
+                    // 否则会进入词条清单诱导后续批次续编系列空页。
+                    if Self.isShellBody(newBody) {
+                        stats.skippedShells += 1
                         continue
                     }
+                    // 近似复写拒写：小模型会把注入的「可合并词条原文」照抄回来
+                    // （实测批次 3-5 全部复写批次 2 的页面，覆盖塌缩且每次覆写
+                    // 丢约 24% 事实——60% 长度保护拦不住这种接近等长复写）。
+                    // 正文是散文段落、行比对无效，用字符 n-gram 口径：旧文被
+                    // 新文覆盖率 ≥85% 且新增率 ≤15% 视为照抄，拒写并计数。
+                    if let old = pages[slug] {
+                        let metrics = Self.copyMetrics(oldBody: Self.bodyText(old.markdown),
+                                                       newBody: newBody)
+                        if metrics.coverage >= 0.85 && metrics.novelty <= 0.15 {
+                            stats.duplicateEmissions += 1
+                            log?("[wiki] 跳过 \(fileName)：疑似复写已有词条"
+                                + "（覆盖 \(Int(metrics.coverage * 100))%，"
+                                + "新增 \(Int(metrics.novelty * 100))%），拒绝落盘")
+                            continue
+                        }
+                    }
+                    // 覆写保护：合并语义是「只增不减」，新正文比已有正文短 40%
+                    // 以上说明模型丢了既有事实（常见于未看到原文的伪合并），拒写。
+                    if let old = pages[slug],
+                       Self.shouldSkipOverwrite(oldBody: Self.bodyText(old.markdown),
+                                                newBody: newBody) {
+                        log?("[wiki] 跳过 \(fileName)：新输出比已有正文明显变短，拒绝覆写防丢事实")
+                        continue
+                    }
+                    // 来源溯源：写入/更新时把本批来源并进 frontmatter 的 sources，
+                    // 供后续批次挑出「与本批相关」的词条下发原文。
+                    let isNewSlug = pages[slug] == nil
+                    let sources = (pages[slug]?.sources ?? []).union(batchSources)
+                    let content = Self.assembleMarkdown(slug: slug, page: page, sources: sources)
+                    do {
+                        try content.write(toFile: filePath, atomically: true, encoding: .utf8)
+                        pages[slug] = ExistingPage(markdown: content,
+                                                   description: page.description,
+                                                   sources: sources)
+                        stats.pagesWritten += 1
+                        // 只把「新 slug」算作本轮覆盖增量：覆写已有页（护栏允许
+                        // 的加长改写）不算补抽成果，否则模型靠改写同一页就能让
+                        // 补抽轮永远停不下来（实测单切片批被改成 5 次「新增」）。
+                        if isNewSlug { writtenThisRound += 1 }
+                        if !titleKey.isEmpty { titleIndex[titleKey] = slug }
+                    } catch {
+                        log?("[wiki] 写入 \(fileName) 失败：\(error.localizedDescription)")
+                        stats.failedBatches += 1
+                    }
                 }
-                // 覆写保护：合并语义是「只增不减」，新正文比已有正文短 40%
-                // 以上说明模型丢了既有事实（常见于未看到原文的伪合并），拒写。
-                if let old = pages[slug],
-                   Self.shouldSkipOverwrite(oldBody: Self.bodyText(old.markdown),
-                                            newBody: newBody) {
-                    log?("[wiki] 跳过 \(fileName)：新输出比已有正文明显变短，拒绝覆写防丢事实")
-                    continue
+                batchWritten += writtenThisRound
+                if max(1, roundsPerBatch) > 1 {
+                    log?("[wiki] 批次 \(index + 1) 第 \(round) 轮："
+                        + "输出 \(trimmed.count) 字符，\(parsed.count) 页，"
+                        + "新增 \(writtenThisRound) 页")
                 }
-                // 来源溯源：写入/更新时把本批来源并进 frontmatter 的 sources，
-                // 供后续批次挑出「与本批相关」的词条下发原文。
-                let sources = (pages[slug]?.sources ?? []).union(batchSources)
-                let content = Self.assembleMarkdown(slug: slug, page: page, sources: sources)
-                do {
-                    try content.write(toFile: filePath, atomically: true, encoding: .utf8)
-                    pages[slug] = ExistingPage(markdown: content,
-                                               description: page.description,
-                                               sources: sources)
-                    stats.pagesWritten += 1
-                } catch {
-                    log?("[wiki] 写入 \(fileName) 失败：\(error.localizedDescription)")
-                    stats.failedBatches += 1
-                }
+                // 本轮没有新主题页 = 本批已抽净（模型只会重复/改写清单里的页）；
+                // 输出撞线说明本轮已在退化，补抽没有指望，一并停止。
+                if writtenThisRound == 0 || hitOutputCap { break }
             }
+            guard batchPrinted else { continue }
             // 耗时与输出长度留痕：构建慢时可直接看到瓶颈（输出越长越慢）。
-            log?("[wiki] 批次 \(index + 1)/\(batches.count)：输出 \(trimmed.count) 字符，"
-                + "耗时 \(batchSeconds)s，解析出 \(parsed.count) 个词条"
+            log?("[wiki] 批次 \(index + 1)/\(batches.count)：输出 \(batchChars) 字符，"
+                + "耗时 \(batchSeconds)s，共新增 \(batchWritten) 页"
                 + (stats.skippedShells > 0 ? "，拒写空壳 \(stats.skippedShells)" : "")
                 + (stats.duplicateEmissions > 0 ? "，拒写复写 \(stats.duplicateEmissions)" : "")
                 + "（累计 \(stats.pagesWritten) 页）")
@@ -354,14 +429,10 @@ public final class WikiBuilder {
         2. 正文写「当前理解」的事实句（编号/数值/命令/版本/因果机制），不写叙事过程；保留文档间的冲突：两侧都说并显式标记 `CONFLICT: <来源A> 说 …；<来源B> 说 …`，不得擅自裁决。
            只记录切片明确陈述的事实：不得写「知识库中没有任何文档提到 X」这类全局缺失断言；确有必要时写「本批文档未提及 X」。
         3. 引用其它词条覆盖的主题时用双链 [[slug]]，slug 用目标页的 name。
-        4. 合并优先：「可合并词条原文」里给出了与本批切片词面相关的完整词条页，
-           需要补充新事实时输出**合并后的完整页面**——原文里每条事实都必须
-           保留，只追加新事实；没有新事实就不要输出该页。合并时**新增**的
-           事实句句末标注来源 `[来源: <本文档名>]`（页级 sources 已有全量来源，
-           新页可省略标注），便于日后追溯与裁决冲突。「已有词条清单」
-           只含 slug 与一行描述：清单里同主题但**未提供原文**的词条，不要
-           输出同名页面（看不到旧内容、无法安全合并），改为新建补充角度的
-           词条并用 [[slug]] 双链关联。
+        4. 已有词条不重写：清单里出现的 slug 一律不要用 =====PAGE: 重新输出——
+           看不到旧内容，重写必然丢事实，会被拒写并计入复写统计。本批只输出
+           **清单里没有的新主题**页面；同主题的补充细节留给归并阶段处理。
+           清单用来避免重复造页、保持命名一致（相关词条排在最前）。
         5. 不复制密钥/令牌等凭据值；不写第一人称叙述；每页 ≤ 8KB。
         6. 只依据切片内容，不编造；切片没有信息就不要造页。
         7. 每个词条页必须有实质正文（事实句）。只有 frontmatter 的空壳页、
@@ -369,10 +440,9 @@ public final class WikiBuilder {
            一律不要输出；一个主题只保留一个页面。
 
         ## 反复写（严格遵守）
-        8. 已有词条的内容禁止原样照抄或近乎照抄回来：只有当本批切片为该词条
-           带来**新事实**时才输出合并页，且新事实必须实质改变页面内容；把
-           「可合并词条原文」原文背回来等于没有做本批的抽取工作，会被拒写
-           并计入复写统计。本批的核心任务永远是：从本批切片里抽出**新**信息。
+        8. 已有词条的内容禁止原样照抄或近乎照抄回来：本批的核心任务永远是
+           从本批切片里抽出**新**信息。重复输出清单里的页面等于没做抽取，
+           会被拒写并计入复写统计。
 
         ## 输出预算（严格遵守）
         9. 词条页总量 ≤ 6000 字符：优先写信息密度最高、与已有词条不重复的词条；
@@ -386,7 +456,8 @@ public final class WikiBuilder {
            - <问题 1，具体、含专名或数值，便于按关键词在其它文档中检索>
            - <问题 2>
            最多 5 条；本批没有此类问题就整段省略。不要把本批切片里明明有答案的
-           问题标成缺口。
+           问题标成缺口。缺口清单是**收尾段**：只要本批切片里还有能建页的新主题，
+           就不要写它（写了即视为本批抽取结束）。
 
         ## 时序纪律（合并时适用）
         11. 切片里出现日期/版本，或新切片明确表示取代旧说法（改价、改口径、改状态）
@@ -419,8 +490,8 @@ public final class WikiBuilder {
         var sources: Set<String> = []
     }
 
-    /// 组装一次批次的 messages：system SOP + user（可合并词条原文 + 已有词条
-    /// 清单 + 目录树 + 切片数据）。
+    /// 组装一次批次的 messages：system SOP + user（已有词条清单 + 来源目录树
+    /// + 切片数据）。
     /// 切片内容包在数据边界里（与内核工具结果同款协议），防切片正文注入指令；
     /// 目录树是索引期生成的可信内容，放在边界外。
     static func extractionMessages(
@@ -432,12 +503,12 @@ public final class WikiBuilder {
         let batchSources = Set(batch.map { $0.source })
         // 批次词面集合（n-gram）：只算一次，供真相关过滤使用。
         let batchTerms = Self.matchTerms(Self.batchText(batch))
-        // 相关词条 = 来源与本批相交的已有词条：优先下发原文（预算内），
-        // 让「输出合并后的完整页面、保留既有事实」真正可执行；否则模型
-        // 只能凭 slug+描述盲写，"合并"实际等于丢事实重写。
-        // 但「来源相交」在单一来源文档下会命中全部已有页——整批原文注入会
-        // 诱导小模型照抄注入内容（实测批次 3-5 全部复写批次 2 的页面，覆盖
-        // 塌缩）。因此要求词面真相关：词条名/标签与切片文本有 n-gram 交集。
+        // 相关词条 = 来源与本批相交、且词条名/标签与本批切片词面有交集的已有词条。
+        // 只用于**清单排序**（让模型优先看到同主题 slug），不再下发整页原文：
+        // 真机验证显示，单一来源文档下把已有页正文整批注入，小模型会直接照抄
+        // 回来（批次 3-5 每批都复写同样 4 页，覆盖 97-100%、新增 0%），护栏虽
+        // 拦住污染，但覆盖塌缩到 13 页；追加事实通道实测更差（3 页）。结论：
+        // 抽取期不做合并，合并只由归并（consolidate）阶段负责。
         let related = existing
             .filter { !$0.value.sources.isEmpty && !$0.value.sources.isDisjoint(with: batchSources) }
             .filter { slug, page in
@@ -447,35 +518,15 @@ public final class WikiBuilder {
                 return !pageTerms.isDisjoint(with: batchTerms)
             }
             .sorted { $0.key < $1.key }
-        var fullBodies: [String] = []
-        var fullSlugs: [String] = []
-        var bodyChars = 0
-        for (slug, page) in related {
-            guard bodyChars + page.markdown.count <= relatedPageBodyCharBudget else { break }
-            bodyChars += page.markdown.count
-            fullSlugs.append(slug)
-            fullBodies.append(page.markdown)
-        }
-        if !fullBodies.isEmpty {
-            sections.append("=== 可合并词条原文（与本批切片词面相关；仅当本批切片为该页带来"
-                + "新事实时才输出合并后的完整页，原文事实必须保留；没有新事实就完全不要"
-                + "输出该页——照抄原文会被拒写）===\n"
-                + fullBodies.joined(separator: "\n\n"))
-        }
         if !existing.isEmpty {
-            // 清单双约束：条数硬顶 + 字符预算，每条描述截断。排序：本批可合并
-            // 原文的词条最前（命名一致性最重要），其余相关词条次之，最后按
-            // slug 全库排序——旧版纯 slug 排序在字符预算下只能露出字母序最前
-            // 的一小撮词条，同书词条反而看不到，是系列空页级联的诱因之一。
-            let fullSlugSet = Set(fullSlugs)
+            // 清单双约束：条数硬顶 + 字符预算，每条描述截断。排序：相关词条最前
+            // （命名一致性与追加目标最重要），其余按 slug 全库排序——旧版纯 slug
+            // 排序在字符预算下只能露出字母序最前的一小撮词条。
             var ordered: [String] = []
-            ordered.append(contentsOf: fullSlugs)
-            for (slug, _) in related where !fullSlugSet.contains(slug) {
-                ordered.append(slug)
-            }
-            let relatedSet = Set(related.map { $0.key })
-            for slug in existing.keys.sorted()
-            where !relatedSet.contains(slug) && !fullSlugSet.contains(slug) {
+            let relatedSlugs = related.map { $0.key }
+            ordered.append(contentsOf: relatedSlugs)
+            let relatedSet = Set(relatedSlugs)
+            for slug in existing.keys.sorted() where !relatedSet.contains(slug) {
                 ordered.append(slug)
             }
             var lines: [String] = []
@@ -513,7 +564,8 @@ public final class WikiBuilder {
             section += ToolDataBoundary.wrap(name: source, content: body)
             sections.append(section)
         }
-        sections.append("=== 任务 ===\n阅读以上切片，按 system 规范输出全部应产出/应合并的 wiki 词条页。")
+        sections.append("=== 任务 ===\n阅读以上切片，按 system 规范输出新主题的 wiki 词条页；"
+            + "已有词条不要重写；答不了的问题写缺口清单。")
         return [
             ChatMessage(role: .system, content: extractionSystemPrompt()),
             ChatMessage(role: .user, content: sections.joined(separator: "\n\n")),
@@ -526,6 +578,48 @@ public final class WikiBuilder {
         var slug: String
         var markdown: String
         var description: String
+    }
+
+    /// 从页 markdown 的 frontmatter 取标题（无 title 时回退 name）。
+    static func pageTitle(of markdown: String) -> String? {
+        let (frontmatter, _) = WikiPageParser.splitFrontmatter(markdown)
+        var name: String?
+        for line in frontmatter {
+            guard let (key, value) = WikiPageParser.parseFrontmatterField(line) else { continue }
+            if key == "title", !value.isEmpty { return value }
+            if key == "name", !value.isEmpty { name = value }
+        }
+        return name
+    }
+
+    /// 标题归一：只留字母数字与 CJK（去书名号/标点/空白并小写）。
+    /// 用于「同一主题的多个 slug 变体」收敛，不做语义判断。
+    static func normalizedTitleKey(_ title: String) -> String {
+        var key = String.UnicodeScalarView()
+        for scalar in title.lowercased().unicodeScalars {
+            if CharacterSet.alphanumerics.contains(scalar)
+                || (0x4E00...0x9FFF).contains(scalar.value)
+                || (0x3400...0x4DBF).contains(scalar.value) {
+                key.append(scalar)
+            }
+        }
+        return String(key)
+    }
+
+    /// 同主题判定：归一标题相同，或一方是另一方的前/后缀且较短者占比 ≥70%
+    /// （较短者至少 8 字）——覆盖「书名全称 vs 去掉前缀副标题」这类变体。
+    static func sameTopicSlug(for key: String, existing: [String: String]) -> String? {
+        guard !key.isEmpty else { return nil }
+        if let hit = existing[key] { return hit }
+        guard key.count >= 8 else { return nil }
+        for (candidate, slug) in existing {
+            guard candidate.count >= 8 else { continue }
+            let shorter = key.count <= candidate.count ? key : candidate
+            let longer = key.count <= candidate.count ? candidate : key
+            guard shorter.count * 10 >= longer.count * 7 else { continue }
+            if longer.hasPrefix(shorter) || longer.hasSuffix(shorter) { return slug }
+        }
+        return nil
     }
 
     /// 解析模型输出：按 `=====PAGE: <slug>.md=====` 分隔拆页。
