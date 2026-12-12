@@ -1579,18 +1579,25 @@ public final class MLXLLMService: LLMService, PreloadableLLMService,
     /// 错误到来前会阻塞数分钟。按剩余内存比例压低 stepSize 可显著缩短单块
     /// 执行时间，避免触发驱动超时。
     public func effectivePrefillStepSize(requested: Int) -> Int {
-        let base = requested > 0 ? max(64, requested) : 512  // 库默认 512
         let weightBytes = Self.modelWeightBytes(in: directory)
-        guard weightBytes > 0 else { return base }
-        let physical = Int64(ProcessInfo.processInfo.physicalMemory)
-        // 权重占物理内存比例：>45% 视为大模型，按剩余余量收紧。
-        let ratio = Double(weightBytes) / Double(max(1, physical))
+        return Self.adaptivePrefillStepSize(requested: requested,
+                                            weightBytes: weightBytes,
+                                            physicalMemoryBytes: Int64(
+                                                ProcessInfo.processInfo.physicalMemory))
+    }
+
+    /// 纯函数：任意模型/内存配置下的 stepSize 决策，便于单测覆盖各档。
+    /// 只有权重 > 物理内存 45% 的大模型才收紧；其他模型与 requested<=0 原样返回。
+    public static func adaptivePrefillStepSize(requested: Int, weightBytes: Int64,
+                                                physicalMemoryBytes: Int64) -> Int {
+        // requested <= 0 表示"沿用 MLX 默认值"——必须原样返回 0，
+        // 让 parameters() 不设置 stepSize（库默认 512），避免改变其他模型行为。
+        guard requested > 0 else { return 0 }
+        let base = max(64, requested)
+        guard weightBytes > 0, physicalMemoryBytes > 0 else { return base }
+        let ratio = Double(weightBytes) / Double(physicalMemoryBytes)
         guard ratio > 0.45 else { return base }
         let cap = ratio > 0.60 ? 256 : 512
-        if base > cap {
-            AgentLog.info("[mlx] 大模型 prefill 自适应：stepSize \(base) → \(cap)"
-                + "（权重 \(weightBytes / 1_024 / 1_024)MB，占物理内存 \(Int(ratio * 100))%）")
-        }
         return min(base, cap)
     }
 

@@ -115,6 +115,52 @@ final class MiniCPM5MoELoadTests: XCTestCase {
                        "模型应产出非空文本")
     }
 
+    /// prefill 自适应只收紧超大权重模型，其他模型保持原配置（不影响加载/速度）。
+    func testAdaptivePrefillStepSizeDoesNotAffectOtherModels() {
+        let physical = Int64(16) * 1_024 * 1_024 * 1_024  // 16GB
+
+        // 0 = 沿用库默认：任何模型都原样返回 0。
+        XCTAssertEqual(MLXLLMService.adaptivePrefillStepSize(
+            requested: 0, weightBytes: Int64(9) * 1_024 * 1_024 * 1_024,
+            physicalMemoryBytes: physical), 0)
+
+        // 小模型（2B 约 1.3GB，占 8%）：requested 原样保留。
+        let smallWeight = Int64(1_300) * 1_024 * 1_024
+        XCTAssertEqual(MLXLLMService.adaptivePrefillStepSize(
+            requested: 2048, weightBytes: smallWeight,
+            physicalMemoryBytes: physical), 2048)
+        XCTAssertEqual(MLXLLMService.adaptivePrefillStepSize(
+            requested: 512, weightBytes: smallWeight,
+            physicalMemoryBytes: physical), 512)
+
+        // 中等模型（4B 约 2.6GB，占 16%）：原样保留。
+        let midWeight = Int64(2_600) * 1_024 * 1_024
+        XCTAssertEqual(MLXLLMService.adaptivePrefillStepSize(
+            requested: 2048, weightBytes: midWeight,
+            physicalMemoryBytes: physical), 2048)
+
+        // 大模型（9B 约 5.5GB，占 34%）：原样保留——不误伤。
+        let largeWeight = Int64(5_500) * 1_024 * 1_024
+        XCTAssertEqual(MLXLLMService.adaptivePrefillStepSize(
+            requested: 2048, weightBytes: largeWeight,
+            physicalMemoryBytes: physical), 2048)
+
+        // 超大 MoE（15B 约 8.6GB，占 54%）：收紧到 512。
+        let hugeWeight = Int64(8_600) * 1_024 * 1_024
+        XCTAssertEqual(MLXLLMService.adaptivePrefillStepSize(
+            requested: 2048, weightBytes: hugeWeight,
+            physicalMemoryBytes: physical), 512)
+        // 已经是最优的小 stepSize 不再收紧（256 < 512，保持 256）。
+        XCTAssertEqual(MLXLLMService.adaptivePrefillStepSize(
+            requested: 256, weightBytes: hugeWeight,
+            physicalMemoryBytes: physical), 256)
+
+        // 未知权重（目录无 safetensors）：不改变配置。
+        XCTAssertEqual(MLXLLMService.adaptivePrefillStepSize(
+            requested: 1024, weightBytes: 0,
+            physicalMemoryBytes: physical), 1024)
+    }
+
     /// modelWeightBytes 只统计目录顶层 safetensors，不依赖真实权重。
     func testModelWeightBytesCountsSafetensorsOnly() throws {
         let dir = URL(fileURLWithPath: NSTemporaryDirectory())

@@ -80,13 +80,14 @@ public final class LocalModelFactory: @unchecked Sendable {
     public func setMemoryLimitMB(_ megabytes: Int) {
         let physicalMB = Int(ProcessInfo.processInfo.physicalMemory / 1_024 / 1_024)
         let automatic = max(1_024, min(physicalMB * 65 / 100, 9_830))
+        explicitlyConfiguredMemoryLimit = megabytes > 0
         let requested = megabytes > 0 ? megabytes : automatic
         let clamped = max(1_024, min(requested, max(1_024, physicalMB - 2_048)))
+        autoMemoryLimitMB = automatic
+        configuredMemoryLimitMB = clamped
         MLX.Memory.memoryLimit = clamped * 1_024 * 1_024
-        if clamped != configuredMemoryLimitMB {
-            configuredMemoryLimitMB = clamped
-            AgentLog.info("[memory] MLX 全局内存上限 \(clamped)MB（物理 \(physicalMB)MB）")
-        }
+        AgentLog.info("[memory] MLX 全局内存上限 \(clamped)MB（物理 \(physicalMB)MB）"
+            + (explicitlyConfiguredMemoryLimit ? "（显式配置）" : ""))
     }
 
     /// 为超大权重模型放宽 MLX 内存上限。
@@ -98,23 +99,35 @@ public final class LocalModelFactory: @unchecked Sendable {
     /// 物理内存 - 2GB（给系统留余量）。
     public func ensureMemoryHeadroom(for modelDirectory: URL) {
         guard configuredMemoryLimitMB > 0 else { return }  // 未初始化时不干预
+        // 用户显式设置了 mlx_memory_limit_mb 就完全尊重，不自动放宽（可能是
+        // 有意限制显存占用，如多实例并存）。
+        guard !explicitlyConfiguredMemoryLimit else { return }
         let weightMB = Int(MLXLLMService.modelWeightBytes(in: modelDirectory) / 1_024 / 1_024)
         guard weightMB > 0 else { return }
         let physicalMB = Int(ProcessInfo.processInfo.physicalMemory / 1_024 / 1_024)
         let ratio = Double(weightMB) / Double(max(1, physicalMB))
-        guard ratio > 0.45 else { return }
-        let needed = max(configuredMemoryLimitMB,
-                         Int(Double(physicalMB) * 0.70),
-                         weightMB + 2_048)  // 权重 + 至少 2GB 给 KV/激活
-        let capped = min(needed, max(1_024, physicalMB - 2_048))
-        guard capped > configuredMemoryLimitMB else { return }
-        MLX.Memory.memoryLimit = capped * 1_024 * 1_024
-        configuredMemoryLimitMB = capped
-        AgentLog.info("[memory] 大模型 \(weightMB)MB 放宽 MLX 上限至 \(capped)MB"
-            + "（物理 \(physicalMB)MB）")
+        let target: Int
+        if ratio > 0.45 {
+            // 大模型：放宽到 70% 物理内存，且至少给 KV/激活留 2GB。
+            target = min(max(autoMemoryLimitMB,
+                             Int(Double(physicalMB) * 0.70),
+                             weightMB + 2_048),
+                         max(1_024, physicalMB - 2_048))
+        } else {
+            // 小模型：回到自动默认值，避免大模型放宽后永久占用高上限，
+            // 影响其他模型的内存行为（默认 65% 是已验证的通用值）。
+            target = autoMemoryLimitMB
+        }
+        guard target != configuredMemoryLimitMB else { return }
+        MLX.Memory.memoryLimit = target * 1_024 * 1_024
+        configuredMemoryLimitMB = target
+        AgentLog.info("[memory] 模型 \(weightMB)MB 调整 MLX 上限至 \(target)MB"
+            + "（物理 \(physicalMB)MB，权重占比 \(Int(ratio * 100))%）")
     }
 
     private var configuredMemoryLimitMB = -1
+    private var autoMemoryLimitMB = 0
+    private var explicitlyConfiguredMemoryLimit = false
 
     /// 配置变更 / 模型切换时释放缓存，避免旧 MLX/ONNX 实例常驻内存。
     public func clearCaches() {
