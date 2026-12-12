@@ -1580,10 +1580,15 @@ public final class MLXLLMService: LLMService, PreloadableLLMService,
     /// 执行时间，避免触发驱动超时。
     public func effectivePrefillStepSize(requested: Int) -> Int {
         let weightBytes = Self.modelWeightBytes(in: directory)
-        return Self.adaptivePrefillStepSize(requested: requested,
-                                            weightBytes: weightBytes,
-                                            physicalMemoryBytes: Int64(
-                                                ProcessInfo.processInfo.physicalMemory))
+        let effective = Self.adaptivePrefillStepSize(requested: requested,
+                                                    weightBytes: weightBytes,
+                                                    physicalMemoryBytes: Int64(
+                                                        ProcessInfo.processInfo.physicalMemory))
+        if effective < requested {
+            AgentLog.info("[mlx] 大模型 prefill 自适应：stepSize \(requested) → \(effective)"
+                + "（权重 \(weightBytes / 1_024 / 1_024)MB）")
+        }
+        return effective
     }
 
     /// 纯函数：任意模型/内存配置下的 stepSize 决策，便于单测覆盖各档。
