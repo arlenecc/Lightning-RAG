@@ -187,6 +187,9 @@ public final class WikiBuilder {
                 log?("[wiki] 清理历史垃圾页：删除空壳 \(purged.shellsRemoved) 页，"
                     + "截尾复读 \(purged.loopsTrimmed) 页")
             }
+            if purged.variantsMerged > 0 {
+                log?("[wiki] 合并系列变体页 \(purged.variantsMerged) 个（-extended/-N → 同名页）")
+            }
         }
         // 标题归一索引：小模型会把同一主题写成多个 slug 变体（实测《地址的故事》
         // 一本书产出 3 个页：`地址簿里隐藏的…`、`地址的故事地址簿里隐藏的…`、
@@ -274,7 +277,20 @@ public final class WikiBuilder {
                     batchPrinted = true
                 }
                 var writtenThisRound = 0
-                for page in parsed {
+                for rawPage in parsed {
+                    var page = rawPage
+                    // 单页复读截尾：批次级 trimLoopTail 只管输出尾部，页面不在
+                    // 输出末尾时复读块会整段落盘（实测 street-address.md 尾部
+                    // 「小标题 + 一句事实」重复 75 次）。落盘前逐页再截一次。
+                    let (pageFrontmatter, rawBody) = WikiPageParser.splitFrontmatter(page.markdown)
+                    let trimmedBody = Self.trimLoopTail(rawBody)
+                    if trimmedBody.count < rawBody.count {
+                        page.markdown = (pageFrontmatter.isEmpty
+                            ? "" : "---\n" + pageFrontmatter.joined(separator: "\n") + "\n---\n")
+                            + trimmedBody
+                        log?("[wiki] 页 \(page.slug) 尾部复读已截尾"
+                            + "（\(rawBody.count) → \(trimmedBody.count) 字符）")
+                    }
                     var slug = Self.sanitizeSlug(page.slug)
                     let (_, newBody) = WikiPageParser.splitFrontmatter(page.markdown)
                     // 同主题收敛：新页标题与某已有页同题（同一变体写法）时，
@@ -1054,14 +1070,22 @@ public final class WikiBuilder {
         return stripped.count < shellBodyMinChars
     }
 
-    /// 复读循环检测：行序列尾部存在同一周期（≥4 行且 ≥200 字符）连续重复
-    /// ≥3 次时，返回应保留的行数（保留首个完整周期，其余截掉）。
-    /// 无循环返回 nil。从最大周期向小找，取「保留量最大」的匹配（损伤最小）。
+    /// 复读循环检测：行序列尾部存在同一周期连续重复 ≥3 次时，返回应保留的
+    /// 行数（保留首个完整周期，其余截掉）。无循环返回 nil。
+    ///
+    /// 阈值有两档，因为小模型的复读形态不止一种：
+    /// - 长周期（≥4 行且周期 ≥200 字符）：正文段落整段复读；
+    /// - 短周期（≥2 行且周期 ≥60 字符）：小标题 + 一句事实的短块复读。实测
+    ///   `street-address.md` 被「### 序言补充：历史案例 + 一句正文」重复 75 次
+    ///   （周期 3 行、约 65 字符），旧阈值两档都不满足，整段垃圾直接落盘。
+    /// 从最小周期向大找：取能自洽重复的**最短**周期，截掉得最干净。旧实现
+    /// 从最大周期找，会把「多个副本」当成一个更大的周期（周期的整数倍同样
+    /// 满足 A=B=C），只截掉一部分，复读块仍残留好几份（实测 75 次只截到 8 次）。
     static func loopTailKeepCount(_ lines: [String]) -> Int? {
         let n = lines.count
         let maxPeriod = min(60, n / 3)
-        guard maxPeriod >= 4 else { return nil }
-        for period in stride(from: maxPeriod, through: 4, by: -1) {
+        guard maxPeriod >= 2 else { return nil }
+        for period in 2...maxPeriod {
             // 末尾 3 个周期（A=B=C）两两相等？
             var repeats = true
             for i in 0..<period
@@ -1071,10 +1095,8 @@ public final class WikiBuilder {
                 break
             }
             guard repeats else { continue }
-            // 周期字符量下限：排除正常页里短行交替（如表格行）的巧合重复。
-            let cycleChars = lines[(n - period)...].reduce(0) { $0 + $1.count }
-            guard cycleChars >= 200 else { continue }
-            // 向前扩展：数一数尾部连续相同的周期数 k。
+            // 向前扩展：数一数尾部连续相同的周期数 k（重复次数越多，越不
+            // 可能是正常的重复结构）。
             var k = 3
             while n - (k + 1) * period >= 0 {
                 var same = true
@@ -1086,20 +1108,110 @@ public final class WikiBuilder {
                 if !same { break }
                 k += 1
             }
+            // 周期字符量 + 重复次数双条件：排除正常页里短行交替（表格行、
+            // 分隔线）的巧合重复，同时保证「短块但重复极多」的复读也能截。
+            let cycleChars = lines[(n - period)...].reduce(0) { $0 + $1.count }
+            let isLongCycle = cycleChars >= 200
+            let isShortCycle = cycleChars >= 30 && k >= 5
+            let isTinyCycle = cycleChars >= 12 && k >= 10
+            guard isLongCycle || isShortCycle || isTinyCycle else { continue }
             return n - (k - 1) * period
         }
         return nil
     }
 
     /// 截掉文本尾部的复读循环（保留首个完整周期），无循环原样返回。
+    /// 两步：尾部长周期/短周期复读按周期截尾；再做段落级去重，兜住「同一块
+    /// 内容散落在不同位置」与「截尾相位不齐」的情况（小模型的复读常是
+    /// 「小标题 + 一句事实」整块重复，行级去重因标题行不参与而去不掉）。
     static func trimLoopTail(_ text: String) -> String {
         var lines = text.components(separatedBy: "\n")
-        // 先去掉尾部空行：循环输出通常以换行结尾，尾部空行会让周期错位。
-        while lines.last?.isEmpty == true { lines.removeLast() }
-        while let keep = loopTailKeepCount(lines), keep < lines.count {
+        let original = lines.count
+        // 相位敏感：复读周期常以空行结尾（「小标题 + 一句事实 + 空行」），输入
+        // 尾部是否带换行会决定周期是否对齐一整行。两种相位都试，取截得更干净
+        // 的那个，否则会多留一份副本（实测 75 次复读只截到 8 次）。
+        while true {
+            var best: Int?
+            var candidates = [lines, lines + [""]]
+            var stripped = lines
+            while stripped.last?.isEmpty == true { stripped.removeLast() }
+            candidates.append(stripped)
+            for candidate in candidates {
+                guard let keep = loopTailKeepCount(candidate), keep < lines.count else { continue }
+                best = min(best ?? Int.max, keep)
+            }
+            guard let keep = best else { break }
             lines.removeLast(lines.count - keep)
         }
-        return lines.joined(separator: "\n")
+        var result = lines.joined(separator: "\n")
+        if lines.count < original {
+            // 截尾点可能落在一个周期中间，留下「小标题但没内容」的残句：把尾部
+            // 悬挂的标题行与空行去掉，避免截完还留半截复读头。
+            while let last = lines.last,
+                  last.trimmingCharacters(in: .whitespaces).isEmpty
+                    || last.trimmingCharacters(in: .whitespaces).hasPrefix("#") {
+                lines.removeLast()
+            }
+            result = lines.joined(separator: "\n")
+        }
+        while result.hasSuffix("\n") { result.removeLast() }
+        return dedupeRepeatedBlocks(result)
+    }
+
+    /// 段落级去重：按空行切块，**同标题**或近乎逐字相同的块只保留首次。
+    /// 用于去掉小模型「同一段事实反复成段输出」的复读——行级去重对标题行不
+    /// 生效，而模型的复读块往往只有个别词组不同（实测同一句「吕贝克」事实被
+    /// 写成 3 个仅书名不同的变体）。
+    ///
+    /// 只认「同标题」与「≥95% 逐字相同」两个条件：清单类小节（如「有依据的
+    /// 断言」与「无依据的断言」）措辞高度相似但标题不同，属于有效内容，不能
+    /// 被当成复读删掉（实测误删过质检疑点清单）。
+    static func dedupeRepeatedBlocks(_ text: String) -> String {
+        let blocks = text.components(separatedBy: "\n\n")
+        /// 每个小标题在本页出现的次数：≥3 次说明是复读（同一节被写了很多遍），
+        /// 只留首个；恰好 2 次则可能是「合并时两段同题小节各有内容」，保留。
+        func heading(of block: String) -> String {
+            let first = block.split(separator: "\n").first
+                .map { String($0).trimmingCharacters(in: .whitespaces) } ?? ""
+            return first.hasPrefix("#") ? first : ""
+        }
+        var headingCounts: [String: Int] = [:]
+        for block in blocks {
+            let h = heading(of: block)
+            if !h.isEmpty { headingCounts[h, default: 0] += 1 }
+        }
+        var kept: [String] = []
+        var keptHeadings: [String] = []
+        var keptGrams: [Set<String>] = []
+        var emittedHeadings = Set<String>()
+        for block in blocks {
+            let normalized = String(block.filter { !$0.isWhitespace })
+            if normalized.isEmpty { continue }
+            let heading = heading(of: block)
+            let hasHeading = !heading.isEmpty
+            if hasHeading, headingCounts[heading, default: 0] >= 3 {
+                if emittedHeadings.contains(heading) { continue }
+                emittedHeadings.insert(heading)
+                kept.append(block)
+                keptGrams.append(ngrams(normalized, n: 2))
+                keptHeadings.append(heading)
+                continue
+            }
+            let grams = ngrams(normalized, n: 2)
+            // 同标题 + ≥85% 相似（同一节的变体写法）或 ≥95% 逐字相同才丢弃。
+            // 同标题但内容不同的块（如同一页里两段「## 当前图景」）必须都保留。
+            let isDuplicate = keptGrams.enumerated().contains { index, existing in
+                guard !existing.isEmpty, !grams.isEmpty else { return false }
+                let overlap = Double(grams.intersection(existing).count) / Double(grams.count)
+                let sameHeading = hasHeading && keptHeadings[index] == heading
+                return overlap >= (sameHeading ? 0.85 : 0.95)
+            }
+            if isDuplicate { continue }
+            kept.append(block)
+            keptGrams.append(grams)
+            keptHeadings.append(hasHeading ? heading : "")
+        }
+        return kept.joined(separator: "\n\n")
     }
 
     /// 覆写保护：合并语义「只增不减」，新正文比已有正文短 40% 以上视为
@@ -1213,15 +1325,17 @@ public final class WikiBuilder {
         return out.joined(separator: "\n")
     }
 
-    /// 开局清理历史垃圾页：空壳页直接删除文件；复读循环页截尾后回写。
+    /// 开局清理历史垃圾页：空壳页直接删除文件；复读循环页截尾后回写；
+    /// 系列变体页（`X-extended`、`X-extended2`、`X-2`）并入同名 base 页。
     /// 同时更新内存字典，防止垃圾继续进入词条清单。
-    /// 返回 (删除的空壳数, 截尾的循环页数)。
+    /// 返回 (删除的空壳数, 截尾的循环页数, 并入的系列变体页数)。
     static func purgeDegeneratePages(
         in pagesDirectory: String,
         pages: inout [String: ExistingPage]
-    ) -> (shellsRemoved: Int, loopsTrimmed: Int) {
+    ) -> (shellsRemoved: Int, loopsTrimmed: Int, variantsMerged: Int) {
         var shellsRemoved = 0
         var loopsTrimmed = 0
+        var variantsMerged = 0
         // 先扫描后落盘：避免迭代字典时并发修改。
         var removed: [String] = []
         var trimmed: [String: String] = [:]
@@ -1232,18 +1346,18 @@ public final class WikiBuilder {
                 shellsRemoved += 1
                 continue
             }
-            let bodyLines = body.components(separatedBy: "\n")
-            // 先去掉尾部空行：循环正文以换行结尾时，空行会让周期错位漏检。
-            var detectionLines = bodyLines
-            while detectionLines.last?.isEmpty == true { detectionLines.removeLast() }
-            guard let keep = loopTailKeepCount(detectionLines) else { continue }
-            var trimmedLines = detectionLines
-            while let k = loopTailKeepCount(trimmedLines), k < trimmedLines.count {
-                trimmedLines.removeLast(trimmedLines.count - k)
+            // 与写盘路径同款清理（尾部周期截尾 + 段落级近似去重），保证历史
+            // 垃圾页和新页用同一套标准。
+            let cleanedBody = trimLoopTail(body)
+            let removedChars = body.count - cleanedBody.count
+            // 只有明显变短才算「截尾」：段落去重会顺手规整尾部空白，不能
+            // 把每次空白规整都计数成一次复读截尾（否则日志永远显示全库清理）。
+            guard removedChars >= 200 || cleanedBody.count * 10 < body.count * 9 else {
+                continue
             }
             var markdown = frontmatter.isEmpty
                 ? "" : "---\n" + frontmatter.joined(separator: "\n") + "\n---\n"
-            markdown += trimmedLines.joined(separator: "\n")
+            markdown += cleanedBody
             if !markdown.hasSuffix("\n") { markdown += "\n" }
             trimmed[slug] = markdown
             loopsTrimmed += 1
@@ -1260,7 +1374,60 @@ public final class WikiBuilder {
                                        description: pages[slug]?.description ?? "",
                                        sources: pages[slug]?.sources ?? [])
         }
-        return (shellsRemoved, loopsTrimmed)
+        // 系列变体收敛：`X-extended`、`X-extended2`、`X-2` 这类同主题续写页，
+        // 在 base 页存在时并入 base（按行去重，保留唯一事实），再删变体文件。
+        // SOP 第 7 条禁止输出这类页，但模型并不遵守，历史库里会越积越多
+        // （实测 `malcolm-purcell` 与 `malcolm-purcell-extended` 两页各 20KB）。
+        var merged: [String: String] = [:]
+        var mergedSources: [String: Set<String>] = [:]
+        var variantSlugs: [String] = []
+        for slug in pages.keys.sorted() {
+            guard let base = Self.seriesVariantBase(slug),
+                  let basePage = pages[base],
+                  let variantPage = pages[slug] else { continue }
+            let (fm, existingBody) = WikiPageParser.splitFrontmatter(
+                merged[base] ?? basePage.markdown)
+            let (_, variantBody) = WikiPageParser.splitFrontmatter(variantPage.markdown)
+            var markdown = fm.isEmpty
+                ? "" : "---\n" + fm.joined(separator: "\n") + "\n---\n"
+            markdown += Self.trimLoopTail(
+                Self.dedupeRepeatedBlocks(Self.dedupeRepeatedLines(
+                    existingBody + "\n\n" + variantBody)))
+            if !markdown.hasSuffix("\n") { markdown += "\n" }
+            merged[base] = markdown
+            mergedSources[base, default: []].formUnion(basePage.sources)
+            mergedSources[base, default: []].formUnion(variantPage.sources)
+            variantSlugs.append(slug)
+            variantsMerged += 1
+        }
+        for (base, markdown) in merged {
+            let path = (pagesDirectory as NSString).appendingPathComponent("\(base).md")
+            try? markdown.write(toFile: path, atomically: true, encoding: .utf8)
+            pages[base] = ExistingPage(markdown: markdown,
+                                       description: pages[base]?.description ?? "",
+                                       sources: mergedSources[base] ?? [])
+        }
+        for slug in variantSlugs {
+            let path = (pagesDirectory as NSString).appendingPathComponent("\(slug).md")
+            try? FileManager.default.removeItem(atPath: path)
+            pages.removeValue(forKey: slug)
+        }
+        return (shellsRemoved, loopsTrimmed, variantsMerged)
+    }
+
+    /// 系列变体的 base slug：`x-extended` / `x-extended2` / `x-2` → `x`。
+    /// 只认模型造变体的固定形态，避免把正常命名（`b-2b`）误判。
+    static func seriesVariantBase(_ slug: String) -> String? {
+        let patterns = [#"^(.+)-extended\d*$"#, #"^(.+)-(\d+)$"#]
+        for pattern in patterns {
+            guard let regex = try? NSRegularExpression(pattern: pattern) else { continue }
+            let range = NSRange(location: 0, length: (slug as NSString).length)
+            guard let match = regex.firstMatch(in: slug, range: range),
+                  match.numberOfRanges >= 2 else { continue }
+            let base = (slug as NSString).substring(with: match.range(at: 1))
+            if !base.isEmpty { return base }
+        }
+        return nil
     }
 
     // MARK: 已有词条 / 索引

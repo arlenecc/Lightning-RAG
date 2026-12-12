@@ -1795,6 +1795,80 @@ final class WikiQualityGuardTests: XCTestCase {
         XCTAssertNil(WikiBuilder.loopTailKeepCount(lines))
     }
 
+    /// 短周期复读（小标题 + 一句事实，周期 3 行约 65 字符）：实测
+    /// street-address.md 尾部被这样重复 75 次，旧阈值（≥4 行且 ≥200 字符）
+    /// 完全不触发，必须在新的短周期档位被识别并截尾。
+    func testShortCycleLoopDetected() {
+        let cycle = ["### 序言补充：历史案例",
+                     "作者曾阅读《可能也喜欢》中的《交通》，其中提到 1933 年 3 月 20 日，在吕贝克。",
+                     ""]
+        var lines = ["## 正常正文", "第一条正常事实句内容。"]
+        for _ in 0..<20 { lines.append(contentsOf: cycle) }
+        XCTAssertNotNil(WikiBuilder.loopTailKeepCount(lines), "短周期复读应被识别")
+        let trimmed = WikiBuilder.trimLoopTail(lines.joined(separator: "\n"))
+        let trimmedLines = trimmed.components(separatedBy: "\n")
+        XCTAssertLessThanOrEqual(trimmedLines.count, 6, "只保留首个周期：\(trimmedLines.count) 行")
+        XCTAssertEqual(trimmed.components(separatedBy: "### 序言补充").count - 1, 1,
+                       "复读块只留 1 份")
+        XCTAssertTrue(trimmed.contains("第一条正常事实句内容。"), "循环前的正常内容保留")
+    }
+
+    /// 落盘前逐页截尾：页面不在批输出末尾时，批次级截尾管不到，必须由写盘
+    /// 路径兜住（street-address.md 就是这样带着 75 段复读落盘的）。
+    func testBuildTrimsLoopInsidePage() async throws {
+        let dir = NSTemporaryDirectory() + "wiki-pageloop-\(UUID().uuidString.prefix(8))"
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let chunk = KnowledgeGraphStore.ChunkListItem(id: "c1", text: "切片正文。",
+                                                      source: "doc.md", heading: "")
+        let cycle = "\n### 序言补充：历史案例\n作者曾阅读《可能也喜欢》中的《交通》，"
+            + "其中提到 1933 年 3 月 20 日，在吕贝克。\n"
+        let output = "=====PAGE: street-address.md=====\n---\nname: street-address\n"
+            + "title: 街道地址\ndescription: 地址\n---\n"
+            + String(repeating: "街道地址是城市管理的基石事实句，", count: 6)
+            + String(repeating: cycle, count: 12)
+        let builder = WikiBuilder(wikiDirectory: dir) { _, _ in output }
+        let stats = await builder.build(sourceChunks: [chunk], roundsPerBatch: 1)
+        XCTAssertEqual(stats.pagesWritten, 1)
+        let content = try String(contentsOfFile: (dir as NSString)
+            .appendingPathComponent("pages/street-address.md"), encoding: .utf8)
+        let occurrences = content.components(separatedBy: "### 序言补充：历史案例").count - 1
+        XCTAssertLessThanOrEqual(occurrences, 1, "复读块应被截到 1 次，实际 \(occurrences) 次")
+    }
+
+    /// 系列变体页并入 base：`x-extended` 与 `x` 各 20KB 的实测形态。
+    func testPurgeMergesSeriesVariantsIntoBase() throws {
+        let dir = NSTemporaryDirectory() + "wiki-variant-\(UUID().uuidString.prefix(8))"
+        let pagesDir = (dir as NSString).appendingPathComponent("pages")
+        try FileManager.default.createDirectory(atPath: pagesDir,
+                                                withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        func page(_ name: String, body: String) -> String {
+            "---\nname: \(name)\ntitle: \(name)\ndescription: 描述\n"
+                + "sources: [\"book-a.md\"]\n---\n\(body)\n"
+        }
+        try page("malcolm-purcell",
+                 body: String(repeating: "第一页独有的事实陈述内容需要足够长，以便通过空壳页判定阈值。", count: 2))
+            .write(toFile: (pagesDir as NSString).appendingPathComponent("malcolm-purcell.md"),
+                   atomically: true, encoding: .utf8)
+        try page("malcolm-purcell-extended",
+                 body: String(repeating: "第二页的补充事实陈述内容也足够长，同样要通过空壳页判定阈值。", count: 2))
+            .write(toFile: (pagesDir as NSString)
+                .appendingPathComponent("malcolm-purcell-extended.md"),
+                   atomically: true, encoding: .utf8)
+        var pages = WikiBuilder.loadExistingPages(in: pagesDir)
+        XCTAssertEqual(pages.count, 2)
+        let result = WikiBuilder.purgeDegeneratePages(in: pagesDir, pages: &pages)
+        XCTAssertEqual(result.variantsMerged, 1)
+        XCTAssertEqual(Set(pages.keys), ["malcolm-purcell"], "变体应并回 base 页")
+        let merged = try String(contentsOfFile: (pagesDir as NSString)
+            .appendingPathComponent("malcolm-purcell.md"), encoding: .utf8)
+        XCTAssertTrue(merged.contains("第一页独有"), "base 事实保留")
+        XCTAssertTrue(merged.contains("第二页的补充"), "变体事实并入")
+        XCTAssertFalse(FileManager.default.fileExists(
+            atPath: (pagesDir as NSString).appendingPathComponent("malcolm-purcell-extended.md")))
+    }
+
     // MARK: 空壳判定
 
     func testShellBodyDetection() {
