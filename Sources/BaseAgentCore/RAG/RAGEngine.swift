@@ -1887,46 +1887,81 @@ public final class RAGEngine {
     public func wikiSearch(query: String, topK: Int = 3,
                            source: String? = nil) async throws -> RAGRetrievalOutcome {
         let store = try ensureWikiStore()
-        let hits = try store.search(query: query,
-                                    limit: max(1, min(topK, 10)),
-                                    source: source)
-        guard !hits.isEmpty else {
+        let wikiTopK = max(1, min(topK, 10))
+        var hits = try store.search(query: query, limit: wikiTopK, source: nil)
+        // source 语义与原文 FTS 轨对齐：都是「文档名/来源路径子串」。wiki 的词条
+        // file_path 是 pages/<slug>.md，与文档名无关，不能用 WikiStore 的
+        // file_path LIKE；改为按词条 frontmatter 的 sources 文档路径过滤。
+        if let source = source, !source.isEmpty {
+            hits = hits.filter { hit in
+                guard let original = WikiStore.readOriginal(filePath: hit.filePath) else {
+                    return false
+                }
+                let record = WikiPageParser.parse(markdown: original.markdown,
+                                                  filePath: hit.filePath)
+                return record.sourceChunks.contains {
+                    $0.source.localizedCaseInsensitiveContains(source)
+                } || original.markdown.localizedCaseInsensitiveContains(source)
+            }
+        }
+
+        // 双轨检索：wiki 词条BM25 + 原文本切片库BM25（文本库回路只用 FTS，
+        // 不依赖 embedding / reranker，wiki 模式下模型预加载本就跳过它们）。
+        let textHits: [SearchHit]
+        do {
+            // 直接用 metadata store 跑 FTS，不经过 decisionCoarseFTS 的
+            // `try? ensureMetadataStore()`（它会把库打不开的错误吞成空数组）。
+            let textStore = try ensureMetadataStore()
+            textHits = try textStore.searchFTS(query: query,
+                                               topK: max(3, wikiTopK),
+                                               sourceContains: source)
+        } catch {
+            AgentLog.warning("[wiki] 原文切片 BM25 轨失败：\(error.localizedDescription)")
+            textHits = []
+        }
+
+        guard !(hits.isEmpty && textHits.isEmpty) else {
             let built = store.pageCount() > 0
             // 参考实现 organizer 把 _index.md 作为「未来智能体第一个读的目录」、
             // SKILL.md 作为用法说明；零命中时把两者的绝对路径交给模型，
             // file_tools 可直接通览全部词条后再定位。
             let dir = wikiDirectory as NSString
             let hint = built
-                ? "（wiki 词条索引中没有命中「\(query)」，可换措辞重试；也可用 file_tools "
+                ? "（wiki 词条索引与原文切片库均未命中「\(query)」，可换措辞重试；也可用 file_tools "
                   + "读取用法说明 \(dir.appendingPathComponent("SKILL.md")) 与目录索引 "
                   + "\(dir.appendingPathComponent("_index.md")) 通览全部词条后再定位）"
                 : "（知识 Wiki 尚未构建：请先完成知识同步，再在设置 → 知识同步中执行「构建知识 Wiki」）"
             return RAGRetrievalOutcome(context: "wiki 检索无命中。\n\(hint)", citations: [])
         }
+
         var citations: [RAGCitation] = []
+        var seenCitationIDs = Set<String>()
         var contextSections: [String] = []
-        for (rank, hit) in hits.enumerated() {
+        var sourceChunkRefs: [WikiChunkRef] = []
+        // ① wiki 轨：全部命中进气泡；top-1 词条原文进上下文，其余给描述索引。
+        for hit in hits.prefix(3) {  // 气泡与 context 都只取 wiki top3
             guard let original = WikiStore.readOriginal(filePath: hit.filePath) else {
                 continue  // 页文件被外部删除：索引过期，跳过该命中。
             }
             let fileName = (hit.filePath as NSString).lastPathComponent
             let isPrimary = citations.isEmpty
+            let id = "wiki|\(hit.filePath)"
+            guard seenCitationIDs.insert(id).inserted else { continue }
             citations.append(RAGCitation(
-                id: hit.filePath, rank: citations.count + 1,
+                id: id, rank: citations.count + 1,
                 source: original.title.isEmpty ? fileName : original.title,
                 heading: fileName, text: original.markdown,
                 score: hit.score, isPrimary: isPrimary))
-            // top-1 给全文（模型据此总结）；其余给「标题 + 描述 + 路径」索引，
-            // 避免多页全文把上下文打爆。长页按预算截断，保留「当前图景」并标注
-            // 总长（全文可用 file_tools 回读）。
+            let record = WikiPageParser.parse(markdown: original.markdown,
+                                              filePath: hit.filePath)
+            sourceChunkRefs.append(contentsOf: record.sourceChunks)
             if isPrimary {
                 contextSections.append("""
                 【wiki 词条 #1】\(original.title)（\(fileName)）
-                \(WikiBuilder.retrievalExcerpt(markdown: original.markdown))
+                \(WikiBuilder.retrievalExcerpt(markdown: original.markdown,
+                                              limit: WikiBuilder.retrievalBodyCharLimit))
                 """)
             } else {
-                let record = WikiPageParser.parse(markdown: original.markdown,
-                                                  filePath: hit.filePath)
                 let summary = record.description.isEmpty
                     ? String(record.body.prefix(160)) : record.description
                 contextSections.append("""
@@ -1936,6 +1971,78 @@ public final class RAGEngine {
                 """)
             }
         }
+
+        // ② 原文本切片轨：top3 全部进气泡；top-1 原文进上下文供模型总结。
+        // citation id 统一用 chunk|<rowID>，③ 的来源切片若与它相同会被 seenCitationIDs
+        // 过滤，避免同一原文切片冒出两个气泡。
+        let textTop = Array(textHits.prefix(3))
+        var seenTextRowID = Set<Int64>()
+        for (idx, hit) in textTop.enumerated() {
+            let id = "chunk|\(hit.rowID)"
+            guard seenCitationIDs.insert(id).inserted else { continue }
+            seenTextRowID.insert(hit.rowID)
+            citations.append(RAGCitation(
+                id: id, rank: citations.count + 1,
+                source: (hit.source as NSString).lastPathComponent,
+                heading: hit.heading, text: hit.text,
+                score: hit.score, isPrimary: idx == 0))
+            if idx == 0 {
+                contextSections.append("""
+                【原文切片 #1】\((hit.source as NSString).lastPathComponent)（\(hit.heading)）
+                \(String(hit.text.prefix(1_000)))
+                """)
+            }
+        }
+
+        // ③ wiki 词条来源切片：按 chunkID 精确回读原文，进气泡供点击。
+        // 气泡数量设上限，避免一个词条跨多批累积后几十个 chip 把 UI 撑爆；
+        // 核心句仍覆盖全部来源切片（见 ④），只是气泡不全量展示。
+        let bubbleSourceCap = 12
+        var seenChunkID = Set<String>()
+        let orderedRefs = sourceChunkRefs.filter { seenChunkID.insert($0.chunkID).inserted }
+        let sourceHits: [SearchHit]
+        do {
+            let metadataStore = try ensureMetadataStore()
+            sourceHits = try metadataStore.chunks(
+                withIDs: orderedRefs.map { $0.chunkID }, limit: 256)
+        } catch {
+            AgentLog.warning("[wiki] 词条来源切片回读失败：\(error.localizedDescription)")
+            sourceHits = []
+        }
+        var sourceBubbles = 0
+        for hit in sourceHits where sourceBubbles < bubbleSourceCap {
+            let id = "chunk|\(hit.rowID)"
+            guard seenCitationIDs.insert(id).inserted else { continue }
+            sourceBubbles += 1
+            citations.append(RAGCitation(
+                id: id, rank: citations.count + 1,
+                source: (hit.source as NSString).lastPathComponent,
+                heading: hit.heading.isEmpty ? "词条来源切片" : hit.heading,
+                text: hit.text, score: 0, isPrimary: false))
+        }
+
+        // ④ 核心观点句：原文切片 top2/top3 + wiki 词条来源切片，按 rowID 去重后
+        // **合并成一次** CoreOpinionExtractor 调用（逐条调用各自跑 O(n²) TextRank，
+        // 64 条会耗时数十秒）。合并后按预算截断，避免核心句被后面的内容挤掉。
+        let supplemental = textTop.dropFirst() + sourceHits
+        var seenRowID = Set<Int64>()
+        let deduped = supplemental.filter { seenRowID.insert($0.rowID).inserted }
+        if !deduped.isEmpty {
+            let mergedText = deduped.map(\.text).joined(separator: "\n")
+            let core = try? await Self.withTimeout(10) {
+                CoreOpinionExtractor.compressed(mergedText, query: query,
+                                                topN: CoreOpinionExtractor.perMethodTopN)
+            }
+            if let core = core, !core.isEmpty {
+                // 放在最前：内核 L1 按 maxChars 从尾部裁剪，核心句放最后会
+                // 在长 context 下被静默丢掉，用户要求"提供给模型参考"就落空。
+                contextSections.insert("""
+                【核心观点句（原文剩余切片 + 词条来源切片去重提取）】
+                \(String(core.prefix(2_000)))
+                """, at: 0)
+            }
+        }
+
         guard !citations.isEmpty else {
             return RAGRetrievalOutcome(
                 context: "（wiki 索引命中但页文件已丢失，请重新构建知识 Wiki）", citations: [])
@@ -1943,8 +2050,8 @@ public final class RAGEngine {
         return RAGRetrievalOutcome(
             context: contextSections.joined(separator: "\n\n---\n\n"),
             citations: citations,
-            maxScore: 1.0,
-            relevanceConfirmed: true)
+            maxScore: hits.isEmpty ? (textHits.first?.score ?? 0) : 1.0,
+            relevanceConfirmed: !hits.isEmpty || !textHits.isEmpty)
     }
 
     /// 知识库内容变化后图谱失效：标记 stale 并丢弃内存图，检索自动回退 naive，
@@ -4497,7 +4604,8 @@ public final class RAGEngine {
                                  heading: citation.heading, score: citation.score)
             }
         }
-        // wiki 模式：词条索引检索命中后回读 markdown 原文，映射为 SearchHit。
+        // wiki 模式：双轨检索（词条 + 原文切片 + 来源切片）命中后回读原文，
+        // 映射为 SearchHit；citation.id 带 wiki|/chunk|/source| 轨道前缀。
         if config.isWikiMode {
             let outcome = try await searchWithCitations(query: query, topK: topK,
                                                         source: source, timeout: timeout)

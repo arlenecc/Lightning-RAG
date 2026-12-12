@@ -1107,7 +1107,7 @@ struct SettingsView: View {
         let title = (zoneRows.first { $0.id == id }?.name ?? L("知识库")) + L(" 源目录")
         let current = zoneRows.first { $0.id == id }?.source
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if let url = runOpenPanel({ panel in
+        runOpenPanel({ panel in
             panel.title = title
             panel.canChooseFiles = false
             panel.canChooseDirectories = true
@@ -1115,8 +1115,10 @@ struct SettingsView: View {
             if !current.isEmpty {
                 panel.directoryURL = URL(fileURLWithPath: (current as NSString).expandingTildeInPath)
             }
-        }), let idx = zoneRows.firstIndex(where: { $0.id == id }) {
-            zoneRows[idx].source = url.path
+        }) { url in
+            if let url = url, let idx = zoneRows.firstIndex(where: { $0.id == id }) {
+                zoneRows[idx].source = url.path
+            }
         }
     }
 
@@ -2427,7 +2429,7 @@ struct SettingsView: View {
 
     private func chooseWorkspaceDirectory() {
         let current = workspace.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let url = runOpenPanel({ panel in
+        runOpenPanel({ panel in
             panel.title = L("选择工作目录")
             panel.canChooseFiles = false
             panel.canChooseDirectories = true
@@ -2435,22 +2437,53 @@ struct SettingsView: View {
             if !current.isEmpty {
                 panel.directoryURL = URL(fileURLWithPath: (current as NSString).expandingTildeInPath)
             }
-        }) { workspace = url.path }
+        }) { url in
+            if let url = url { workspace = url.path }
+        }
     }
 
-    /// 统一弹出 NSOpenPanel：先激活 App，否则设置窗口非前台时 modal 面板
-    /// 会被挡在后面/不出现在最前，表现为「点击选择没反应」。
+    /// 统一弹出 NSOpenPanel。
+    ///
+    /// v1.4.23 的修复是 `NSApp.activate` + 同步 `runModal()`；在 SwiftUI
+    /// `Window` scene 下再次失效（点击「选择…」完全没有面板出现）。原因是在
+    /// Button action 里同步跑 modal session 会与 SwiftUI 的事务/窗口激活竞争，
+    /// 面板即使创建也可能无法成为 key window。改为异步 `beginSheetModal`
+    /// 挂到当前 key window（即用户正在操作的设置窗口），由系统保证面板随父
+    /// 窗口显示；没有可用父窗口时退回 `begin`。
     @discardableResult
-    private func runOpenPanel(_ configure: (NSOpenPanel) -> Void) -> URL? {
+    private func runOpenPanel(_ configure: (NSOpenPanel) -> Void,
+                              completion: @escaping (URL?) -> Void) -> Bool {
         let panel = NSOpenPanel()
         configure(panel)
         NSApp.activate(ignoringOtherApps: true)
-        return panel.runModal() == .OK ? panel.url : nil
+        // SwiftUI `Window(id: "settings")` 的标题即本地化的「配置」。找不到时
+        // 退回 keyWindow —— 不能只靠 keyWindow，配置窗口非前台时它可能是主对话窗，
+        // sheet 挂错父窗会表现为「点击选择没反应」。
+        let settingsTitle = L("配置")
+        let window = NSApp.windows.first { $0.title == settingsTitle }
+            ?? NSApp.keyWindow
+            ?? NSApp.mainWindow
+        window?.makeKeyAndOrderFront(nil)
+        let finish: (NSApplication.ModalResponse) -> Void = { response in
+            let url = response == .OK ? panel.url : nil
+            // AppKit 的 completionHandler 不保证主线程，Binding 写入必须在主线程。
+            if Thread.isMainThread {
+                completion(url)
+            } else {
+                DispatchQueue.main.async { completion(url) }
+            }
+        }
+        if let window {
+            panel.beginSheetModal(for: window, completionHandler: finish)
+        } else {
+            panel.begin(completionHandler: finish)
+        }
+        return window != nil
     }
 
     private func chooseDirectory(_ binding: Binding<String>, title: String) {
         let current = binding.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let url = runOpenPanel({ panel in
+        runOpenPanel({ panel in
             panel.title = title
             panel.canChooseFiles = false
             panel.canChooseDirectories = true
@@ -2458,12 +2491,14 @@ struct SettingsView: View {
             if !current.isEmpty {
                 panel.directoryURL = URL(fileURLWithPath: (current as NSString).expandingTildeInPath)
             }
-        }) { binding.wrappedValue = url.path }
+        }) { url in
+            if let url = url { binding.wrappedValue = url.path }
+        }
     }
 
     private func chooseFile(_ binding: Binding<String>, title: String) {
         let current = binding.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let url = runOpenPanel({ panel in
+        runOpenPanel({ panel in
             panel.title = title
             panel.canChooseFiles = true
             panel.canChooseDirectories = false
@@ -2472,13 +2507,15 @@ struct SettingsView: View {
                 panel.directoryURL = URL(fileURLWithPath: (current as NSString).expandingTildeInPath)
                     .deletingLastPathComponent()
             }
-        }) { binding.wrappedValue = url.path }
+        }) { url in
+            if let url = url { binding.wrappedValue = url.path }
+        }
     }
 
     /// GGUF 模型是单个文件：限制只能选 .gguf 文件。
     private func chooseGGUF(_ binding: Binding<String>, title: String) {
         let current = binding.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let url = runOpenPanel({ panel in
+        runOpenPanel({ panel in
             panel.title = title
             panel.canChooseFiles = true
             panel.canChooseDirectories = false
@@ -2491,14 +2528,16 @@ struct SettingsView: View {
                 panel.directoryURL = URL(fileURLWithPath: (current as NSString).expandingTildeInPath)
                     .deletingLastPathComponent()
             }
-        }) { binding.wrappedValue = url.path }
+        }) { url in
+            if let url = url { binding.wrappedValue = url.path }
+        }
     }
 
     /// ONNX 模型既可以是单个 `.onnx` 文件，也可以是含 onnx 权重的目录：
     /// 允许用户二选一（优先选文件，选到目录则交给运行时按约定搜索）。
     private func chooseONNX(_ binding: Binding<String>, title: String) {
         let current = binding.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let url = runOpenPanel({ panel in
+        runOpenPanel({ panel in
             panel.title = title
             panel.canChooseFiles = true
             panel.canChooseDirectories = true
@@ -2511,7 +2550,9 @@ struct SettingsView: View {
                 panel.directoryURL = URL(fileURLWithPath: (current as NSString).expandingTildeInPath)
                     .deletingLastPathComponent()
             }
-        }) { binding.wrappedValue = url.path }
+        }) { url in
+            if let url = url { binding.wrappedValue = url.path }
+        }
     }
 
     /// 按 backend 选择模型路径：

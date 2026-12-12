@@ -212,6 +212,12 @@ public final class WikiBuilder {
             guard index >= startBatch else { continue }
             let batchLabel = (batch.first?.source as NSString?)?.lastPathComponent ?? "?"
             let batchSources = Set(batch.map { $0.source })
+            // 切片级溯源：批次内每条切片都是本批产出词条的候选来源。
+            // 小模型无法稳定逐句标注 chunk id，采用批次级来源集合（同一批切片
+            // 都记为该批词条的来源），再由检索侧按 chunkID 精确回读原文。
+            let batchChunkRefs: [WikiChunkRef] = batch.map {
+                WikiChunkRef(chunkID: $0.id, source: $0.source, heading: $0.heading)
+            }
             var batchPrinted = false
             var batchChars = 0
             var batchSeconds = 0
@@ -361,12 +367,20 @@ public final class WikiBuilder {
                     // 供后续批次挑出「与本批相关」的词条下发原文。
                     let isNewSlug = pages[slug] == nil
                     let sources = (pages[slug]?.sources ?? []).union(batchSources)
-                    let content = Self.assembleMarkdown(slug: slug, page: page, sources: sources)
+                    var chunkRefs = pages[slug]?.sourceChunks ?? []
+                    var seenChunk = Set(chunkRefs.map { $0.chunkID })
+                    for ref in batchChunkRefs where seenChunk.insert(ref.chunkID).inserted {
+                        chunkRefs.append(ref)
+                    }
+                    let content = Self.assembleMarkdown(slug: slug, page: page,
+                                                        sources: sources,
+                                                        sourceChunks: chunkRefs)
                     do {
                         try content.write(toFile: filePath, atomically: true, encoding: .utf8)
                         pages[slug] = ExistingPage(markdown: content,
                                                    description: page.description,
-                                                   sources: sources)
+                                                   sources: sources,
+                                                   sourceChunks: chunkRefs)
                         stats.pagesWritten += 1
                         // 只把「新 slug」算作本轮覆盖增量：覆写已有页（护栏允许
                         // 的加长改写）不算补抽成果，否则模型靠改写同一页就能让
@@ -543,6 +557,8 @@ public final class WikiBuilder {
         var markdown: String
         var description: String
         var sources: Set<String> = []
+        /// 来源切片引用（frontmatter `source_chunks`），按 chunkID 去重。
+        var sourceChunks: [WikiChunkRef] = []
     }
 
     /// 组装一次批次的 messages：system SOP + user（已有词条清单 + 来源目录树
@@ -757,7 +773,8 @@ public final class WikiBuilder {
     /// 规范化写盘内容：确保 frontmatter 的 name 与文件名一致；`sources` 非空时
     /// 追加/合并来源行（词条由哪些文档蒸馏而来），供后续批次下发原文。
     static func assembleMarkdown(slug: String, page: ParsedPage,
-                                 sources: Set<String> = []) -> String {
+                                 sources: Set<String> = [],
+                                 sourceChunks: [WikiChunkRef] = []) -> String {
         let (frontmatter, body) = WikiPageParser.splitFrontmatter(page.markdown)
         var lines = frontmatter
         if let nameIdx = lines.firstIndex(where: {
@@ -784,6 +801,30 @@ public final class WikiBuilder {
                 return key == "sources"
             }) {
                 lines[srcIdx] = line
+            } else {
+                lines.append(line)
+            }
+        }
+        // source_chunks：词条 → 来源切片的精确溯源。每项一个 JSON 对象（放引号内，
+        // 路径含中文标点不会被切坏），按 chunkID 去重、排序保持确定性。
+        if !sourceChunks.isEmpty {
+            var byID: [String: WikiChunkRef] = [:]
+            for ref in sourceChunks where !ref.chunkID.isEmpty {
+                if byID[ref.chunkID] == nil { byID[ref.chunkID] = ref }
+            }
+            // 与已有 frontmatter 合并（重构建/质检重写时不丢溯源）。
+            for ref in WikiPageParser.parseSourceChunks(frontmatter) where !ref.chunkID.isEmpty {
+                if byID[ref.chunkID] == nil { byID[ref.chunkID] = ref }
+            }
+            // Base64 值只含 [A-Za-z0-9+/=]，无引号/逗号，直接放进 flow list 即可。
+            let entries = byID.keys.sorted().compactMap { byID[$0]?.frontmatterValue }
+                .map { "\"\($0)\"" }
+            let line = "source_chunks: [\(entries.joined(separator: ", "))]"
+            if let idx = lines.firstIndex(where: {
+                guard let (key, _) = WikiPageParser.parseFrontmatterField($0) else { return false }
+                return key == "source_chunks"
+            }) {
+                lines[idx] = line
             } else {
                 lines.append(line)
             }
@@ -1009,7 +1050,8 @@ public final class WikiBuilder {
             return false
         }
         let assembled = assembleMarkdown(slug: slug, page: repaired,
-                                         sources: old.sources.union(sources))
+                                         sources: old.sources.union(sources),
+                                         sourceChunks: old.sourceChunks)
         let path = (pagesDirectory as NSString).appendingPathComponent("\(slug).md")
         guard (try? assembled.write(toFile: path, atomically: true, encoding: .utf8)) != nil
         else { return false }
@@ -1017,7 +1059,9 @@ public final class WikiBuilder {
         pages[slug] = ExistingPage(markdown: assembled,
                                    description: record.description.isEmpty
                                        ? old.description : record.description,
-                                   sources: old.sources.union(sources))
+                                   sources: old.sources.union(sources),
+                                   sourceChunks: record.sourceChunks.isEmpty
+                                       ? old.sourceChunks : record.sourceChunks)
         return true
     }
 
@@ -1421,7 +1465,8 @@ public final class WikiBuilder {
             try? markdown.write(toFile: path, atomically: true, encoding: .utf8)
             pages[slug] = ExistingPage(markdown: markdown,
                                        description: pages[slug]?.description ?? "",
-                                       sources: pages[slug]?.sources ?? [])
+                                       sources: pages[slug]?.sources ?? [],
+                                       sourceChunks: pages[slug]?.sourceChunks ?? [])
         }
         // 系列变体收敛：`X-extended`、`X-extended2`、`X-2` 这类同主题续写页，
         // 在 base 页存在时并入 base（按行去重，保留唯一事实），再删变体文件。
@@ -1429,6 +1474,7 @@ public final class WikiBuilder {
         // （实测 `malcolm-purcell` 与 `malcolm-purcell-extended` 两页各 20KB）。
         var merged: [String: String] = [:]
         var mergedSources: [String: Set<String>] = [:]
+        var mergedChunkRefs: [String: [WikiChunkRef]] = [:]
         var variantSlugs: [String] = []
         for slug in pages.keys.sorted() {
             guard let base = Self.seriesVariantBase(slug),
@@ -1446,15 +1492,27 @@ public final class WikiBuilder {
             merged[base] = markdown
             mergedSources[base, default: []].formUnion(basePage.sources)
             mergedSources[base, default: []].formUnion(variantPage.sources)
+            var seenRef = Set(mergedChunkRefs[base, default: []].map { $0.chunkID })
+            for ref in basePage.sourceChunks + variantPage.sourceChunks
+            where seenRef.insert(ref.chunkID).inserted {
+                mergedChunkRefs[base, default: []].append(ref)
+            }
             variantSlugs.append(slug)
             variantsMerged += 1
         }
         for (base, markdown) in merged {
             let path = (pagesDirectory as NSString).appendingPathComponent("\(base).md")
-            try? markdown.write(toFile: path, atomically: true, encoding: .utf8)
-            pages[base] = ExistingPage(markdown: markdown,
+            let assembled = Self.assembleMarkdown(
+                slug: base,
+                page: ParsedPage(slug: base, markdown: markdown,
+                                 description: pages[base]?.description ?? ""),
+                sources: mergedSources[base] ?? [],
+                sourceChunks: mergedChunkRefs[base] ?? [])
+            try? assembled.write(toFile: path, atomically: true, encoding: .utf8)
+            pages[base] = ExistingPage(markdown: assembled,
                                        description: pages[base]?.description ?? "",
-                                       sources: mergedSources[base] ?? [])
+                                       sources: mergedSources[base] ?? [],
+                                       sourceChunks: mergedChunkRefs[base] ?? [])
         }
         for slug in variantSlugs {
             let path = (pagesDirectory as NSString).appendingPathComponent("\(slug).md")
@@ -1497,7 +1555,8 @@ public final class WikiBuilder {
             let (frontmatter, _) = WikiPageParser.splitFrontmatter(content)
             pages[slug] = ExistingPage(markdown: content,
                                        description: record.description,
-                                       sources: Set(parseSources(fromFrontmatter: frontmatter)))
+                                       sources: Set(parseSources(fromFrontmatter: frontmatter)),
+                                       sourceChunks: record.sourceChunks)
         }
         return pages
     }
@@ -1774,7 +1833,8 @@ public final class WikiBuilder {
             if newMarkdown != pages[slug]?.markdown {
                 pages[slug] = ExistingPage(markdown: newMarkdown,
                                            description: pages[slug]?.description ?? "",
-                                           sources: pages[slug]?.sources ?? [])
+                                           sources: pages[slug]?.sources ?? [],
+                                           sourceChunks: pages[slug]?.sourceChunks ?? [])
                 try? newMarkdown.write(
                     toFile: (pagesDirectory as NSString).appendingPathComponent("\(slug).md"),
                     atomically: true, encoding: .utf8)
@@ -1796,11 +1856,22 @@ public final class WikiBuilder {
             aliases: aliasesToAdd)
 
         let intoSources = (pages[into]?.sources ?? []).union(pages[from]?.sources ?? [])
-        pages[into] = ExistingPage(markdown: newInto,
+        var intoChunks = pages[into]?.sourceChunks ?? []
+        var seenIntoChunk = Set(intoChunks.map { $0.chunkID })
+        for ref in pages[from]?.sourceChunks ?? [] where seenIntoChunk.insert(ref.chunkID).inserted {
+            intoChunks.append(ref)
+        }
+        let assembledInto = Self.assembleMarkdown(
+            slug: into,
+            page: ParsedPage(slug: into, markdown: newInto,
+                             description: pages[into]?.description ?? ""),
+            sources: intoSources, sourceChunks: intoChunks)
+        pages[into] = ExistingPage(markdown: assembledInto,
                                    description: pages[into]?.description ?? "",
-                                   sources: intoSources)
+                                   sources: intoSources,
+                                   sourceChunks: intoChunks)
         pages.removeValue(forKey: from)
-        try? newInto.write(toFile: intoPath, atomically: true, encoding: .utf8)
+        try? assembledInto.write(toFile: intoPath, atomically: true, encoding: .utf8)
         try? FileManager.default.removeItem(atPath: fromPath)
     }
 

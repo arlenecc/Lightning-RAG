@@ -1299,7 +1299,38 @@ public final class VectorStore: @unchecked Sendable {
         return rows?.compactMap { $0["source"]?.stringValue } ?? []
     }
 
-    /// 单个来源实际入库的切片数，用于校验 manifest 的完成状态。
+    /// 按 `chunks.id` 精确回读切片（wiki 词条来源切片溯源用）。
+    /// 返回顺序与输入 `ids` 一致；不存在的 id 跳过。分数为 0（非检索命中）。
+    public func chunks(withIDs ids: [String], limit: Int = 256) throws -> [SearchHit] {
+        guard !ids.isEmpty, limit > 0 else { return [] }
+        lock.lock(); defer { lock.unlock() }
+        let wanted = Array(ids.prefix(limit))
+        var byID: [String: (rowID: Int64, chunk: HydratedChunk)] = [:]
+        var index = 0
+        while index < wanted.count {
+            let batch = Array(wanted[index..<min(index + deleteBatchSize, wanted.count)])
+            let placeholders = Array(repeating: "?", count: batch.count).joined(separator: ",")
+            let sql = """
+            SELECT rowid, id, text, source, chunk_index, heading
+            FROM \(Self.chunksTable) WHERE id IN (\(placeholders))
+            """
+            try db.stream(sql, batch.map { SQLValue.text($0) }) { row in
+                guard let id = row.text(1) else { return true }
+                byID[id] = (row.int(0), HydratedChunk(
+                    text: row.text(2) ?? "", source: row.text(3) ?? "",
+                    chunkIndex: Int(row.int(4)), heading: row.text(5) ?? ""))
+                return true
+            }
+            index += batch.count
+        }
+        return wanted.compactMap { id -> SearchHit? in
+            guard let hit = byID[id] else { return nil }
+            return SearchHit(rowID: hit.rowID, text: hit.chunk.text,
+                             source: hit.chunk.source, chunkIndex: hit.chunk.chunkIndex,
+                             heading: hit.chunk.heading, score: 0)
+        }
+    }
+
     public func chunkCount(source: String) -> Int {
         let value = try? db.scalar(
             "SELECT COUNT(*) FROM \(Self.chunksTable) WHERE source = ?",

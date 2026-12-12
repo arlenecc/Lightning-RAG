@@ -20,15 +20,54 @@ public struct WikiPageRecord: Sendable, Equatable {
     public var body: String
     /// frontmatter 的 description（生成 _index.md 用；不参与检索权重）。
     public var description: String
+    /// 本词条蒸馏自的来源切片引用（frontmatter `source_chunks`）。
+    /// 用于在 wiki 检索命中后精确定位回原文本切片，供双轨检索与气泡展示。
+    public var sourceChunks: [WikiChunkRef]
 
     public init(filePath: String, title: String, tags: [String] = [],
-                links: [String] = [], body: String = "", description: String = "") {
+                links: [String] = [], body: String = "", description: String = "",
+                sourceChunks: [WikiChunkRef] = []) {
         self.filePath = filePath
         self.title = title
         self.tags = tags
         self.links = links
         self.body = body
         self.description = description
+        self.sourceChunks = sourceChunks
+    }
+}
+
+/// 一条 wiki 词条的来源切片引用。
+/// `chunkID` 是 `chunks.id`（`<hashSource>_<chunkIndex>`），可在原文库按 id 精确定位；
+/// `source` / `heading` 冗余保存，避免 reverse-lookup 以便气泡直接展示。
+public struct WikiChunkRef: Sendable, Equatable, Codable {
+    public var chunkID: String
+    public var source: String
+    public var heading: String
+
+    public init(chunkID: String, source: String, heading: String = "") {
+        self.chunkID = chunkID
+        self.source = source
+        self.heading = heading
+    }
+
+    /// frontmatter 编码：JSON → UTF8 → Base64。Base64 只含字母数字与 +/=，
+    /// 不含引号/逗号/方括号，避免嵌套转义在 flow list / block list 里被拆坏
+    /// （中文路径常含顿号、书名含引号，真机已踩过 sources 被拆坏的坑）。
+    public var frontmatterValue: String {
+        let obj: [String: String] = ["id": chunkID, "source": source, "heading": heading]
+        guard let data = try? JSONSerialization.data(withJSONObject: obj,
+                                                      options: [.sortedKeys]) else { return "" }
+        return data.base64EncodedString()
+    }
+
+    public init?(frontmatterValue: String) {
+        guard let data = Data(base64Encoded: frontmatterValue),
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: String],
+              let id = obj["id"], !id.isEmpty else { return nil }
+        self.chunkID = id
+        self.source = obj["source"] ?? ""
+        self.heading = obj["heading"] ?? ""
     }
 }
 
@@ -84,10 +123,42 @@ public enum WikiPageParser {
         var dedupedTags: [String] = []
         var seenTags = Set<String>()
         for tag in tags where seenTags.insert(tag).inserted { dedupedTags.append(tag) }
+        let sourceChunks = Self.parseSourceChunks(frontmatter)
         return WikiPageRecord(filePath: filePath,
                               title: explicitTitle ?? nameSlug ?? stem,
                               tags: dedupedTags, links: links, body: cleaned,
-                              description: pageDescription)
+                              description: pageDescription,
+                              sourceChunks: sourceChunks)
+    }
+
+    /// 解析 frontmatter 的 `source_chunks`（每行一个 JSON 对象，或 flow list）。
+    public static func parseSourceChunks(_ frontmatter: [String]) -> [WikiChunkRef] {
+        var refs: [WikiChunkRef] = []
+        var seen = Set<String>()
+        var collecting = false
+        for line in frontmatter {
+            if let (key, value) = parseFrontmatterField(line) {
+                collecting = (key == "source_chunks")
+                if collecting, !value.isEmpty {
+                    // flow list: ["{...}", "{...}"]；逐项解 JSON。
+                    for raw in splitListQuoted(value) {
+                        guard let ref = WikiChunkRef(frontmatterValue: raw),
+                              seen.insert(ref.chunkID).inserted else { continue }
+                        refs.append(ref)
+                    }
+                }
+                continue
+            }
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if collecting, trimmed.hasPrefix("-") {
+                let raw = String(trimmed.dropFirst()).trimmingCharacters(in: .whitespaces)
+                    .trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+                guard let ref = WikiChunkRef(frontmatterValue: raw),
+                      seen.insert(ref.chunkID).inserted else { continue }
+                refs.append(ref)
+            }
+        }
+        return refs
     }
 
     // MARK: Frontmatter

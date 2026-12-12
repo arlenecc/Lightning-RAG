@@ -100,7 +100,7 @@ public struct RAGCitation: Sendable, Identifiable, Equatable {
     public var text: String
     /// 最终分数（RRF 融合值或 rerank 语义分）。
     public var score: Double
-    /// 是否为进模型上下文、供模型参考总结的 top-1 切片。
+    /// 是否进模型上下文供总结。wiki 双轨模式下 wiki top-1 与原文 top-1 均为 true。
     public var isPrimary: Bool
 
     public init(id: String, rank: Int, source: String, heading: String = "",

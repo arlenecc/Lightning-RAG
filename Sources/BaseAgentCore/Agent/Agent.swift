@@ -1143,52 +1143,50 @@ public final class Agent: @unchecked Sendable {
                 for await r in group { if let r { collected.append(r) } }
                 return collected
             }
-            // 展平引用（id 加 zoneID 前缀防跨库同名词条冲突），按分数降序取 topK。
-            var flat: [(zoneID: String, zoneName: String, citation: RAGCitation)] = []
-            for (zoneID, zoneName, outcome) in results {
+            // 展平引用（id 加 zoneID + 轨道前缀防跨库冲突）。wiki 双轨检索后
+            // 每个分区都有「wiki top3 + 原文 top3 + 词条来源切片」共多条气泡，
+            // 这里按分区收集**全部**气泡，不再按 score 截断到 topK——截断会丢掉
+            // 用户要求展示的来源切片。上下文沿用每分区 engine 已组装好的双轨
+            // context（含 wiki top1、原文 top1、核心观点句）。
+            var citations: [RAGCitation] = []
+            var contextSections: [String] = []
+            var seenCitationIDs = Set<String>()
+            // 按分区最高分排序，消除 task group 完成顺序带来的不稳定；
+            // 每个分区 context 限 8000 字符，避免 N 个分区拼起来把 30k 预算
+            // 一次吃光（内核 L1 会把超长工具结果整段裁掉，排在后面的分区
+            // 连同核心观点句会静默丢失）。
+            let ordered = results.sorted { lhs, rhs in
+                if lhs.2.maxScore == rhs.2.maxScore { return lhs.1 < rhs.1 }
+                return lhs.2.maxScore > rhs.2.maxScore
+            }
+            for (zoneID, zoneName, outcome) in ordered {
+                guard !outcome.citations.isEmpty else { continue }
+                let zoneContext = String(outcome.context.prefix(8_000))
+                contextSections.append("""
+                【分区：\(zoneName)】
+                \(zoneContext)
+                """)
                 for c in outcome.citations {
-                    flat.append((zoneID: zoneID, zoneName: zoneName, citation: c))
+                    let id = "\(zoneID)|\(c.id)"
+                    guard seenCitationIDs.insert(id).inserted else { continue }
+                    citations.append(RAGCitation(
+                        id: id, rank: citations.count + 1,
+                        source: c.source, heading: c.heading, text: c.text,
+                        score: c.score, isPrimary: c.isPrimary))
                 }
             }
-            flat.sort { $0.citation.score > $1.citation.score }
-            let picked = Array(flat.prefix(max(1, topK)))
-            guard !picked.isEmpty else {
+            guard !citations.isEmpty else {
                 // 全部零命中：透传首个分区的提示文案（含未构建指引）。
                 let hint = results.first?.2.context ?? "（wiki 检索无命中）"
                 return RAGRetrievalOutcome(context: hint, citations: [])
             }
-            var citations: [RAGCitation] = []
-            var contextSections: [String] = []
-            for (i, item) in picked.enumerated() {
-                let c = item.citation
-                citations.append(RAGCitation(
-                    id: "\(item.zoneID)|\(c.id)", rank: i + 1,
-                    source: c.source, heading: c.heading, text: c.text,
-                    score: c.score, isPrimary: i == 0))
-                if i == 0 {
-                    contextSections.append("""
-                    【wiki 词条 #1】\(c.source)（\(c.heading)｜分区：\(item.zoneName)）
-                    \(c.text)
-                    """)
-                } else {
-                    // 摘要用 parse 提取的 description/正文，避免把 frontmatter
-                    // YAML 原文（--- name: …）当成描述喂给模型。
-                    let record = WikiPageParser.parse(markdown: c.text, filePath: c.id)
-                    let summary = record.description.isEmpty
-                        ? String(record.body.prefix(160)) : record.description
-                    contextSections.append("""
-                    【wiki 词条 #\(i + 1)】\(c.source)（\(c.heading)｜分区：\(item.zoneName)）
-                    描述：\(summary)
-                    """)
-                }
-            }
             AgentLog.info("[multi-zone] wiki 联合检索：\(results.count) 分区命中 "
-                + "\(picked.count) 条，总耗时 \(Int(Date().timeIntervalSince(wikiStarted) * 1000))ms")
+                + "\(citations.count) 条气泡，总耗时 \(Int(Date().timeIntervalSince(wikiStarted) * 1000))ms")
             return RAGRetrievalOutcome(
                 context: contextSections.joined(separator: "\n\n---\n\n"),
                 citations: citations,
-                maxScore: 1.0,
-                relevanceConfirmed: true)
+                maxScore: results.map { $0.2.maxScore }.max() ?? 1.0,
+                relevanceConfirmed: results.contains { $0.2.relevanceConfirmed })
         }
         let started = Date()
         // 前置选库：轻量 FTS 探查，零命中的无关库直接跳过（用户显式定向时不过滤）。

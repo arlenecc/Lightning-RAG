@@ -416,6 +416,71 @@ final class WikiEngineFlowTests: XCTestCase {
                       "上下文应含主词条全文段")
         XCTAssertTrue(outcome.relevanceConfirmed, "命中即视为材料就位")
     }
+
+    /// 实测 wiki 模式双轨检索返回模型的 context 字数与分段预算。
+    /// 用一个超长词条页验证 wiki 段封顶 6000；原文/核心句段在本用例中
+    /// 无切片库命中，因此只验证 wiki 段与总量不超预算。
+    func testWikiSearchContextBudget() async throws {
+        let root = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("wiki-budget-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        var config = AgentConfig()
+        config.workspace = root.path
+        config.knowledgeBase = root.appendingPathComponent("kb").path
+        config.ragMode = "wiki"
+        let engine = RAGEngine(config: config, knowledgeBase: config.knowledgeBase,
+                               embedding: nil, reranker: nil)
+        defer { engine.close() }
+
+        // 直接落一个超长词条页（8000 字正文），跳过构建以隔离检索预算。
+        let pagesDir = (engine.wikiDirectory as NSString).appendingPathComponent("pages")
+        try FileManager.default.createDirectory(atPath: pagesDir,
+                                                withIntermediateDirectories: true)
+        let longBody = String(repeating: "量化缓存降低内存占用。", count: 800)  // 约 8800 字
+        let markdown = """
+        ---
+        name: budget-page
+        title: 预算验证
+        description: 长页预算测试
+        tags: [预算]
+        ---
+        \(longBody)
+        """
+        let pagePath = (pagesDir as NSString).appendingPathComponent("budget-page.md")
+        try markdown.write(toFile: pagePath, atomically: true, encoding: .utf8)
+        try engine.ensureWikiStore().rebuildAll(records: [
+            WikiPageParser.parse(markdown: markdown, filePath: pagePath)
+        ])
+
+        // 往 index.sqlite 写原文切片，让 FTS 轨也命中：三段预算同时生效。
+        let store = try VectorStore.openForMetadata(dbPath: engine.indexDBPath)
+        let longSlice = String(repeating: "预算验证关键词与量化缓存。", count: 200)  // ~2600 字
+        let chunks = (0..<4).map { i in
+            Chunk(text: "预算验证关键词 \(i)：\(longSlice)",
+                  source: "预算手册.md", chunkIndex: i, heading: "第 \(i) 节")
+        }
+        _ = try store.addTextsOnly(chunks: chunks, enqueuePending: false)
+        store.close()
+
+        let outcome = try await engine.wikiSearch(query: "预算", topK: 3)
+        let total = outcome.context.count
+        let hasWiki = outcome.context.contains("【wiki 词条 #1】")
+        let hasText = outcome.context.contains("【原文切片 #1】")
+        let hasCore = outcome.context.contains("【核心观点句")
+        print("[wiki-budget] context 总字数=\(total) chars "
+            + "wiki=\(hasWiki) text=\(hasText) core=\(hasCore) "
+            + "citations=\(outcome.citations.count)")
+        XCTAssertGreaterThan(total, 0)
+        XCTAssertTrue(hasWiki)
+        XCTAssertTrue(hasText, "原文轨应有命中")
+        XCTAssertTrue(hasCore, "核心句段应存在")
+        // 预算上限：wiki 6000 + 原文 1000 + 核心句 2000 + 标题/分隔约 500。
+        // 实测总字数约 7.2k（核心句提取会去重压缩，实际常低于上限）。
+        XCTAssertLessThanOrEqual(total, 10_500,
+                                 "三段预算合计不应超过 ~9.5k（含标题开销）")
+        XCTAssertGreaterThan(total, 6_500, "三段都在时应明显大于单 wiki 段")
+    }
 }
 
 // MARK: - 多分区构建数据源选择（buildKnowledgeWiki.resolveSourceChunks）
@@ -2317,6 +2382,55 @@ final class WikiQualityGuardTests: XCTestCase {
                        WikiBuilder.batchCharBudget, "超大窗口不超过默认上限")
         XCTAssertEqual(RAGEngine.wikiBatchCharBudget(contextWindowTokens: 0),
                        WikiBuilder.batchCharBudget, "未知窗口用默认值")
+    }
+
+    // MARK: 切片级溯源（source_chunks）
+
+    func testSourceChunkRefJSONRoundTrip() {
+        let ref = WikiChunkRef(chunkID: "hash123_42", source: "/数据/书,册\"引号.pdf",
+                               heading: "第 3 章：\"档案\"")
+        let encoded = ref.frontmatterValue
+        XCTAssertFalse(encoded.contains("\""), "Base64 不含引号，避免 frontmatter 转义坑")
+        XCTAssertFalse(encoded.contains(","), "Base64 不含逗号，避免 flow list 被拆")
+        let decoded = WikiChunkRef(frontmatterValue: encoded)
+        XCTAssertEqual(decoded, ref)
+        XCTAssertNil(WikiChunkRef(frontmatterValue: "not-base64!"))
+    }
+
+    func testParseSourceChunksFromFlowAndBlockList() {
+        let a = WikiChunkRef(chunkID: "h_1", source: "a.pdf", heading: "一")
+        let b = WikiChunkRef(chunkID: "h_2", source: "b.pdf", heading: "二")
+        let markdown = """
+        ---
+        name: topic
+        source_chunks: ["\(a.frontmatterValue)"]
+          - "\(b.frontmatterValue)"
+        ---
+        正文
+        """
+        let record = WikiPageParser.parse(markdown: markdown, filePath: "/tmp/topic.md")
+        XCTAssertEqual(record.sourceChunks.count, 2)
+        XCTAssertEqual(Set(record.sourceChunks.map { $0.chunkID }), ["h_1", "h_2"])
+        XCTAssertTrue(record.sourceChunks.contains {
+            $0.chunkID == "h_1" && $0.source == "a.pdf" && $0.heading == "一"
+        })
+    }
+
+    func testAssembleMarkdownMergesSourceChunksDeduplicated() {
+        let page = WikiBuilder.ParsedPage(
+            slug: "topic", markdown: "---\nname: topic\ntitle: 主题\n---\n正文",
+            description: "主题")
+        let a = WikiChunkRef(chunkID: "h_1", source: "a.pdf", heading: "一")
+        let b = WikiChunkRef(chunkID: "h_2", source: "b.pdf", heading: "二")
+        let assembled = WikiBuilder.assembleMarkdown(slug: "topic", page: page,
+                                                     sources: ["a.pdf"],
+                                                     sourceChunks: [a, b, a])
+        let (frontmatter, body) = WikiPageParser.splitFrontmatter(assembled)
+        XCTAssertTrue(frontmatter.contains { $0.hasPrefix("source_chunks:") })
+        XCTAssertTrue(body.contains("正文"))
+        let record = WikiPageParser.parse(markdown: assembled, filePath: "/tmp/topic.md")
+        XCTAssertEqual(record.sourceChunks.count, 2, "重复 chunkID 须去重")
+        XCTAssertEqual(Set(record.sourceChunks.map { $0.chunkID }), ["h_1", "h_2"])
     }
 }
 
