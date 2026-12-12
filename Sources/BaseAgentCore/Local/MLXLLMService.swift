@@ -1032,13 +1032,13 @@ public final class MLXLLMService: LLMService, PreloadableLLMService,
         }
     }
 
-    private struct WarmupTimeout: Error {}
+    struct WarmupTimeout: Error {}
 
     /// 给预热等待加墙钟超时。**不取消**预热 Task（GPU command buffer 一旦
     /// 提交无法取消，取消只会让 Swift 侧提前抛错、引用提前释放，反而更危险）。
     /// 用一个独立的 sleep Task 竞速：预热先完成就取消 sleep；sleep 先到就
     /// 返回超时，让调用方继续，预热 Task 仍在后台跑完并自行 defer 清理。
-    private static func awaitWarmupTask(
+    static func awaitWarmupTask(
         _ task: Task<Void, Error>, seconds: Double
     ) async throws {
         let timeoutTask = Task {
@@ -1053,6 +1053,13 @@ public final class MLXLLMService: LLMService, PreloadableLLMService,
                 do { try await timeoutTask.value; return 2 } catch { return 1 }
             }
             let first = await group.next() ?? 1
+            // 关键：先取消 timeoutTask 再 cancelAll。TaskGroup 退出时会隐式
+            // await 所有子任务结束；若只 cancelAll，取消的是「await timeoutTask
+            // 的子任务」而非 timeoutTask 本身，那个 sleep 不会被打断，group
+            // 仍要等满整个超时窗口（实测 120s 预热每次都被拖到超时才返回）。
+            // 直接取消 timeoutTask 让它的 sleep 立刻抛 CancellationError，
+            // 等待子任务随之返回，group 才能马上退出。
+            timeoutTask.cancel()
             group.cancelAll()
             return first
         }
