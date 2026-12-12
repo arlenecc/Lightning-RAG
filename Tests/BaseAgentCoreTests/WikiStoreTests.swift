@@ -984,24 +984,27 @@ final class WikiVerifierTests: XCTestCase {
         XCTAssertEqual(llmCalls, 0, "无切片不应发起 LLM 调用")
     }
 
-    /// 修复 pass：疑点页 → 依据切片重写；修复输出随元组返回（写回由调用方执行）。
+    /// 修复 pass：疑点页 → 逐句修改指令（correct 生效替换 / fact 不存在跳过），
+    /// 修复输出为「原 frontmatter + 机械替换后的正文」。
     func testVerifyRepairsIssuePages() async {
         var calls = 0
         let llm = WikiVerifier { _, _ in
             calls += 1
             return calls == 1
-                ? "{\"issues\":[{\"type\":\"contradicted\",\"fact\":\"页称 4GB\",\"detail\":\"切片称 8GB\"}]}"
-                : """
-                =====PAGE: kv-cache.md=====
-                ---
-                name: kv-cache
-                title: KV 缓存
-                description: 缓存量化
-                ---
-                KV cache 量化后需要 8GB 显存。
-                """
+                ? "{\"issues\":[{\"type\":\"contradicted\",\"fact\":\"量化后需要 4GB 显存。\",\"detail\":\"切片称 8GB\"}]}"
+                : "{\"edits\":[{\"fact\":\"量化后需要 4GB 显存。\",\"action\":\"correct\",\"replacement\":\"量化后需要 8GB 显存。\"},{\"fact\":\"正文里不存在的句子\",\"action\":\"correct\",\"replacement\":\"无效\"}]}"
         }
-        let pages = ["kv-cache": makePage("kv-cache", sources: ["书.md"], bodyChars: 100)]
+        let markdown = """
+        ---
+        name: kv-cache
+        title: KV 缓存
+        description: 缓存量化
+        ---
+        量化后需要 4GB 显存。
+        """
+        let pages = ["kv-cache": WikiBuilder.ExistingPage(markdown: markdown,
+                                                          description: "缓存量化",
+                                                          sources: Set(["书.md"]))]
         let chunks = [KnowledgeGraphStore.ChunkListItem(id: "c1", text: "量化后需要 8GB 显存。",
                                                         source: "书.md", heading: "")]
         let (summary, repairs) = await llm.verify(pages: pages, chunks: chunks,
@@ -1009,7 +1012,9 @@ final class WikiVerifierTests: XCTestCase {
         XCTAssertEqual(summary.issuePages, 1)
         XCTAssertEqual(repairs.count, 1)
         XCTAssertEqual(repairs[0].slug, "kv-cache")
-        XCTAssertTrue(repairs[0].markdown.contains("需要 8GB 显存"), "修复输出含改正后的事实")
+        XCTAssertTrue(repairs[0].markdown.contains("需要 8GB 显存"), "生效的替换已应用")
+        XCTAssertFalse(repairs[0].markdown.contains("4GB 显存"), "原句被替换")
+        XCTAssertTrue(repairs[0].markdown.hasPrefix("---\nname: kv-cache"), "frontmatter 原样保留")
         XCTAssertEqual(repairs[0].sources, Set(["书.md"]))
         // repair: false（默认）不产生修复输出。
         calls = 0
@@ -1074,6 +1079,124 @@ final class WikiVerifierTests: XCTestCase {
                                            randomSeed: 7, mode: .random(10))
         XCTAssertEqual(Set(first.pages.map { $0.slug }), Set(second.pages.map { $0.slug }),
                        "固定种子可复现")
+    }
+
+    /// 证据挑拣：与页正文词面相关的切片优先入选——预算装不下全部切片时，
+    /// 首段背景切片不该挤掉含事实的相关切片。
+    func testSourceSectionsRanksSlicesByRelevance() {
+        let slices = [
+            "本书是关于城市历史的通识读物，作者走访多地考察街道与社区。",
+            "加尔各答切特拉贫民窟的居民用 Go Code 获得了正式地址。",
+            "纽约市议会在 2018 年联合命名了 164 条街道。",
+        ]
+        let sections = WikiVerifier.sourceSections(
+            sources: ["书.md"],
+            slicesBySource: ["书.md": slices],
+            pageBody: "加尔各答切特拉贫民窟 Go Code 正式地址",
+            charBudget: 30)
+        let joined = sections.joined()
+        XCTAssertTrue(joined.contains("Go Code"), "相关切片入选")
+        XCTAssertFalse(joined.contains("通识读物"), "无关背景切片被挤出预算")
+    }
+
+    /// 修复指令解析与机械应用：correct 全量替换、annotate 加待复核、
+    /// fact 不存在跳过、非法指令剔除、keep 不动。
+    func testParseAndApplyClaimEdits() {
+        let output = """
+        {"edits":[
+          {"fact":"旧句 A","action":"correct","replacement":"新句 A"},
+          {"fact":"旧句 A","action":"annotate"},
+          {"fact":"旧句 B","action":"correct"},
+          {"fact":"","action":"annotate"},
+          {"fact":"旧句 C","action":"correct","replacement":""},
+          {"fact":"旧句 D","action":"annotate"},
+          {"fact":"旧句 E","action":"keep"},
+          {"fact":"旧句 F","action":"frobnicate"}
+        ]}
+        """
+        let edits = WikiVerifier.parseClaimEdits(output)
+        // 重复 fact 去重、correct 缺 replacement 剔除、keep/frobnicate 保留不生效项；
+        // 生效指令 3 条：A(correct)、A 之后的 D(annotate)、E(keep 不应用)。
+        // 解析结果：A(correct)、D(annotate)、E(keep)。
+        XCTAssertEqual(edits?.count, 3)
+        XCTAssertEqual(edits?[0].action, "correct")
+        XCTAssertEqual(edits?[0].replacement, "新句 A")
+        XCTAssertEqual(edits?[1].action, "annotate")
+        XCTAssertEqual(edits?[2].action, "keep")
+        let body = "开头。旧句 A 中段。旧句 B 结尾。旧句 D 旧句 E。"
+        let (edited, applied) = WikiVerifier.applyClaimEdits(body: body, edits: edits ?? [])
+        XCTAssertEqual(applied, 2, "keep 不计入生效数")
+        XCTAssertTrue(edited.contains("新句 A"))
+        XCTAssertTrue(edited.contains("旧句 D（待复核）"))
+        XCTAssertTrue(edited.contains("旧句 B"), "未标记内容原样保留")
+        // fact 不在正文里 → 整条跳过。
+        let (untouched, zero) = WikiVerifier.applyClaimEdits(
+            body: body, edits: [WikiVerifier.ClaimEdit(fact: "不存在的句子", action: "correct",
+                                                       replacement: "x")])
+        XCTAssertEqual(untouched, body)
+        XCTAssertEqual(zero, 0)
+    }
+
+    /// 疑点解析：同一事实只保留一条（去重）；超过单页上限截断。
+    func testParseIssuesDedupsAndCaps() {
+        let items = (0..<8).map { i in
+            "{\"type\":\"unverifiable\",\"fact\":\"事实 \(i)\",\"detail\":\"d\(i)\"}"
+        }.joined(separator: ",")
+        let duplicated = "{\"issues\":[\(items),\(items)]}"
+        let parsed = WikiVerifier.parseIssues(duplicated)
+        XCTAssertEqual(parsed?.count, WikiVerifier.maxIssuesPerPage, "超出单页上限截断")
+        XCTAssertTrue(parsed?.allSatisfy { !$0.isEmpty } ?? false)
+        // 同一事实重复报只留一条。
+        let two = WikiVerifier.parseIssues(
+            "{\"issues\":[{\"type\":\"outdated\",\"fact\":\"同一事实\",\"detail\":\"a\"},"
+                + "{\"type\":\"unverifiable\",\"fact\":\"同一事实\",\"detail\":\"b\"}]}")
+        XCTAssertEqual(two?.count, 1)
+        XCTAssertEqual(two?.first, "outdated: 同一事实 —— a", "保留首次出现")
+    }
+
+    /// 同意误报过滤：detail 大面积复述 fact 的 contradicted/outdated 被丢弃
+    /// （4B 模型把「找到了一致证据」误标成矛盾）；真正给出不同值的疑点保留。
+    func testParseIssuesFiltersAgreementMislabel() {
+        let output = """
+        {"issues":[
+          {"type":"contradicted","fact":"团队把地图印在塑料布上","detail":"来源切片：最初，这个团队把地图印在塑料布上，上面印着编码"},
+          {"type":"contradicted","fact":"页称需要 4GB 显存","detail":"切片称需要 8GB 显存"},
+          {"type":"outdated","fact":"截至 2015 年已有 2300 所房屋","detail":"截至 2015 年已有 2300 所房屋分配编码"}
+        ]}
+        """
+        let issues = WikiVerifier.parseIssues(output)
+        XCTAssertEqual(issues?.count, 1)
+        XCTAssertEqual(issues?.first, "contradicted: 页称需要 4GB 显存 —— 切片称需要 8GB 显存")
+    }
+
+    /// 修复兜底：LLM 修复输出无法解析时，机械为正文里逐字命中的
+    /// unverifiable 事实加（待复核）；无法解析也计入修复产出。
+    func testVerifyRepairFallsBackToMechanicalAnnotation() async {
+        var calls = 0
+        let llm = WikiVerifier { _, _ in
+            calls += 1
+            return calls == 1
+                ? "{\"issues\":[{\"type\":\"unverifiable\",\"fact\":\"页面断言 42 个单位。\",\"detail\":\"切片无此数值\"}]}"
+                : "完全不是 JSON 的修复输出"
+        }
+        let markdown = """
+        ---
+        name: kv-cache
+        title: KV 缓存
+        description: 缓存量化
+        ---
+        页面断言 42 个单位。
+        """
+        let pages = ["kv-cache": WikiBuilder.ExistingPage(markdown: markdown,
+                                                          description: "缓存量化",
+                                                          sources: Set(["书.md"]))]
+        let chunks = [KnowledgeGraphStore.ChunkListItem(id: "c1", text: "正文。",
+                                                        source: "书.md", heading: "")]
+        let (summary, repairs) = await llm.verify(pages: pages, chunks: chunks, repair: true)
+        XCTAssertEqual(summary.issuePages, 1)
+        XCTAssertEqual(repairs.count, 1, "无法解析时退化为机械标注")
+        XCTAssertTrue(repairs[0].markdown.contains("页面断言 42 个单位。（待复核）"))
+        XCTAssertNil(summary.repairFailures, "兜底成功不算修复失败")
     }
 }
 
@@ -2024,6 +2147,49 @@ final class WikiQualityGuardTests: XCTestCase {
         let pages = WikiBuilder.loadExistingPages(
             in: (dir as NSString).appendingPathComponent("pages"))
         XCTAssertEqual(Set(pages.keys), ["alpha", "beta", "gamma"])
+    }
+
+    /// 格式恢复重试：首轮输出无分隔符无法解析时附加格式约束重试一次，
+    /// 重试产出合法词条页 → 批次不记失败。
+    func testBuildRetriesUnparseableRoundWithFormatNudge() async throws {
+        let dir = NSTemporaryDirectory() + "wiki-format-\(UUID().uuidString.prefix(8))"
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let chunk = KnowledgeGraphStore.ChunkListItem(id: "c1", text: "切片正文。",
+                                                      source: "doc.md", heading: "")
+        var calls = 0
+        let builder = WikiBuilder(wikiDirectory: dir) { messages, _ in
+            calls += 1
+            if calls == 1 {
+                return "这是一段前言文字，没有词条页分隔符，也没有 frontmatter。"
+            }
+            XCTAssertTrue(messages.last?.content.contains("=====PAGE:") ?? false,
+                          "重试轮附加格式约束")
+            return "=====PAGE: alpha=====\n---\nname: alpha\ntitle: alpha\n"
+                + "description: 词条\n---\n" + String(repeating: "事实句内容，", count: 8)
+        }
+        let stats = await builder.build(sourceChunks: [chunk], roundsPerBatch: 2)
+        XCTAssertEqual(calls, 2, "首轮解析失败后重试一次")
+        XCTAssertEqual(stats.failedBatches, 0, "重试成功不算失败批次")
+        XCTAssertEqual(stats.pagesWritten, 1)
+    }
+
+    /// 格式重试仍无法解析 → 记一次失败批次（不重复计数）。
+    func testBuildCountsFailedBatchWhenFormatRetryAlsoFails() async throws {
+        let dir = NSTemporaryDirectory() + "wiki-format2-\(UUID().uuidString.prefix(8))"
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        let chunk = KnowledgeGraphStore.ChunkListItem(id: "c1", text: "切片正文。",
+                                                      source: "doc.md", heading: "")
+        var calls = 0
+        let builder = WikiBuilder(wikiDirectory: dir) { _, _ in
+            calls += 1
+            return "依然是无法解析的普通文字。"
+        }
+        let stats = await builder.build(sourceChunks: [chunk], roundsPerBatch: 2)
+        XCTAssertEqual(calls, 2, "首轮失败后格式重试一次")
+        XCTAssertEqual(stats.failedBatches, 1, "重试仍失败记一次失败批次")
+        XCTAssertEqual(stats.pagesWritten, 0)
     }
 
     /// 同主题收敛：同一主题被写成不同 slug 时收敛到一个页（真机实测一本书

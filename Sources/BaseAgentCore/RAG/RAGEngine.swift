@@ -1586,7 +1586,9 @@ public final class RAGEngine {
         let pagesDir = (wikiDirectory as NSString).appendingPathComponent("pages")
         var allPages = WikiBuilder.loadExistingPages(in: pagesDir)
         if !Task.isCancelled, stats.pagesWritten > 0 || stats.mergesApplied > 0 {
-            let verifier = WikiVerifier { messages, shouldCancel in
+            let verifier = WikiVerifier(
+                evidenceCharBudget: Self.wikiBatchCharBudget(
+                    contextWindowTokens: service.contextWindow)) { messages, shouldCancel in
                 await Self.collectWikiOutput(service: service, messages: messages,
                                              shouldCancel: shouldCancel)
             }
@@ -1747,7 +1749,9 @@ public final class RAGEngine {
             chunks.append(contentsOf: extraChunkRefs.filter { !known.contains($0.id) })
         }
         let service = selection.service
-        let verifier = WikiVerifier { messages, shouldCancel in
+        let verifier = WikiVerifier(
+            evidenceCharBudget: Self.wikiBatchCharBudget(
+                contextWindowTokens: service.contextWindow)) { messages, shouldCancel in
             await Self.collectWikiOutput(service: service, messages: messages,
                                          shouldCancel: shouldCancel)
         }

@@ -219,6 +219,12 @@ public final class WikiBuilder {
             // 多轮补抽：一轮只抽到「模型这一轮愿意写的那几页」。每轮都带上
             // 最新词条清单（含上一轮产出），所以只会补新主题；某轮无新页即停。
             var round = 0
+            // 上一轮输出全被拒（复写/变短）时，下一轮附加「只写新主题」约束；
+            // 首轮输出解析失败时，附加格式约束重试一次（真机批次 3-4 因漏写
+            // 分隔符/被截断整批报废，那些章节的主题全部丢失）。
+            var nudge: String?
+            var formatRetried = false
+            var failedCounted = false
             while round < max(1, roundsPerBatch) {
                 // 补抽轮才开始前查一次取消（首轮的取消由批次循环负责，避免
                 // 多消耗调用方的取消检查次数）。
@@ -230,12 +236,15 @@ public final class WikiBuilder {
                 let roundStart = Date()
                 let output = await generate(Self.extractionMessages(batch: batch,
                                                                     existing: pages,
-                                                                    docOutlines: docOutlines),
+                                                                    docOutlines: docOutlines,
+                                                                    nudge: nudge),
                                             shouldCancel)
+                nudge = nil
                 batchSeconds += Int(Date().timeIntervalSince(roundStart))
                 let trimmed = output.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !trimmed.isEmpty else {
-                    if round == 1 {
+                    if round == 1 && !failedCounted {
+                        failedCounted = true
                         stats.failedBatches += 1
                         log?("[wiki] 批次 \(index + 1) 输出为空（取消或调用失败），跳过")
                     }
@@ -266,7 +275,17 @@ public final class WikiBuilder {
                     log?("[wiki] 批次 \(index + 1) 输出顶到止损线，丢弃被截断的尾页")
                 }
                 guard !parsed.isEmpty else {
-                    if round == 1 {
+                    if round == 1, !formatRetried, !trimmed.isEmpty {
+                        formatRetried = true
+                        nudge = "上一轮输出不符合词条页格式，没有被解析，没有落盘任何内容。"
+                            + "重新输出时严格遵守：第一个字符就是 =====PAGE: <slug>.md====="
+                            + " 分隔符（前面不许有任何文字），每个词条页之间也用该分隔符"
+                            + "隔开，每页以 --- YAML frontmatter 开头；总输出 ≤6000 字符，"
+                            + "写 2-3 个最精炼的词条页就停。"
+                        continue
+                    }
+                    if !failedCounted {
+                        failedCounted = true
                         stats.failedBatches += 1
                         log?("[wiki] 批次 \(index + 1) 未解析出可用词条页（输出格式不符或被截断）")
                     }
@@ -277,6 +296,7 @@ public final class WikiBuilder {
                     batchPrinted = true
                 }
                 var writtenThisRound = 0
+                var rejectedThisRound = 0
                 for rawPage in parsed {
                     var page = rawPage
                     // 单页复读截尾：批次级 trimLoopTail 只管输出尾部，页面不在
@@ -321,6 +341,7 @@ public final class WikiBuilder {
                                                        newBody: newBody)
                         if metrics.coverage >= 0.85 && metrics.novelty <= 0.15 {
                             stats.duplicateEmissions += 1
+                            rejectedThisRound += 1
                             log?("[wiki] 跳过 \(fileName)：疑似复写已有词条"
                                 + "（覆盖 \(Int(metrics.coverage * 100))%，"
                                 + "新增 \(Int(metrics.novelty * 100))%），拒绝落盘")
@@ -332,6 +353,7 @@ public final class WikiBuilder {
                     if let old = pages[slug],
                        Self.shouldSkipOverwrite(oldBody: Self.bodyText(old.markdown),
                                                 newBody: newBody) {
+                        rejectedThisRound += 1
                         log?("[wiki] 跳过 \(fileName)：新输出比已有正文明显变短，拒绝覆写防丢事实")
                         continue
                     }
@@ -360,11 +382,25 @@ public final class WikiBuilder {
                 if max(1, roundsPerBatch) > 1 {
                     log?("[wiki] 批次 \(index + 1) 第 \(round) 轮："
                         + "输出 \(trimmed.count) 字符，\(parsed.count) 页，"
-                        + "新增 \(writtenThisRound) 页")
+                        + "新增 \(writtenThisRound) 页"
+                        + (rejectedThisRound > 0 ? "，拒写改写 \(rejectedThisRound)" : ""))
                 }
-                // 本轮没有新主题页 = 本批已抽净（模型只会重复/改写清单里的页）；
-                // 输出撞线说明本轮已在退化，补抽没有指望，一并停止。
-                if writtenThisRound == 0 || hitOutputCap { break }
+                // 本轮没有新主题页时区分两种情况：输出撞线说明已在退化，停止；
+                // 全部被拒（复写/变短改写）说明模型卡在改写已有词条上——预算内
+                // 再给一轮并附「只写新主题」约束（真机验证里批次 3-5 的补抽轮
+                // 全是这种死轮，约束后有机会转向未覆盖主题）。没有新页也没有
+                // 改写（GAPS 收尾/纯空壳）= 本批已抽净，正常停止。
+                if hitOutputCap { break }
+                if writtenThisRound == 0 {
+                    if round < max(1, roundsPerBatch), rejectedThisRound > 0 {
+                        nudge = "上一轮输出的词条全部是已有词条的改写或复写，已被全部拒写，"
+                            + "没有落盘任何内容。这一轮严禁输出清单里已有的主题："
+                            + "只从本批切片里找尚未覆盖的新主题建页；"
+                            + "确实没有新主题就只输出 GAPS 段收尾。"
+                        continue
+                    }
+                    break
+                }
             }
             guard batchPrinted else { continue }
             // 耗时与输出长度留痕：构建慢时可直接看到瓶颈（输出越长越慢）。
@@ -442,7 +478,8 @@ public final class WikiBuilder {
            description: <一句话说明本页覆盖什么、何时该读>
            tags: [标签1, 标签2]
            ---
-        2. 正文写「当前理解」的事实句（编号/数值/命令/版本/因果机制），不写叙事过程；保留文档间的冲突：两侧都说并显式标记 `CONFLICT: <来源A> 说 …；<来源B> 说 …`，不得擅自裁决。
+        2. 正文写「当前理解」的事实句（编号/数值/命令/版本/因果机制），不写叙事过程；保留文档间的冲突：两侧都说且说法确实不同时用 `CONFLICT: <来源A> 说 …；<来源B> 说 …` 并列，不得擅自裁决。
+           CONFLICT 只用于说法确实不同的场合：切片证据与说法一致、或只是不同侧面对同一事实的补充，都直接写事实句，不要标 CONFLICT（「两者内容一致」不是冲突）。
            只记录切片明确陈述的事实：不得写「知识库中没有任何文档提到 X」这类全局缺失断言；确有必要时写「本批文档未提及 X」。
         3. 引用其它词条覆盖的主题时用双链 [[slug]]，slug 用目标页的 name。
         4. 已有词条不重写：清单里出现的 slug 一律不要用 =====PAGE: 重新输出——
@@ -463,7 +500,8 @@ public final class WikiBuilder {
         ## 输出预算（严格遵守）
         9. 词条页总量 ≤ 6000 字符：优先写信息密度最高、与已有词条不重复的词条；
            预算将尽就停止输出，不要赶工写残页或复述切片原文。剩余切片交给后续批次处理。
-           词条页之后的缺口清单不计入该预算。
+           输出超过止损线（约 8000 字符）时尾部词条页会被整体丢弃；写 2-3 个
+           精炼词条就停是安全的。词条页之后的缺口清单不计入该预算。
 
         ## 缺口标记（最后输出，可选）
         10. 若本批切片提到了某问题，但答案不在本批（需要知识库其它文档才能回答），
@@ -488,7 +526,8 @@ public final class WikiBuilder {
            时按新事实就地更新，不要把旧条目堆在后面；正文其余部分仍须保留全部旧事实。
 
         ## 输出格式（严格遵守）
-        每个词条页之间用一行分隔符隔开：
+        每个词条页之间用一行分隔符隔开；输出从第一个字符起就是分隔符，前面
+        不许有任何前言、说明或代码围栏：
         =====PAGE: <slug>.md=====
         （YAML frontmatter + markdown 正文）
 
@@ -508,12 +547,16 @@ public final class WikiBuilder {
 
     /// 组装一次批次的 messages：system SOP + user（已有词条清单 + 来源目录树
     /// + 切片数据）。
+    /// `nudge`：补抽轮的追加约束。真机验证显示批次 3-5 的补抽轮模型只肯改写
+    /// 已有词条（全部被护栏拒写，等于白跑一轮）；上一轮全被拒时带这条约束
+    /// 重试，把死轮变成「只找新主题」的有效轮。
     /// 切片内容包在数据边界里（与内核工具结果同款协议），防切片正文注入指令；
     /// 目录树是索引期生成的可信内容，放在边界外。
     static func extractionMessages(
         batch: [KnowledgeGraphStore.ChunkListItem],
         existing: [String: ExistingPage],
-        docOutlines: [String: String] = [:]
+        docOutlines: [String: String] = [:],
+        nudge: String? = nil
     ) -> [ChatMessage] {
         var sections: [String] = []
         let batchSources = Set(batch.map { $0.source })
@@ -580,8 +623,12 @@ public final class WikiBuilder {
             section += ToolDataBoundary.wrap(name: source, content: body)
             sections.append(section)
         }
-        sections.append("=== 任务 ===\n阅读以上切片，按 system 规范输出新主题的 wiki 词条页；"
-            + "已有词条不要重写；答不了的问题写缺口清单。")
+        var task = "=== 任务 ===\n阅读以上切片，按 system 规范输出新主题的 wiki 词条页；" +
+            "已有词条不要重写；答不了的问题写缺口清单。"
+        if let nudge, !nudge.isEmpty {
+            task += "\n\n补充约束（上一轮输出全部被拒写）：\n\(nudge)"
+        }
+        sections.append(task)
         return [
             ChatMessage(role: .system, content: extractionSystemPrompt()),
             ChatMessage(role: .user, content: sections.joined(separator: "\n\n")),
@@ -1000,6 +1047,8 @@ public final class WikiBuilder {
            长词条开头的 `## 当前图景` 是当前值摘要；完整历史与冲突细节在正文。
         5. 本 wiki 是构建时刻的快照，可能滞后于知识库最新内容：对任务关键的事实，
            回答前先用原始文档复核。
+        6. 句尾的（待复核）标记表示质检未能在来源切片中找到依据的断言：引用前
+           先核对原文。
 
         ## 布局
         - _index.md 与本文件是 wiki 元信息，不属于词条。
