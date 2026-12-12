@@ -856,9 +856,20 @@ public final class Agent: @unchecked Sendable {
                         // 若某分区从未被刷新（新配置/刚启动），cachedStatus 为 nil
                         // 会让该分区从总览中静默消失，模型就会编造分区名与文档数。
                         let st = e.status()
+                        let sources = st["sources"]?.arrayValue?.compactMap(\.stringValue) ?? []
+                        // 文档数/切片数不能只看 status：
+                        // ① sources 受 sourceLimit=256 截断，几千文档的分区会误报成 256；
+                        // ② 大库被后台回填持续占用 searchLock 时 status 超时返回跳过
+                        //    快照（chunks/source_count 全 0），但库里确有数据。
+                        // manifest 记录每个文件完整入库的切片数，不取 searchLock，
+                        // 用它与 status 取较大值兜底，避免误报「0 切片 0 文档」。
+                        let manifest = e.manifestCounts()
+                        let reportedChunks = st["chunks_stored"]?.intValue ?? 0
+                        let reportedDocs = st["source_count"]?.intValue ?? 0
                         return (name: zone.name,
-                                chunks: st["chunks_stored"]?.intValue ?? 0,
-                                sources: st["sources"]?.arrayValue?.compactMap(\.stringValue) ?? [])
+                                chunks: max(reportedChunks, manifest.chunks),
+                                sourceCount: max(reportedDocs, manifest.documents, sources.count),
+                                sources: sources)
                     }
                 },
                 skillJudge: skillJudge,

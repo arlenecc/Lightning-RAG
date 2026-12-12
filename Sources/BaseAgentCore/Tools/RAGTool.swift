@@ -337,7 +337,8 @@ public final class RagStatusTool: AgentTool {
 
     private let engine: RAGEngine
     /// 多分区概览提供者：非空时在每个分区 status 后追加总览（名字/切片/文档）。
-    public typealias ZoneSummaryProvider = () -> [(name: String, chunks: Int, sources: [String])]
+    public typealias ZoneSummaryProvider = () -> [(name: String, chunks: Int,
+                                                    sourceCount: Int, sources: [String])]
     private let zoneSummaryProvider: ZoneSummaryProvider?
 
     public init(config: AgentConfig,
@@ -387,14 +388,17 @@ public final class RagStatusTool: AgentTool {
             var totalDocs = 0
             for s in zoneSummaries {
                 totalChunks += s.chunks
-                totalDocs += s.sources.count
+                // 文档数用 source_count（manifest 条目数），不能用 sources.count：
+                // status 的 sources 受 sourceLimit=256 截断，几千文档的分区会
+                // 被误报成 256。sources 只用于列举前 10 个文档名。
+                totalDocs += s.sourceCount
                 overview.append("")
-                overview.append("【\(s.name)】\(s.chunks) 切片，\(s.sources.count) 文档")
+                overview.append("【\(s.name)】\(s.chunks) 切片，\(s.sourceCount) 文档")
                 for source in s.sources.prefix(10) {
                     overview.append("  - \((source as NSString).lastPathComponent)")
                 }
-                if s.sources.count > 10 {
-                    overview.append("  …（仅显示前 10 个，共 \(s.sources.count) 个）")
+                if s.sourceCount > 10 {
+                    overview.append("  …（仅显示前 10 个，共 \(s.sourceCount) 个）")
                 }
             }
             overview.insert("合计：\(totalChunks) 切片 / \(totalDocs) 文档", at: 1)

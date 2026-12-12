@@ -6204,6 +6204,24 @@ public final class RAGEngine {
             log: log)
     }
 
+    /// 从 manifest 统计「文档数」与「切片数」，不打开向量库、不取 searchLock。
+    /// 供多分区概览在 status 超时（大库被回填持续占用锁）时兜底：manifest
+    /// 记录每个文件的完整入库切片数，是文档数/切片数的可靠来源。
+    /// 只计完整入库（complete != false）且非重复副本、非丢弃的来源。
+    public func manifestCounts() -> (documents: Int, chunks: Int) {
+        let manifest = manifestStore.load()
+        var docs = 0
+        var chunks = 0
+        for entry in manifest.values {
+            guard entry.complete != false,
+                  (entry.duplicateOf ?? "").isEmpty,
+                  entry.discarded != true else { continue }
+            docs += 1
+            chunks += max(0, entry.chunkCount ?? 0)
+        }
+        return (docs, chunks)
+    }
+
     /// 知识库状态。默认复用最近一次快照，避免在轮次/检索热路径上做全表扫描。
     ///
     /// `sourceLimit` 只返回前 N 个来源名，避免 7 万本书时把全部路径读进内存。
