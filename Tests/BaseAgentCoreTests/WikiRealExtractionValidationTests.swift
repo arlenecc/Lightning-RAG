@@ -27,8 +27,15 @@ final class WikiRealExtractionValidationTests: XCTestCase {
         guard ProcessInfo.processInfo.environment["WIKI_REAL_EXTRACT"] == "1" else {
             throw XCTSkip("设置 WIKI_REAL_EXTRACT=1 才运行真机验证")
         }
-        let dbPath = "/Volumes/SSD/app-space/rag_data/test-d9db5851/index.sqlite"
-        let modelPath = "/Volumes/SSD/gguf/Ternary-Bonsai-2-4B-Q2_0.gguf"
+        let dbPath = ProcessInfo.processInfo.environment["WIKI_REAL_DB"]
+            ?? "/Volumes/SSD/app-space/rag_data/test-d9db5851/index.sqlite"
+        // 默认用生产主模型同款 MLX 4B（Metal 上远快于 2-bit GGUF）；
+        // 设 WIKI_REAL_GGUF=1 可切回 GGUF 后端做对照。
+        let useGGUF = ProcessInfo.processInfo.environment["WIKI_REAL_GGUF"] == "1"
+        let modelPath = ProcessInfo.processInfo.environment["WIKI_REAL_MODEL"]
+            ?? (useGGUF
+                ? "/Volumes/SSD/gguf/Ternary-Bonsai-2-4B-Q2_0.gguf"
+                : "/Users/arlenecc/codebase/agent-app/models/qwen3.5-4b-agentic-coder-v4-4bit-mlx")
         let batchBudget = 15_768
 
         // 1. 复制索引库三件套到临时目录（避免动到运行中的真实库）。
@@ -47,21 +54,29 @@ final class WikiRealExtractionValidationTests: XCTestCase {
         let all = try store.listChunkRefs()
         print("[验证] 全库切片 \(all.count)，来源 \(Set(all.map { $0.source }).count) 个")
         let target = all.filter { $0.source.contains("地址的故事") }
-        let selected = Array(target.prefix(83))
+        let sliceLimit = Int(ProcessInfo.processInfo.environment["WIKI_REAL_SLICES"] ?? "") ?? 83
+        let selected = Array(target.prefix(sliceLimit))
         let corpusChars = selected.reduce(0) { $0 + $1.text.count }
         let expectedBatches = (corpusChars + batchBudget - 1) / batchBudget
         print("[验证] 目标文档「地址的故事」切片 \(target.count)，单批预算 \(batchBudget) 字符")
         print("[验证] 选取 \(selected.count) 切片 / \(corpusChars) 字符 ≈ \(expectedBatches) 批")
 
         // 2. 真机 LLM（与生产同款采样参数；温度与止损线复刻 collectWikiOutput）。
-        let llm = LlamaCppLLMService(modelPath: modelPath, contextWindow: 32768,
+        let llm: any LLMService
+        if useGGUF {
+            llm = LlamaCppLLMService(modelPath: modelPath, contextWindow: 32768,
                                      maxTokens: 8192, topP: 0.95, minP: 0.05, topK: 20,
                                      repetitionPenalty: 1.0, enableThinking: false,
                                      gpuLayers: 99)
+        } else {
+            llm = MLXLLMService(directory: URL(fileURLWithPath: modelPath),
+                                modelName: "wiki-real-mlx", maxTokens: 8192,
+                                topP: 0.95, minP: 0.05, topK: 20,
+                                repetitionPenalty: 1.0, enableThinking: false,
+                                contextWindow: 32768)
+        }
         let generate: ([ChatMessage], @escaping () -> Bool) async -> String = { messages, shouldCancel in
-            let options: LLMRequestOptions = llm.supportsConcurrentIsolatedRequests
-                ? LLMRequestOptions(enableThinking: false, isolated: true)
-                : LLMRequestOptions(enableThinking: false)
+            let options = LLMRequestOptions(enableThinking: false)
             var output = ""
             do {
                 for try await event in llm.chatStream(messages: messages, tools: [],
@@ -80,11 +95,26 @@ final class WikiRealExtractionValidationTests: XCTestCase {
             return output
         }
 
-        // 3. 完整构建链。
-        let wikiDir = (tmp as NSString).appendingPathComponent("wiki")
+        // 3. 完整构建链。产物放在固定目录，便于用 scripts/wiki-quality-report.py 分析。
+        let wikiDir = ProcessInfo.processInfo.environment["WIKI_REAL_OUT"]
+            ?? (tmp as NSString).appendingPathComponent("wiki")
         let pagesDir = (wikiDir as NSString).appendingPathComponent("pages")
+        try? FileManager.default.createDirectory(atPath: pagesDir, withIntermediateDirectories: true)
         let builder = WikiBuilder(wikiDirectory: wikiDir) { messages, shouldCancel in
             await generate(messages, shouldCancel)
+        }
+        // 与生产 RAGEngine 同款接线：md 不再写 source_chunks，构建/归并结束时
+        // 把内存切片溯源提交到 wiki.db，读侧也从 db 取（旧 md 字段仅兼容兜底）。
+        let ftsPath = (wikiDir as NSString).appendingPathComponent("wiki.db")
+        builder.sourceChunksResolver = { paths in
+            guard let store = try? WikiStore(path: ftsPath) else { return [:] }
+            defer { store.close() }
+            return store.sourceChunks(forFilePaths: paths)
+        }
+        builder.sourceChunksCommitter = { map in
+            guard let store = try? WikiStore(path: ftsPath) else { return }
+            defer { store.close() }
+            try? store.replaceSourceChunks(map)
         }
         let buildStart = Date()
         var stats = await builder.build(
@@ -100,7 +130,15 @@ final class WikiRealExtractionValidationTests: XCTestCase {
             + "合并 \(consolidated.merges) 个词条")
 
         // 4. 构建后质检（分层抽样 + 疑点修复写回）。
-        var pages = WikiBuilder.loadExistingPages(in: pagesDir)
+        var pages = WikiBuilder.loadExistingPages(in: pagesDir,
+            sourceChunksByPath: {
+                guard let store = try? WikiStore(path: ftsPath) else { return [:] }
+                defer { store.close() }
+                let paths = (try? FileManager.default.contentsOfDirectory(atPath: pagesDir))?
+                    .filter { $0.hasSuffix(".md") }
+                    .map { (pagesDir as NSString).appendingPathComponent($0) } ?? []
+                return store.sourceChunks(forFilePaths: paths)
+            }())
         let verifier = WikiVerifier(generate: { messages, shouldCancel in
             await generate(messages, shouldCancel)
         })
@@ -129,10 +167,13 @@ final class WikiRealExtractionValidationTests: XCTestCase {
         WikiBuilder.writeIndex(pages: pages, wikiDirectory: wikiDir)
         WikiBuilder.writeSkill(pages: pages, wikiDirectory: wikiDir)
         let fts = try WikiStore(path: (wikiDir as NSString).appendingPathComponent("wiki.db"))
-        let records = pages.keys.sorted().map { slug in
-            WikiPageParser.parse(
-                markdown: pages[slug]!.markdown,
-                filePath: (pagesDir as NSString).appendingPathComponent("\(slug).md"))
+        // 与生产 wikiRecordsFromPages 同口径：切片溯源从内存 pages 带值，
+        // 不从已不写 source_chunks 的 md 重新 parse（否则把 db 映射清空）。
+        let records = pages.keys.sorted().map { slug -> WikiPageRecord in
+            let path = (pagesDir as NSString).appendingPathComponent("\(slug).md")
+            var record = WikiPageParser.parse(markdown: pages[slug]!.markdown, filePath: path)
+            record.sourceChunks = pages[slug]!.sourceChunks
+            return record
         }
         try fts.rebuildAll(records: records)
         let indexedPages = fts.pageCount()

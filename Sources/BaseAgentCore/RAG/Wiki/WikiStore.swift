@@ -65,6 +65,11 @@ public final class WikiStore {
         db.close()
     }
 
+    /// 词条 → 来源切片的映射表（不进 FTS）。切片溯源不再写进 md frontmatter
+    /// （一大串 base64 让词条文件没法看），改存这里：需要时按 file_path 查回，
+    /// 双轨检索的气泡与 source 过滤照常工作。
+    private static let sourceChunksTable = "wiki_source_chunks"
+
     private func createSchema() throws {
         // 列顺序 = bm25 权重顺序；file_path 只用于回读原文，不参与全文匹配。
         try db.execute("""
@@ -76,6 +81,14 @@ public final class WikiStore {
             file_path UNINDEXED
         );
         """)
+        // 切片溯源映射：refs 为 [WikiChunkRef] 的 JSON。主键 file_path，
+        // 与 FTS 行同生命周期（删除/清空/重建一并维护）。
+        try db.execute("""
+        CREATE TABLE IF NOT EXISTS \(Self.sourceChunksTable)(
+            file_path TEXT PRIMARY KEY,
+            refs TEXT NOT NULL
+        );
+        """)
     }
 
     // MARK: 写入
@@ -84,6 +97,7 @@ public final class WikiStore {
     public func upsert(_ record: WikiPageRecord) throws {
         lock.lock(); defer { lock.unlock() }
         try insertUnlocked(record)
+        try setSourceChunksUnlocked(record.sourceChunks, for: record.filePath)
     }
 
     /// 事务内全量重建索引（构建完成后调用）：并发检索要么看到完整旧索引、
@@ -99,15 +113,24 @@ public final class WikiStore {
              TextAnalyzer.ftsIndexText(record.body),
              record.filePath)
         }
+        // 切片溯源 JSON 同样在事务外编码（Codable，纯 CPU）。
+        let chunkRows = records.map { (path: $0.filePath, refsJSON: Self.encodeRefs($0.sourceChunks)) }
         lock.lock(); defer { lock.unlock() }
         try db.transaction {
             try db.execute("DELETE FROM \(Self.tableName)")
+            try db.execute("DELETE FROM \(Self.sourceChunksTable)")
             for row in rows {
                 try db.execute("""
                 INSERT INTO \(Self.tableName)(title, tags, links, body, file_path)
                 VALUES(?, ?, ?, ?, ?)
                 """, [.text(row.title), .text(row.tags), .text(row.links),
                       .text(row.body), .text(row.path)])
+            }
+            for row in chunkRows where !row.refsJSON.isEmpty {
+                try db.execute("""
+                INSERT OR REPLACE INTO \(Self.sourceChunksTable)(file_path, refs)
+                VALUES(?, ?)
+                """, [.text(row.path), .text(row.refsJSON)])
             }
         }
     }
@@ -127,10 +150,90 @@ public final class WikiStore {
               .text(bodyTokens), .text(record.filePath)])
     }
 
+    // MARK: 切片溯源映射（md frontmatter 不再写 source_chunks，改存此表）
+
+    private static func encodeRefs(_ refs: [WikiChunkRef]) -> String {
+        guard !refs.isEmpty,
+              let data = try? JSONEncoder().encode(refs),
+              let json = String(data: data, encoding: .utf8) else { return "" }
+        return json
+    }
+
+    private static func decodeRefs(_ json: String?) -> [WikiChunkRef] {
+        guard let json, let data = json.data(using: .utf8),
+              let refs = try? JSONDecoder().decode([WikiChunkRef].self, from: data) else {
+            return []
+        }
+        return refs
+    }
+
+    /// 调用方须已持有 lock。空数组删除该行。
+    private func setSourceChunksUnlocked(_ refs: [WikiChunkRef], for filePath: String) throws {
+        let json = Self.encodeRefs(refs)
+        if json.isEmpty {
+            try db.execute("DELETE FROM \(Self.sourceChunksTable) WHERE file_path = ?",
+                           [.text(filePath)])
+        } else {
+            try db.execute("""
+            INSERT OR REPLACE INTO \(Self.sourceChunksTable)(file_path, refs)
+            VALUES(?, ?)
+            """, [.text(filePath), .text(json)])
+        }
+    }
+
+    /// 整表替换来源切片映射（构建/归并阶段结束时的阶段提交）。
+    /// 键为 md 文件绝对路径；不出现在 map 里的行会被删除（页被删/归并）。
+    /// 与 FTS 索引分开事务：调用方在写完 md 后调用，随后 rebuildAll 重索引。
+    public func replaceSourceChunks(_ map: [String: [WikiChunkRef]]) throws {
+        let rows = map.compactMap { path, refs -> (String, String)? in
+            let json = Self.encodeRefs(refs)
+            return json.isEmpty ? nil : (path, json)
+        }
+        lock.lock(); defer { lock.unlock() }
+        try db.transaction {
+            try db.execute("DELETE FROM \(Self.sourceChunksTable)")
+            for (path, json) in rows {
+                try db.execute("""
+                INSERT OR REPLACE INTO \(Self.sourceChunksTable)(file_path, refs)
+                VALUES(?, ?)
+                """, [.text(path), .text(json)])
+            }
+        }
+    }
+
+    /// 读回一个词条的来源切片引用（md 里已不再存，从映射表取）。
+    public func sourceChunks(for filePath: String) -> [WikiChunkRef] {
+        lock.lock(); defer { lock.unlock() }
+        var refs: [WikiChunkRef] = []
+        try? db.stream("SELECT refs FROM \(Self.sourceChunksTable) WHERE file_path = ?",
+                       [.text(filePath)]) { row in
+            refs = Self.decodeRefs(row.text(0))
+            return false
+        }
+        return refs
+    }
+
+    /// 批量读回：命中多个词条时一次查齐，避免逐条打开 sqlite 游标。
+    public func sourceChunks(forFilePaths paths: [String]) -> [String: [WikiChunkRef]] {
+        lock.lock(); defer { lock.unlock() }
+        var out: [String: [WikiChunkRef]] = [:]
+        guard !paths.isEmpty else { return out }
+        let placeholders = Array(repeating: "?", count: paths.count).joined(separator: ",")
+        let sql = "SELECT file_path, refs FROM \(Self.sourceChunksTable) WHERE file_path IN (\(placeholders))"
+        try? db.stream(sql, paths.map { .text($0) }) { row in
+            guard let path = row.text(0) else { return true }
+            out[path] = Self.decodeRefs(row.text(1))
+            return true
+        }
+        return out
+    }
+
     /// 删除一个词条的索引行（原文件删除时调用）。
     public func remove(filePath: String) throws {
         lock.lock(); defer { lock.unlock() }
         try db.execute("DELETE FROM \(Self.tableName) WHERE file_path = ?",
+                       [.text(filePath)])
+        try db.execute("DELETE FROM \(Self.sourceChunksTable) WHERE file_path = ?",
                        [.text(filePath)])
     }
 
@@ -138,6 +241,7 @@ public final class WikiStore {
     public func clear() throws {
         lock.lock(); defer { lock.unlock() }
         try db.execute("DELETE FROM \(Self.tableName)")
+        try db.execute("DELETE FROM \(Self.sourceChunksTable)")
     }
 
     // MARK: 查询

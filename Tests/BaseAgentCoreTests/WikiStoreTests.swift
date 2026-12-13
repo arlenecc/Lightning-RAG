@@ -417,6 +417,53 @@ final class WikiEngineFlowTests: XCTestCase {
         XCTAssertTrue(outcome.relevanceConfirmed, "命中即视为材料就位")
     }
 
+    /// 构建后切片溯源须写进 wiki.db 而非 md frontmatter（否则首次构建溯源全丢）。
+    func testBuildCommitsSourceChunksToDBNotMarkdown() async throws {
+        let root = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("wiki-sc-commit-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        var config = AgentConfig()
+        config.workspace = root.path
+        config.knowledgeBase = root.appendingPathComponent("kb").path
+        config.ragMode = "wiki"
+        let engine = RAGEngine(config: config, knowledgeBase: config.knowledgeBase,
+                               embedding: nil, reranker: nil)
+        defer { engine.close() }
+
+        let pageOutput = """
+        =====PAGE: kv-cache=====
+        ---
+        name: kv-cache
+        title: KV Cache 量化
+        description: int8 量化 KV 缓存降低推理内存
+        tags: [推理优化, 内存]
+        ---
+        KV Cache 量化把 int8 用于 KV 缓存，内存约减半。参考 [[flash-attention]]。
+        """
+        let llm = ScriptedWikiLLM(output: pageOutput)
+        let extraChunks = [
+            KnowledgeGraphStore.ChunkListItem(id: "c1",
+                                              text: "KV cache 量化技术细节正文。",
+                                              source: "推理手册.md", heading: "KV 一章"),
+        ]
+        let stats = await engine.buildKnowledgeWiki(auxLLM: llm, extraChunkRefs: extraChunks)
+        XCTAssertEqual(stats.failedBatches, 0)
+        XCTAssertGreaterThanOrEqual(stats.pagesWritten, 1)
+
+        let pagePath = (engine.wikiDirectory as NSString)
+            .appendingPathComponent("pages/kv-cache.md")
+        // 1) md 里不得再有 source_chunks 行
+        let md = try String(contentsOfFile: pagePath, encoding: .utf8)
+        XCTAssertFalse(md.contains("source_chunks:"), "词条 md 不应写切片溯源")
+        // 2) db 映射表应有本批两个切片的溯源
+        let store = try engine.ensureWikiStore()
+        let refs = store.sourceChunks(for: pagePath)
+        XCTAssertEqual(Set(refs.map { $0.chunkID }), ["c1"],
+                       "build 结束时须把内存切片溯源提交到 db")
+        XCTAssertTrue(refs.allSatisfy { $0.source == "推理手册.md" })
+    }
+
     /// 实测 wiki 模式双轨检索返回模型的 context 字数与分段预算。
     /// 用一个超长词条页验证 wiki 段封顶 6000；原文/核心句段在本用例中
     /// 无切片库命中，因此只验证 wiki 段与总量不超预算。
@@ -507,6 +554,34 @@ final class WikiSourceChunksTests: XCTestCase {
         XCTAssertEqual(RAGEngine.resolveSourceChunks(own: own, extraChunkRefs: [])
                            .map(\.id),
                        own.map(\.id))
+    }
+
+    /// 加载已有词条时来源切片取「db 映射 + 旧 md 残留」并集，按 chunkID 去重。
+    /// 保证升级迁移期：旧页 md 仍有字段、新页只存 db，两者都不丢。
+    func testLoadExistingPagesMergesDBAndLegacyChunks() throws {
+        let dir = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("wiki-load-\(UUID().uuidString)")
+        let pagesDir = dir.appendingPathComponent("pages")
+        try FileManager.default.createDirectory(at: pagesDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let legacy = WikiChunkRef(chunkID: "old_1", source: "旧页.pdf", heading: "一")
+        let fromDB = WikiChunkRef(chunkID: "db_1", source: "db.pdf", heading: "二")
+        let md = """
+        ---
+        name: topic
+        title: 主题
+        sources: ["旧页.pdf"]
+        source_chunks: ["\(legacy.frontmatterValue)"]
+        ---
+        正文
+        """
+        let path = pagesDir.appendingPathComponent("topic.md").path
+        try md.write(toFile: path, atomically: true, encoding: .utf8)
+        let pages = WikiBuilder.loadExistingPages(in: pagesDir.path,
+                                                  sourceChunksByPath: [path: [fromDB]])
+        let loaded = try XCTUnwrap(pages["topic"])
+        XCTAssertEqual(Set(loaded.sourceChunks.map { $0.chunkID }), ["old_1", "db_1"])
+        XCTAssertEqual(loaded.sources, ["旧页.pdf"])
     }
 }
 
@@ -1790,6 +1865,37 @@ final class WikiGapResolverTests: XCTestCase {
         XCTAssertLessThan(metrics.novelty, 0.15)
     }
 
+    /// 跨 slug 近复写：真机里 address-history / address-system 换了名字但
+    /// 内容 95% 重叠，旧护栏只比同 slug 漏过。验证新判定能抓到这类变体页。
+    func testNearDuplicateSlugAcrossDifferentSlugs() {
+        let base = """
+        西弗吉尼亚州麦克道尔县部分居民无街道地址，依赖乡村路线号码或口头指引，
+        导致急救人员难以定位。政府与威瑞森公司和解协议中，1500 万美元用于将
+        居民位置映射到地图上。街道名称与种族、财富关联，伦敦黑小子巷反映奴隶
+        贸易历史。印度加尔各答贫民窟居民通过组织获得街道地址，以获取信贷、
+        投票权及市场接入。万国邮政联盟认为地址是帮助摆脱贫困的廉价工具。
+        """
+        // 换 slug、改少量措辞（仅数处词替换，bigram novelty ≈ 0.05，与真机
+        // 观测一致）。护栏刻意不抓重度改写（避免误伤真正的新页），所以这里的
+        // 变体必须保持 95% 照搬。
+        let variant = """
+        西弗吉尼亚州麦克道尔县部分居民无街道地址，依赖乡村路线号码或口头指引，
+        导致急救人员难以定位。政府与威瑞森公司和解协议中，1500 万美元用于把
+        居民位置标上地图。街道名称与种族、财富关联，伦敦黑小子巷反映奴隶
+        贸易历史。印度加尔各答贫民窟居民通过组织获得街道地址，以获取信贷、
+        投票权和市场接入。万国邮政联盟认为地址是帮助摆脱贫困的廉价工具。
+        """
+        let pages = ["address-history": WikiBuilder.ExistingPage(
+            markdown: "---\nname: address-history\n---\n" + base,
+            description: "", sources: [], sourceChunks: [])]
+        XCTAssertEqual(WikiBuilder.nearDuplicateSlug(newBody: variant, in: pages),
+                       "address-history")
+        // 真正的新主题不该被误判。
+        XCTAssertNil(WikiBuilder.nearDuplicateSlug(
+            newBody: "约翰·斯诺用房屋编号追踪伦敦霍乱传播路径，绘制了著名的分布图。",
+            in: pages))
+    }
+
     /// 相关词条注入必须词面真相关：单一来源文档下，与本批切片无关的
     /// 已有页不下发原文（防小模型照抄注入内容复写）。
     /// 清单排序按词面相关度：真相关词条排最前（命名一致性与去重最相关），
@@ -1924,9 +2030,10 @@ final class WikiResumeTests: XCTestCase {
     }
 
     private static func pageOutputText(_ name: String) -> String {
-        // 正文需超过空壳判定阈值（40 字符），否则会被质量护栏拒写。
+        // 正文需超过空壳判定阈值（40 字符），否则会被质量护栏拒写；
+        // 正文按词条名区分，避免被跨 slug 近复写护栏（novelty < 0.15）拒写。
         "=====PAGE: \(name)=====\n---\nname: \(name)\ntitle: \(name)\ndescription: 词条\n---\n"
-            + String(repeating: "事实句内容，", count: 8)
+            + String(repeating: "\(name)的独有事实句，", count: 8)
     }
 }
 
@@ -2196,14 +2303,16 @@ final class WikiQualityGuardTests: XCTestCase {
         let chunk = KnowledgeGraphStore.ChunkListItem(id: "c1", text: "切片正文。",
                                                       source: "doc.md", heading: "")
         // 第 1/2/3 轮各写一页（模拟「一轮一页」），第 4 轮重复第 3 轮 →
-        // 复写被拒、本轮无新增 → 停止补抽。
+        // 复写被拒、本轮无新增 → 停止补抽。正文按名字区分，避免被跨 slug
+        // 近复写护栏误拒（护栏 novelty < 0.15 且 coverage ≥ 0.5）。
         let scripted = ["alpha", "beta", "gamma", "gamma"]
         var calls = 0
         let builder = WikiBuilder(wikiDirectory: dir) { _, _ in
             let name = scripted[min(calls, scripted.count - 1)]
             calls += 1
             return "=====PAGE: \(name)=====\n---\nname: \(name)\ntitle: \(name)\n"
-                + "description: 词条\n---\n" + String(repeating: "事实句内容，", count: 8)
+                + "description: 词条\n---\n"
+                + String(repeating: "\(name)的独有事实句，", count: 8)
         }
         let stats = await builder.build(sourceChunks: [chunk], roundsPerBatch: 4)
         XCTAssertEqual(calls, 4, "第 4 轮无新增后应停止补抽")
@@ -2416,21 +2525,69 @@ final class WikiQualityGuardTests: XCTestCase {
         })
     }
 
-    func testAssembleMarkdownMergesSourceChunksDeduplicated() {
+    func testAssembleMarkdownDoesNotWriteSourceChunks() {
         let page = WikiBuilder.ParsedPage(
             slug: "topic", markdown: "---\nname: topic\ntitle: 主题\n---\n正文",
             description: "主题")
         let a = WikiChunkRef(chunkID: "h_1", source: "a.pdf", heading: "一")
-        let b = WikiChunkRef(chunkID: "h_2", source: "b.pdf", heading: "二")
         let assembled = WikiBuilder.assembleMarkdown(slug: "topic", page: page,
                                                      sources: ["a.pdf"],
-                                                     sourceChunks: [a, b, a])
+                                                     sourceChunks: [a])
         let (frontmatter, body) = WikiPageParser.splitFrontmatter(assembled)
-        XCTAssertTrue(frontmatter.contains { $0.hasPrefix("source_chunks:") })
+        XCTAssertFalse(frontmatter.contains { $0.hasPrefix("source_chunks:") },
+                       "切片溯源不再写进 md frontmatter（太乱），改存 wiki.db")
+        XCTAssertTrue(frontmatter.contains { $0.hasPrefix("sources:") },
+                      "来源文件级溯源仍保留")
         XCTAssertTrue(body.contains("正文"))
-        let record = WikiPageParser.parse(markdown: assembled, filePath: "/tmp/topic.md")
-        XCTAssertEqual(record.sourceChunks.count, 2, "重复 chunkID 须去重")
-        XCTAssertEqual(Set(record.sourceChunks.map { $0.chunkID }), ["h_1", "h_2"])
+    }
+
+    /// 旧页 md 里残留的 source_chunks 行（含块列表续行）写盘时要清掉。
+    func testAssembleMarkdownStripsLegacySourceChunks() {
+        let legacy = """
+        ---
+        name: topic
+        title: 主题
+        source_chunks: ["eyJpZCI6ImhfMSJ9"]
+          - "eyJpZCI6ImhfMiJ9"
+        sources: ["a.pdf"]
+        ---
+        正文
+        """
+        let page = WikiBuilder.ParsedPage(slug: "topic", markdown: legacy,
+                                          description: "主题")
+        let assembled = WikiBuilder.assembleMarkdown(slug: "topic", page: page,
+                                                     sources: ["a.pdf"])
+        let (frontmatter, _) = WikiPageParser.splitFrontmatter(assembled)
+        XCTAssertFalse(frontmatter.contains { $0.hasPrefix("source_chunks:") })
+        XCTAssertFalse(frontmatter.contains { $0.trimmingCharacters(in: .whitespaces).hasPrefix("- \"eyJ") },
+                       "块列表续行也要清掉，不能留孤儿项")
+    }
+
+    /// 切片溯源写入 wiki.db 映射表并可回读（ Codable JSON，支持中文/引号/逗号）。
+    func testWikiStoreSourceChunksMapping() throws {
+        let dir = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("wiki-sc-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = try WikiStore(path: dir.appendingPathComponent("wiki.db").path)
+        defer { store.close() }
+        let pathA = dir.appendingPathComponent("pages/a.md").path
+        let pathB = dir.appendingPathComponent("pages/b.md").path
+        let refs = [
+            WikiChunkRef(chunkID: "h_1", source: "/数据/书,册\"引号.pdf", heading: "第 3 章"),
+            WikiChunkRef(chunkID: "h_2", source: "b.pdf", heading: "二"),
+        ]
+        let recordA = WikiPageRecord(filePath: pathA, title: "A", sourceChunks: refs)
+        let recordB = WikiPageRecord(filePath: pathB, title: "B")
+        try store.rebuildAll(records: [recordA, recordB])
+        XCTAssertEqual(store.sourceChunks(for: pathA), refs)
+        XCTAssertTrue(store.sourceChunks(for: pathB).isEmpty)
+        let batch = store.sourceChunks(forFilePaths: [pathA, pathB])
+        XCTAssertEqual(batch[pathA], refs)
+        XCTAssertNil(batch[pathB], "无切片的词条不写映射行，调用方按 ?? [] 处理")
+        // 删除/清空时映射同步清理
+        try store.remove(filePath: pathA)
+        XCTAssertTrue(store.sourceChunks(for: pathA).isEmpty)
     }
 }
 

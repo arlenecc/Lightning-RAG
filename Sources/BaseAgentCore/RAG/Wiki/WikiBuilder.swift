@@ -117,6 +117,26 @@ public final class WikiBuilder {
     /// 主模型 isolated 兜底）、输出裁剪与取消传播。
     private let generate: ([ChatMessage], @escaping () -> Bool) async -> String
 
+    /// 从 wiki.db 批量取词条的来源切片（md frontmatter 已不再存）。由 RAGEngine
+    /// 注入；nil 时仅用旧 md 里的残留字段（兼容无 db 的调用/测试）。
+    public var sourceChunksResolver: (([String]) -> [String: [WikiChunkRef]])?
+
+    /// 构建/归并阶段结束时，把内存中各词条的来源切片整体提交到 wiki.db。
+    /// md 已不再写 source_chunks，这是切片溯源唯一的持久化出口；不注入时
+    /// （无 db 的调用/测试）静默跳过。键为 md 文件绝对路径。
+    public var sourceChunksCommitter: (([String: [WikiChunkRef]]) -> Void)?
+
+    /// 把内存 pages 的切片溯源按 file_path 汇总提交到 db。
+    private func commitSourceChunks(_ pages: [String: ExistingPage]) {
+        guard let committer = sourceChunksCommitter else { return }
+        var map: [String: [WikiChunkRef]] = [:]
+        for (slug, page) in pages {
+            let path = (pagesDirectory as NSString).appendingPathComponent("\(slug).md")
+            map[path] = page.sourceChunks
+        }
+        committer(map)
+    }
+
     public init(wikiDirectory: String,
                 generate: @escaping ([ChatMessage], @escaping () -> Bool) async -> String) {
         self.wikiDirectory = wikiDirectory
@@ -176,7 +196,7 @@ public final class WikiBuilder {
 
         // 已有词条状态：slug → (markdown, description, sources)。构建是增量合并式：
         // 同一 slug 的页面随批次逐步丰富，与 knowledge-wiki 的共享页语义一致。
-        var pages = Self.loadExistingPages(in: pagesDirectory)
+        var pages = loadExistingPagesWithDB()
         if !pages.isEmpty {
             log?("[wiki] 已有 \(pages.count) 个词条，后续批次按合并式抽取")
             // 开局清理历史垃圾：空壳页（无正文）删除、复读循环页截尾回写。
@@ -354,6 +374,18 @@ public final class WikiBuilder {
                             continue
                         }
                     }
+                    // 跨 slug 近复写：换了名字但内容几乎照搬已有页（真机出现的
+                    // address-history / address-system），同样拒写，避免同主题
+                    // 散成多页、覆盖塌缩。排除目标 slug 自身（覆写走上面的护栏）。
+                    if let dup = Self.nearDuplicateSlug(newBody: newBody,
+                                                        excludingSlug: pages[slug] == nil ? nil : slug,
+                                                        in: pages) {
+                        stats.duplicateEmissions += 1
+                        rejectedThisRound += 1
+                        log?("[wiki] 跳过 \(fileName)：与已有词条 \(dup) 内容高度重复"
+                            + "（跨 slug 近复写），拒绝落盘")
+                        continue
+                    }
                     // 覆写保护：合并语义是「只增不减」，新正文比已有正文短 40%
                     // 以上说明模型丢了既有事实（常见于未看到原文的伪合并），拒写。
                     if let old = pages[slug],
@@ -446,6 +478,9 @@ public final class WikiBuilder {
             return seenGaps.count <= Self.gapsTotalLimit
         }
         progress?(batches.count, batches.count, "wiki 构建结束")
+        // md 已不写 source_chunks：把内存里累积的切片溯源整体提交到 db。
+        // 必须在返回前做，否则首次构建的词条溯源全丢（db 此时还是空的）。
+        commitSourceChunks(pages)
         return stats
     }
 
@@ -772,11 +807,30 @@ public final class WikiBuilder {
 
     /// 规范化写盘内容：确保 frontmatter 的 name 与文件名一致；`sources` 非空时
     /// 追加/合并来源行（词条由哪些文档蒸馏而来），供后续批次下发原文。
+    ///
+    /// 来源切片不再写进 frontmatter：一大串 base64 让词条文件没法看。切片溯源
+    /// 由 WikiStore 的映射表承载（构建时写入、检索时回读）。`sourceChunks` 参数
+    /// 仅为兼容调用点保留，写盘时忽略；旧页里残留的 `source_chunks:` 行在此清除。
     static func assembleMarkdown(slug: String, page: ParsedPage,
                                  sources: Set<String> = [],
                                  sourceChunks: [WikiChunkRef] = []) -> String {
+        _ = sourceChunks
         let (frontmatter, body) = WikiPageParser.splitFrontmatter(page.markdown)
-        var lines = frontmatter
+        // 清除 source_chunks 行及其块列表续行（缩进的 `- item`）。旧页可能是
+        // flow list 单行，也可能是块列表；两种都要清干净，避免残留成孤儿列表项。
+        var lines: [String] = []
+        var skippingChunkList = false
+        for line in frontmatter {
+            if let (key, _) = WikiPageParser.parseFrontmatterField(line) {
+                skippingChunkList = (key == "source_chunks")
+                if skippingChunkList { continue }
+            } else if skippingChunkList {
+                let trimmed = line.trimmingCharacters(in: .whitespaces)
+                if trimmed.hasPrefix("- ") || trimmed == "-" { continue }
+                skippingChunkList = false
+            }
+            lines.append(line)
+        }
         if let nameIdx = lines.firstIndex(where: {
             guard let (key, _) = WikiPageParser.parseFrontmatterField($0) else { return false }
             return key == "name"
@@ -801,30 +855,6 @@ public final class WikiBuilder {
                 return key == "sources"
             }) {
                 lines[srcIdx] = line
-            } else {
-                lines.append(line)
-            }
-        }
-        // source_chunks：词条 → 来源切片的精确溯源。每项一个 JSON 对象（放引号内，
-        // 路径含中文标点不会被切坏），按 chunkID 去重、排序保持确定性。
-        if !sourceChunks.isEmpty {
-            var byID: [String: WikiChunkRef] = [:]
-            for ref in sourceChunks where !ref.chunkID.isEmpty {
-                if byID[ref.chunkID] == nil { byID[ref.chunkID] = ref }
-            }
-            // 与已有 frontmatter 合并（重构建/质检重写时不丢溯源）。
-            for ref in WikiPageParser.parseSourceChunks(frontmatter) where !ref.chunkID.isEmpty {
-                if byID[ref.chunkID] == nil { byID[ref.chunkID] = ref }
-            }
-            // Base64 值只含 [A-Za-z0-9+/=]，无引号/逗号，直接放进 flow list 即可。
-            let entries = byID.keys.sorted().compactMap { byID[$0]?.frontmatterValue }
-                .map { "\"\($0)\"" }
-            let line = "source_chunks: [\(entries.joined(separator: ", "))]"
-            if let idx = lines.firstIndex(where: {
-                guard let (key, _) = WikiPageParser.parseFrontmatterField($0) else { return false }
-                return key == "source_chunks"
-            }) {
-                lines[idx] = line
             } else {
                 lines.append(line)
             }
@@ -1385,6 +1415,28 @@ public final class WikiBuilder {
                 Double(new.count - inter) / Double(new.count))
     }
 
+    /// 跨页近复写判定：新页 body 与任意已有页（不限同 slug）的 novelty 极低、
+    /// 且旧页被覆盖率够高时，视为换了个 slug 的复写，应拒写。
+    ///
+    /// 真机验证：同批两页 `address-history` / `address-system` 内容大量重叠
+    /// （bigram novelty 0.05、覆盖 0.68），slug 不同绕过了 only-same-slug 护栏，
+    /// 导致同主题散成两页、覆盖塌缩。这里按内容比对兜住这类变体。
+    /// 阈值保守：novelty < 0.15 且 coverage ≥ 0.5 才拒，避免误伤真正的新页。
+    static func nearDuplicateSlug(
+        newBody: String, excludingSlug: String? = nil,
+        in pages: [String: ExistingPage]
+    ) -> String? {
+        guard !newBody.isEmpty else { return nil }
+        for (slug, page) in pages {
+            if slug == excludingSlug { continue }
+            let oldBody = bodyText(page.markdown)
+            guard !oldBody.isEmpty else { continue }
+            let m = copyMetrics(oldBody: oldBody, newBody: newBody)
+            if m.coverage >= 0.5 && m.novelty < 0.15 { return slug }
+        }
+        return nil
+    }
+
     /// 近似复写判定（写入路径用的阈值）。
     static func isNearDuplicate(oldBody: String, newBody: String) -> Bool {
         let metrics = copyMetrics(oldBody: oldBody, newBody: newBody)
@@ -1539,9 +1591,28 @@ public final class WikiBuilder {
 
     // MARK: 已有词条 / 索引
 
+    /// 用 db 映射补全来源切片后加载已有词条（build/consolidate 内部统一入口）。
+    private func loadExistingPagesWithDB() -> [String: ExistingPage] {
+        guard let resolver = sourceChunksResolver else {
+            return Self.loadExistingPages(in: pagesDirectory)
+        }
+        let fm = FileManager.default
+        let entries = (try? fm.contentsOfDirectory(atPath: pagesDirectory)) ?? []
+        let paths = entries.filter { $0.hasSuffix(".md") && $0 != "_index.md" }
+            .map { (pagesDirectory as NSString).appendingPathComponent($0) }
+        return Self.loadExistingPages(in: pagesDirectory,
+                                      sourceChunksByPath: resolver(paths))
+    }
+
     /// 读取 pages 目录下已有的全部词条（含 sources 溯源）。
+    ///
+    /// `sourceChunks` 已从 md frontmatter 迁到 wiki.db。历史页的 md 里可能仍残留
+    /// 旧 `source_chunks:` 行，解析它作为兼容兜底；db 映射（由调用方按 file_path
+    /// 批量读入，键为 md 绝对路径）是新的真相来源，优先采用。两者取并集并按
+    /// chunkID 去重，保证升级过程中切片溯源不丢。
     static func loadExistingPages(
-        in directory: String
+        in directory: String,
+        sourceChunksByPath: [String: [WikiChunkRef]] = [:]
     ) -> [String: ExistingPage] {
         let fm = FileManager.default
         guard let entries = try? fm.contentsOfDirectory(atPath: directory) else { return [:] }
@@ -1553,10 +1624,15 @@ public final class WikiBuilder {
             let slug = (entry as NSString).deletingPathExtension
             let record = WikiPageParser.parse(markdown: content, filePath: path)
             let (frontmatter, _) = WikiPageParser.splitFrontmatter(content)
+            var byID: [String: WikiChunkRef] = [:]
+            for ref in record.sourceChunks + (sourceChunksByPath[path] ?? [])
+                where !ref.chunkID.isEmpty {
+                if byID[ref.chunkID] == nil { byID[ref.chunkID] = ref }
+            }
             pages[slug] = ExistingPage(markdown: content,
                                        description: record.description,
                                        sources: Set(parseSources(fromFrontmatter: frontmatter)),
-                                       sourceChunks: record.sourceChunks)
+                                       sourceChunks: byID.keys.sorted().compactMap { byID[$0] })
         }
         return pages
     }
@@ -1716,7 +1792,7 @@ public final class WikiBuilder {
         log: ((String) -> Void)? = nil
     ) async -> ConsolidateStats {
         var stats = ConsolidateStats()
-        var pages = Self.loadExistingPages(in: pagesDirectory)
+        var pages = loadExistingPagesWithDB()
         guard pages.count >= Self.consolidateMinPages else { return stats }
 
         let slugs = pages.keys.sorted()
@@ -1765,6 +1841,8 @@ public final class WikiBuilder {
         if applied > 0 {
             // _index.md 随词条变化重建；FTS 索引由调用方在归并后统一重建。
             Self.writeIndex(pages: pages, wikiDirectory: wikiDirectory)
+            // 归并会删源页、并把来源切片并入保留页；同步更新 db 映射。
+            commitSourceChunks(pages)
             log?("[wiki] 归并：合并 \(applied) 个重复词条（\(stats.calls) 次计划调用）")
         }
         return stats

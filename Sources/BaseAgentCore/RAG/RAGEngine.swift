@@ -1433,6 +1433,34 @@ public final class RAGEngine {
         return store
     }
 
+    /// 从 wiki.db 批量读取词条的来源切片。传给 WikiBuilder 作 resolver，以及
+    /// loadExistingPages 在构建/质检阶段恢复切片溯源（md frontmatter 已不再存）。
+    private func wikiSourceChunksResolver(_ paths: [String]) -> [String: [WikiChunkRef]] {
+        guard let store = try? ensureWikiStore() else { return [:] }
+        return store.sourceChunks(forFilePaths: paths)
+    }
+
+    /// 加载 pages 目录全部词条，并用 wiki.db 的映射补全来源切片。
+    private func loadWikiPagesWithDBChunks(_ pagesDir: String) -> [String: WikiBuilder.ExistingPage] {
+        let entries = (try? FileManager.default.contentsOfDirectory(atPath: pagesDir)) ?? []
+        let paths = entries.filter { $0.hasSuffix(".md") && $0 != "_index.md" }
+            .map { (pagesDir as NSString).appendingPathComponent($0) }
+        return WikiBuilder.loadExistingPages(in: pagesDir,
+                                             sourceChunksByPath: wikiSourceChunksResolver(paths))
+    }
+
+    /// 从内存中的词条（已带来源切片）构造待入 FTS 索引的 records。切片溯源
+    /// 不再从 md frontmatter 读（那里已不写），直接用 ExistingPage 的内存值。
+    private func wikiRecordsFromPages(_ pages: [String: WikiBuilder.ExistingPage],
+                                      pagesDir: String) -> [WikiPageRecord] {
+        pages.map { slug, page in
+            let filePath = (pagesDir as NSString).appendingPathComponent("\(slug).md")
+            var record = WikiPageParser.parse(markdown: page.markdown, filePath: filePath)
+            record.sourceChunks = page.sourceChunks
+            return record
+        }
+    }
+
     /// 关闭并丢弃 wiki 索引连接（close/reload 时随库一起释放）。
     private func closeWikiStore() {
         wikiLock.lock()
@@ -1555,6 +1583,13 @@ public final class RAGEngine {
             await Self.collectWikiOutput(service: service, messages: messages,
                                          shouldCancel: shouldCancel)
         }
+        builder.sourceChunksResolver = { [weak self] in self?.wikiSourceChunksResolver($0) ?? [:] }
+        // md 已不写 source_chunks：build/consolidate 结束时把内存里的切片溯源
+        // 整体提交到 wiki.db（首次构建时 db 为空，这一步是唯一持久化出口）。
+        builder.sourceChunksCommitter = { [weak self] map in
+            guard let self, let store = try? self.ensureWikiStore() else { return }
+            try? store.replaceSourceChunks(map)
+        }
         // 批次输入预算按所选模型的窗口自适应：窗口小的辅助模型（如 8k）装不下
         // 默认 20k 字符批次，超窗会把系统提示截掉，模型失去 SOP 后输出的就是
         // 无格式垃圾。批次变多但每批都完整可用。
@@ -1584,7 +1619,7 @@ public final class RAGEngine {
         var verifySummary: WikiVerifySummary?
         var gapOutcomes: [WikiResolver.GapOutcome] = []
         let pagesDir = (wikiDirectory as NSString).appendingPathComponent("pages")
-        var allPages = WikiBuilder.loadExistingPages(in: pagesDir)
+        var allPages = loadWikiPagesWithDBChunks(pagesDir)
         if !Task.isCancelled, stats.pagesWritten > 0 || stats.mergesApplied > 0 {
             let verifier = WikiVerifier(
                 evidenceCharBudget: Self.wikiBatchCharBudget(
@@ -1680,12 +1715,7 @@ public final class RAGEngine {
         var indexPages = 0
         do {
             let store = try ensureWikiStore()
-            var records: [WikiPageRecord] = []
-            for (slug, page) in allPages {
-                let filePath = (pagesDir as NSString).appendingPathComponent("\(slug).md")
-                records.append(WikiPageParser.parse(markdown: page.markdown,
-                                                    filePath: filePath))
-            }
+            let records = wikiRecordsFromPages(allPages, pagesDir: pagesDir)
             try store.rebuildAll(records: records)
             indexPages = store.pageCount()
             // 护栏计数：非零时说明模型输出质量有问题（空壳/复读/截断），
@@ -1731,7 +1761,7 @@ public final class RAGEngine {
                                 extraChunkRefs: [KnowledgeGraphStore.ChunkListItem] = [])
         async -> WikiVerifySummary? {
         let pagesDir = (wikiDirectory as NSString).appendingPathComponent("pages")
-        var allPages = WikiBuilder.loadExistingPages(in: pagesDir)
+        var allPages = loadWikiPagesWithDBChunks(pagesDir)
         guard !allPages.isEmpty else { return nil }
         guard let selection = resolveKnowledgeGraphLLM(preferred: nil) else {
             log?("[wiki] 质检抽检：辅助模型与主模型均不可用，跳过")
@@ -1779,12 +1809,7 @@ public final class RAGEngine {
             // 页面被修复：重建 _index.md / SKILL.md / FTS 索引，保持检索一致。
             do {
                 let store = try ensureWikiStore()
-                var records: [WikiPageRecord] = []
-                for (slug, page) in allPages {
-                    let filePath = (pagesDir as NSString).appendingPathComponent("\(slug).md")
-                    records.append(WikiPageParser.parse(markdown: page.markdown,
-                                                        filePath: filePath))
-                }
+                let records = wikiRecordsFromPages(allPages, pagesDir: pagesDir)
                 try store.rebuildAll(records: records)
                 WikiBuilder.writeIndex(pages: allPages, wikiDirectory: wikiDirectory)
                 WikiBuilder.writeSkill(pages: allPages, wikiDirectory: wikiDirectory)
@@ -1891,17 +1916,17 @@ public final class RAGEngine {
         var hits = try store.search(query: query, limit: wikiTopK, source: nil)
         // source 语义与原文 FTS 轨对齐：都是「文档名/来源路径子串」。wiki 的词条
         // file_path 是 pages/<slug>.md，与文档名无关，不能用 WikiStore 的
-        // file_path LIKE；改为按词条 frontmatter 的 sources 文档路径过滤。
+        // file_path LIKE；改为按词条来源过滤：md frontmatter 的 sources 文件路径
+        // + wiki.db 里的来源切片 source（切片溯源已从 md 迁到 db）。
         if let source = source, !source.isEmpty {
             hits = hits.filter { hit in
                 guard let original = WikiStore.readOriginal(filePath: hit.filePath) else {
                     return false
                 }
-                let record = WikiPageParser.parse(markdown: original.markdown,
-                                                  filePath: hit.filePath)
-                return record.sourceChunks.contains {
+                if original.markdown.localizedCaseInsensitiveContains(source) { return true }
+                return store.sourceChunks(for: hit.filePath).contains {
                     $0.source.localizedCaseInsensitiveContains(source)
-                } || original.markdown.localizedCaseInsensitiveContains(source)
+                }
             }
         }
 
@@ -1954,7 +1979,9 @@ public final class RAGEngine {
                 score: hit.score, isPrimary: isPrimary))
             let record = WikiPageParser.parse(markdown: original.markdown,
                                               filePath: hit.filePath)
-            sourceChunkRefs.append(contentsOf: record.sourceChunks)
+            // 切片溯源已从 md 迁到 wiki.db；从映射表取，兼容旧页 md 里残留的字段。
+            let dbChunks = store.sourceChunks(for: hit.filePath)
+            sourceChunkRefs.append(contentsOf: dbChunks.isEmpty ? record.sourceChunks : dbChunks)
             if isPrimary {
                 contextSections.append("""
                 【wiki 词条 #1】\(original.title)（\(fileName)）
