@@ -378,9 +378,9 @@ public struct AgentConfig: Sendable {
     /// 语义完整的同时把切片数压到 bge 512 窗口方案的三分之一左右（向量库
     /// 体积与检索次数同步下降）。
     public var ragChunkSize: Int = 800
-    /// 默认 chunk_size 的 10%（token）。计入 chunk_size 总预算，
+    /// 默认 chunk_size 的 5%（token）。计入 chunk_size 总预算，
     /// 正文按 `chunk_size - overlap` 切片，拼好后仍不超过 800 token。
-    public var ragChunkOverlap: Int = 80
+    public var ragChunkOverlap: Int = 40
     /// 语义切片开关：开启时大段落在句间相似度低谷处断开（切片阶段需把
     /// 每个候选句嵌入一遍，显著慢于纯结构切片）；关闭时按标题结构 +
     /// 字符边界递归切片，速度快一个数量级，检索质量损失有限。
@@ -1388,14 +1388,15 @@ public struct AgentConfig: Sendable {
         }
         if maxTokens == 4096 { maxTokens = 32768 }
         if maxContextTokens < 8192 { maxContextTokens = maxTokens }
-        // 旧默认 500/50（bge 512 窗口）迁移到 800/80（nomic 8192 窗口）。
+        // 旧默认 500/50 / 800/80（10% overlap）迁移到 800/40（5% overlap）。
         // 只迁移「恰好等于旧默认值」的组合，用户自定义值保持不变。
-        if ragChunkSize == 500, ragChunkOverlap == 50 {
+        if (ragChunkSize == 500 && ragChunkOverlap == 50)
+            || (ragChunkSize == 800 && ragChunkOverlap == 80) {
             ragChunkSize = 800
-            ragChunkOverlap = 80
+            ragChunkOverlap = 40
         }
         if ragChunkOverlap >= ragChunkSize {
-            ragChunkOverlap = max(0, ragChunkSize / 10)
+            ragChunkOverlap = max(0, ragChunkSize / 20)
         }
         if ragStorageBackend != "sqlite" { ragStorageBackend = "sqlite" }
 

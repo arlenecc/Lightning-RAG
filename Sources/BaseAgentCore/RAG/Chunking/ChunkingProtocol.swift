@@ -12,11 +12,11 @@ public enum ChunkVariant: String, Sendable {
 }
 
 public struct ChunkingOptions: Sendable {
-    /// 单片 token 预算（含 overlap）。配置默认 800/80（jina-v3 推理前统一压到
+    /// 单片 token 预算（含 overlap）。配置默认 800/40（jina-v3 推理前统一压到
     /// 1024 token）；这里的 500/50 只是无配置时的保守回退，实际生效值由
     /// `RAGEngine.resolvedChunkingOptions` 按 embedding 模型窗口收口。
     public var chunkSizeTokens: Int
-    /// 相邻切片重叠的 token 数（默认 10%），计入 `chunkSizeTokens` 总预算。
+    /// 相邻切片重叠的 token 数（默认 5%），计入 `chunkSizeTokens` 总预算。
     public var overlapTokens: Int
     /// 允许与相邻片段合并的最小长度（token）。
     public var minChunkTokens: Int
@@ -26,7 +26,7 @@ public struct ChunkingOptions: Sendable {
     /// token 估算器；测试可注入 1 字 = 1 token 的确定性实现。
     public var tokenCounter: @Sendable (String) -> Int
 
-    public init(chunkSizeTokens: Int = 500, overlapTokens: Int = 50,
+    public init(chunkSizeTokens: Int = 500, overlapTokens: Int = 25,
                 minChunkTokens: Int = 60,
                 semanticThreshold: Double = 0.55, enableSemantic: Bool = true,
                 tokenCounter: @escaping @Sendable (String) -> Int = { EmbeddingTokenEstimator.count($0) }) {

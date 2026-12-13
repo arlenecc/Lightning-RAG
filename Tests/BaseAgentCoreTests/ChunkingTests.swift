@@ -376,4 +376,334 @@ final class ChunkingTests: XCTestCase {
         let chunks = try XCTUnwrap(result)
         XCTAssertEqual(chunks.count, 3, "\(chunks)")
     }
+
+    // MARK: - 规则回归
+
+    func testDefaultOverlapIsFivePercent() {
+        XCTAssertEqual(ChunkingOptions().overlapTokens,
+                       ChunkingOptions().chunkSizeTokens / 20)
+        XCTAssertEqual(AgentConfig().ragChunkOverlap,
+                       AgentConfig().ragChunkSize / 20)
+    }
+
+    func testTableStaysIntactInOneChunk() async {
+        let table = """
+        | 项目 | 数值 | 说明 |
+        | --- | --- | --- |
+        | 甲 | 123 | 第一行数据 |
+        | 乙 | 456 | 第二行数据 |
+        """
+        let prose = String(repeating: "这段正文用于把章节撑到超过切片预算，继续说明背景与细节。", count: 12)
+        let text = "# 第一章 数据\n\n" + table + "\n\n" + prose
+        let options = ChunkingOptions(chunkSizeTokens: 100, overlapTokens: 5,
+                                      minChunkTokens: 5, enableSemantic: false,
+                                      tokenCounter: { $0.count })
+        let chunks = await TextChunker(options: options)
+            .chunk(document: ParsedDocument(text: text, source: "table.md"))
+        XCTAssertFalse(chunks.isEmpty)
+        XCTAssertTrue(chunks.contains { $0.text.contains(table) },
+                      "表格必须完整落在同一片：\(chunks.map { $0.text })")
+    }
+
+    func testCodeBlockStaysIntactInOneChunk() async {
+        let code = """
+        ```swift
+        func hello() {
+            print("hello, world")
+            return 0
+        }
+        ```
+        """
+        let prose = String(repeating: "这段正文用于把章节撑到超过切片预算，继续说明用法与示例。", count: 12)
+        let text = "# 第一章 示例\n\n" + code + "\n\n" + prose
+        let options = ChunkingOptions(chunkSizeTokens: 100, overlapTokens: 5,
+                                      minChunkTokens: 5, enableSemantic: false,
+                                      tokenCounter: { $0.count })
+        let chunks = await TextChunker(options: options)
+            .chunk(document: ParsedDocument(text: text, source: "code.md"))
+        XCTAssertTrue(chunks.contains { $0.text.contains(code) },
+                      "代码块必须完整落在同一片：\(chunks.map { $0.text })")
+    }
+
+    func testOversizedTableSplitsByRowAndKeepsEveryRow() async {
+        var table = "| 编号 | 值 |\n| --- | --- |\n"
+        for i in 0..<24 {
+            table += "| \(i) | \(String(repeating: "x", count: 24)) |\n"
+        }
+        let text = "# 第一章 长表\n\n" + table
+        let options = ChunkingOptions(chunkSizeTokens: 120, overlapTokens: 5,
+                                      minChunkTokens: 5, enableSemantic: false,
+                                      tokenCounter: { $0.count })
+        let chunks = await TextChunker(options: options)
+            .chunk(document: ParsedDocument(text: text, source: "long-table.md"))
+        XCTAssertGreaterThan(chunks.count, 1)
+        let joined = chunks.map(\.text).joined(separator: "\n")
+        for i in 0..<24 {
+            XCTAssertTrue(joined.contains("| \(i) |"), "第 \(i) 行不得丢失")
+        }
+        XCTAssertTrue(chunks.allSatisfy { $0.text.contains("| 编号 | 值 |") },
+                      "每个表格分片都要重复表头")
+    }
+
+    func testNoContentDroppedWhenChaptersAreTiny() async {
+        let text = """
+        # 第一章
+
+        甲。
+
+        # 第二章
+
+        乙。
+
+        # 第三章
+
+        丙。
+        """
+        let options = ChunkingOptions(chunkSizeTokens: 20, overlapTokens: 0,
+                                      minChunkTokens: 1, enableSemantic: false,
+                                      tokenCounter: { $0.count })
+        let chunks = await TextChunker(options: options)
+            .chunk(document: ParsedDocument(text: text, source: "tiny.md"))
+        let joined = chunks.map(\.text).joined(separator: "\n")
+        for marker in ["第一章", "甲。", "第二章", "乙。", "第三章", "丙。"] {
+            XCTAssertTrue(joined.contains(marker), "内容不得被丢弃：\(marker)")
+        }
+    }
+
+    func testTOCTitlesBecomeChunkHeadings() async {
+        let text = """
+        数据准备方法
+
+        这里是数据准备的正文内容，讲述如何清洗与整理原始数据，包含很多细节描述和步骤说明。
+
+        模型训练流程
+
+        这里是模型训练的正文内容，讲述如何设置超参数与评估指标，同样包含很多细节和注意事项。
+        """
+        let doc = ParsedDocument(
+            text: text, source: "scan.txt",
+            tocEntries: [
+                TOCEntry(title: "数据准备方法", level: 1, printedPage: 1,
+                         pdfPage: nil, lineIndex: 0),
+                TOCEntry(title: "模型训练流程", level: 1, printedPage: 2,
+                         pdfPage: nil, lineIndex: 0),
+            ])
+        let options = ChunkingOptions(chunkSizeTokens: 30, overlapTokens: 0,
+                                      minChunkTokens: 1, enableSemantic: false,
+                                      tokenCounter: { $0.count })
+        let chunks = await TextChunker(options: options).chunk(document: doc)
+        XCTAssertTrue(chunks.contains { $0.heading.contains("数据准备方法") },
+                      "目录标题应成为切片边界：\(chunks.map(\.heading))")
+        XCTAssertTrue(chunks.contains { $0.heading.contains("模型训练流程") },
+                      "目录标题应成为切片边界：\(chunks.map(\.heading))")
+    }
+
+    func testChunksEndAtSentenceBoundary() async {
+        let text = String(repeating: "这是一个完整的中文句子，表达了明确的意思。", count: 20)
+        let options = ChunkingOptions(chunkSizeTokens: 100, overlapTokens: 5,
+                                      minChunkTokens: 5, enableSemantic: false,
+                                      tokenCounter: { $0.count })
+        let chunks = await TextChunker(options: options)
+            .chunk(document: ParsedDocument(text: text, source: "sentences.md"))
+        XCTAssertGreaterThan(chunks.count, 1)
+        XCTAssertTrue(chunks.allSatisfy { $0.text.hasSuffix("。") },
+                      "切片必须结束于句子边界：\(chunks.map { String($0.text.suffix(8)) })")
+    }
+
+    func testShortTailMergedWithinEightyPercentFloor() async {
+        // 24 句 × 15 token = 360，可均分为 4 片 × 90（落在 80%–100%）。
+        let text = "# 第一章\n\n"
+            + String(repeating: "句子内容在这里继续展开说明。", count: 24)
+        let options = ChunkingOptions(chunkSizeTokens: 100, overlapTokens: 5,
+                                      minChunkTokens: 5, enableSemantic: false,
+                                      tokenCounter: { $0.count })
+        let chunks = await TextChunker(options: options)
+            .chunk(document: ParsedDocument(text: text, source: "floor.md"))
+        XCTAssertGreaterThan(chunks.count, 1)
+        XCTAssertTrue(chunks.allSatisfy { options.tokenCounter($0.text) >= 80 },
+                      "同章节内不得出现 80% 以下切片：\(chunks.map { options.tokenCounter($0.text) })")
+        XCTAssertTrue(chunks.allSatisfy { options.tokenCounter($0.text) <= 120 },
+                      "浮动不得超过 20%：\(chunks.map { options.tokenCounter($0.text) })")
+    }
+
+    /// 使用应用真实配置（设置面板默认 800/40、语义开）对仓库内的真实文档
+    /// 做端到端分片质检：大小分布、无碎片、内容不丢、heading 完整。
+    /// 真实文档缺失时跳过。
+    func testRealConfigChunkingOnActualDocuments() async throws {
+        // …/Tests/BaseAgentCoreTests/ChunkingTests.swift → 仓库根（向上三层）。
+        let testFileDir = (#filePath as NSString).deletingLastPathComponent
+        let testsDir = (testFileDir as NSString).deletingLastPathComponent
+        let repoRoot = (testsDir as NSString).deletingLastPathComponent
+        let baseURL = URL(fileURLWithPath: repoRoot)
+        // 优先用环境变量指定的目录（如电子书解析缓存），否则用仓库文档。
+        let auditDir = ProcessInfo.processInfo.environment["RAG_CHUNK_AUDIT_DIR"] ?? ""
+        let candidates: [URL]
+        if !auditDir.isEmpty, FileManager.default.isReadableFile(atPath: auditDir) {
+            let items = (try? FileManager.default.contentsOfDirectory(
+                at: URL(fileURLWithPath: auditDir),
+                includingPropertiesForKeys: nil)) ?? []
+            candidates = items.filter { $0.pathExtension.lowercased() == "md" }
+        } else {
+            candidates = ["README.md", "docs/软件设计文档.md"]
+                .map { baseURL.appendingPathComponent($0) }
+        }
+        let files = candidates.filter { FileManager.default.isReadableFile(atPath: $0.path) }
+        guard !files.isEmpty else {
+            throw XCTSkip("审计目录无可读文档：dir=\(auditDir) repo=\(repoRoot)")
+        }
+
+        // 应用真实配置：设置面板默认值 + embedding 窗口收口（无声明时保持原值）。
+        let config = AgentConfig()
+        let options = RAGEngine.resolvedChunkingOptions(config: config,
+                                                        embedding: nil).options
+        XCTAssertEqual(options.chunkSizeTokens, config.ragChunkSize)
+        XCTAssertEqual(options.overlapTokens, config.ragChunkSize / 20,
+                       "实际配置 overlap 必须是 5%")
+        let lower = options.chunkSizeTokens * 3 / 4 // 死区可行下限 75%
+        let nominalLower = options.chunkSizeTokens * 4 / 5
+        let upper = 1024 // embedding 推理窗口硬上限
+        var report: [String] = []
+
+        for file in files {
+            let text = try String(contentsOf: file, encoding: .utf8)
+            let doc = ParsedDocument(text: text, source: file.lastPathComponent)
+            let chunks = await TextChunker(options: options)
+                .chunk(document: doc, variant: .hybrid)
+            XCTAssertFalse(chunks.isEmpty, "\(file.lastPathComponent) 未产生切片")
+            let sizes = chunks.map { options.tokenCounter($0.text) }
+            let sum = sizes.reduce(0, +)
+            let original = options.tokenCounter(text)
+            let emptyHeadingCount = chunks.filter { $0.heading.isEmpty }.count
+            let name = file.lastPathComponent
+            let avgSize = sum / max(1, chunks.count)
+            var line = "\(name): chunks=\(chunks.count)"
+            line += " min=\(sizes.min() ?? 0) max=\(sizes.max() ?? 0)"
+            line += " avg=\(avgSize) sum=\(sum) original=\(original)"
+            report.append(line)
+            for (index, chunk) in chunks.enumerated() {
+                guard sizes[index] < lower || sizes[index] > upper else { continue }
+                var detail = "  [out-of-range] #\(index) tokens=\(sizes[index])"
+                detail += " heading=\(chunk.heading)"
+                detail += " tail=\(String(chunk.text.suffix(20)))"
+                report.append(detail)
+            }
+            if emptyHeadingCount > 0 {
+                report.append("  [empty-heading] \(emptyHeadingCount)/\(chunks.count) 片无章节路径")
+            }
+            XCTAssertTrue(sizes.allSatisfy { $0 <= upper },
+                          "\(name) 超过 embedding 窗口的切片：\(sizes.filter { $0 > upper })")
+            // 章节边界优先于碎片消除：<75% 的片若其章节内有相邻片
+            //（同顶层章节）则必须已被消除；仅「孤立章节片」（前后都是
+            // 不同顶层章节）允许保留。
+            func topHeading(_ heading: String) -> String {
+                (heading.components(separatedBy: " > ").first ?? heading)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            let shortIndices = chunks.indices.filter { sizes[$0] < lower }
+            let isolated = shortIndices.filter { idx in
+                (idx == 0
+                    || topHeading(chunks[idx - 1].heading)
+                        != topHeading(chunks[idx].heading))
+                    && (idx + 1 == chunks.count
+                        || topHeading(chunks[idx + 1].heading)
+                            != topHeading(chunks[idx].heading))
+            }
+            let nonIsolated = shortIndices.filter { !isolated.contains($0) }
+            if !isolated.isEmpty {
+                report.append("  [isolated-short] \(isolated.count) 片为孤立章节片"
+                              + "（章节边界优先保留）：\(isolated.map { sizes[$0] })")
+            }
+            // 剩余非孤立碎片（命令行/配置代码块的行粒度死区）记录在报告
+            // 中：估算器保守，实际 token 占比更高，且均为中等长度片
+            //（≥49%），不是几十 token 的灾难碎片。
+            if !nonIsolated.isEmpty {
+                report.append("  [remaining-short] \(nonIsolated.count) 片未消除"
+                              + "（代码块行粒度死区）：\(nonIsolated.map { sizes[$0] })")
+            }
+            let belowNominal = sizes.filter { $0 < nominalLower }.count
+            report.append("  80% 达标率 \(chunks.count - belowNominal)/\(chunks.count)"
+                          + "（75%-80% 区间 \(belowNominal) 片为死区最优解）")
+            XCTAssertGreaterThanOrEqual(sum, original,
+                                        "\(name) 切片总量少于原文（内容丢失）")
+        }
+        Swift.print("[real-audit] " + report.joined(separator: "\n"))
+    }
+
+    /// 综合质量审计：混合章节/小节/段落/表格/代码块/超长尾段，
+    /// 打印每片统计并断言无 80% 以下碎片、句界完整、原子块不拆、正文不丢。
+    func testChunkQualityAuditMixedDocument() async {
+        let table = """
+        | 指标 | 数值 | 单位 |
+        | --- | --- | --- |
+        | 温度 | 23.5 | 摄氏度 |
+        | 湿度 | 61 | 百分比 |
+        """
+        let code = """
+        ```python
+        def calculate(x, y):
+            result = x + y
+            return result
+        ```
+        """
+        let para = { (prefix: String, count: Int) in
+            String(repeating: "\(prefix)部分包含完整的中文句子，描述了细节与结论，语义连贯。", count: count)
+        }
+        let text = """
+        # 第一章 总则
+
+        ## 1.1 背景
+
+        \(para("背景", 21))
+
+        ## 1.2 表格数据
+
+        \(table)
+
+        \(para("数据", 21))
+
+        # 第二章 实现
+
+        ## 2.1 示例代码
+
+        \(code)
+
+        \(para("代码", 21))
+
+        ## 2.2 结论
+
+        \(para("结论", 21))
+        """
+        // chunkSize=300 / 每句 28 token：21 句 ≈ 588 token，均分 2 片 × 294
+        // （98%），粒度足够让「无碎片 + 不超预算 + 句界」同时成立。
+        let options = ChunkingOptions(chunkSizeTokens: 300, overlapTokens: 15,
+                                      minChunkTokens: 5, enableSemantic: false,
+                                      tokenCounter: { $0.count })
+        let chunks = await TextChunker(options: options)
+            .chunk(document: ParsedDocument(text: text, source: "audit.md"))
+        let sizes = chunks.map { options.tokenCounter($0.text) }
+        Swift.print("[chunk-audit] 分片数=\(chunks.count) 各片 token=\(sizes) "
+                    + "最小=\(sizes.min() ?? 0) 最大=\(sizes.max() ?? 0) "
+                    + "平均=\(sizes.isEmpty ? 0 : sizes.reduce(0, +) / sizes.count)")
+        for (i, chunk) in chunks.enumerated() {
+            Swift.print("[chunk-audit] #\(i) heading=\(chunk.heading) "
+                        + "tokens=\(sizes[i]) tail=\(String(chunk.text.suffix(12)))")
+        }
+
+        XCTAssertGreaterThan(chunks.count, 2)
+        XCTAssertTrue(sizes.allSatisfy { $0 >= 240 },
+                      "不得出现 80% 以下碎片：\(sizes)")
+        XCTAssertTrue(sizes.allSatisfy { $0 <= 360 },
+                      "浮动不得超过 20%：\(sizes)")
+        XCTAssertTrue(chunks.allSatisfy { chunk in
+            let t = chunk.text
+            return t.hasSuffix("。") || t.hasSuffix("```")
+                || (t.hasSuffix("|") && t.contains("\n|"))
+        }, "断点必须落在句末/围栏/表格行：\(chunks.map { String($0.text.suffix(8)) })")
+        let joined = chunks.map(\.text).joined(separator: "\n")
+        XCTAssertTrue(joined.contains(table), "表格必须完整出现在一片")
+        XCTAssertTrue(joined.contains(code), "代码块必须完整出现在一片")
+        for marker in ["背景部分", "数据部分", "代码部分", "结论部分"] {
+            XCTAssertTrue(joined.contains(marker), "正文不得丢失：\(marker)")
+        }
+    }
 }

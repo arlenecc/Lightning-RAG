@@ -3269,6 +3269,9 @@ final class AppViewModel: ObservableObject {
 
     /// Dreaming 记账键：上次构建完成时的知识源指纹（跨启动持久）。
     private static let dreamingFingerprintKey = "wiki.dreaming.lastBuiltFingerprint"
+    /// 两阶段：初稿已生成、等待空闲细化（待细化指纹）。初稿先让用户用上，
+    /// 细化在后续空闲轮次进行，始终以「知识源指纹」对应同一批内容。
+    private static let wikiRefinePendingKey = "wiki.dreaming.refinePendingFingerprint"
     /// Dreaming 质检抽检记账键与冷却：wiki 已是最新时定期随机抽检 + 修复，
     /// 让 wiki 质量持续提升；4 小时冷却防止空闲轮询频繁唤醒模型，
     /// 同时保证一天内多轮抽检逐步覆盖全库。
@@ -3299,10 +3302,22 @@ final class AppViewModel: ObservableObject {
             return false
         }
         let fingerprint = agent.allZonesWikiSourceFingerprint()
-        if fingerprint != UserDefaults.standard.string(forKey: Self.dreamingFingerprintKey) {
-            return true // 有新内容待构建
+        let lastBuilt = UserDefaults.standard.string(forKey: Self.dreamingFingerprintKey)
+        if fingerprint != lastBuilt {
+            return true // 有新内容：先跑第一阶段快速初稿
         }
-        // wiki 已是最新：质检抽检到期（随机抽样回验 + 修复）也唤醒 Dreaming。
+        // 热点按需提取：用户查询命中过、但尚未被热点 pass 处理的文档优先——
+        // 即使知识源没变也唤醒，在空闲窗口只细化这批热点文件，确保常用文档
+        // 效果最好（数据量大无法全量时也先保住热点）。
+        if !agent.allZonesPendingWikiHotSources(limit: 1).isEmpty {
+            return true
+        }
+        // 初稿已出但未细化：知识源没变也唤醒一次，做第二阶段切片细化，
+        // 不影响用户使用（空闲窗口 + 批次边界可抢占）。
+        if UserDefaults.standard.string(forKey: Self.wikiRefinePendingKey) == fingerprint {
+            return true
+        }
+        // wiki 已是最新且已细化：质检抽检到期（随机抽样回验 + 修复）也唤醒。
         return agent.ragEngine.wikiPageCount() > 0 && Self.qualityPassDue()
     }
 
@@ -3371,10 +3386,13 @@ final class AppViewModel: ObservableObject {
                     }
                 }
             }
-            // wiki 已是最新（知识源没变）时：不重跑构建，改为定期质检抽检——
+            // wiki 已最新且无待细化项时：不重跑构建，改为定期质检抽检——
             // 随机抽样回验 + 疑点页修复，让 wiki 在无人值守下持续提升质量。
-            // 冷却期内静默完成；被抢占不记账，下次空闲重试。
-            if fingerprint == UserDefaults.standard.string(forKey: Self.dreamingFingerprintKey) {
+            // 有「初稿待细化」时不走这里，留给下方第二阶段切片细化。
+            let pendingHot = dreaming ? agent.allZonesPendingWikiHotSources(limit: 64) : []
+            if fingerprint == UserDefaults.standard.string(forKey: Self.dreamingFingerprintKey),
+               UserDefaults.standard.string(forKey: Self.wikiRefinePendingKey) != fingerprint,
+               pendingHot.isEmpty {
                 let due = Self.qualityPassDue()
                 if due {
                     await MainActor.run { [weak self] in
@@ -3423,31 +3441,99 @@ final class AppViewModel: ObservableObject {
                 }
                 return
             }
-            // 聚合所有挂载分区 + 极速模式 colbert.db 的切片，统一蒸馏成 wiki；
-            // 目录树随批下发（仅章节标题），使命名与粒度跨批一致。
-            let sourceChunks = agent.allZonesKnowledgeGraphSourceChunks()
-            let stats = await agent.ragEngine.buildKnowledgeWiki(
-                auxLLM: agent.auxLLM,
-                progress: { current, total, message in
-                    Task { @MainActor [weak self] in
-                        guard let self, self.isBuildingWiki else { return }
-                        // Dreaming 抢占（批次边界）：检测到用户活动/维护任务启动
-                        // 即取消构建；已完成批次已落盘，剩余部分下次空闲重跑。
-                        if dreaming, self.isRunning || self.isSyncing || self.isDeduplicating
-                            || self.isBuildingANN || self.isBuildingKG || self.isResolvingEntities
-                            || self.isBuildingColbertANN || self.isModelLoading || self.isWarmingUp {
-                            self.appendLog("[wiki] Dreaming：检测到用户活动/维护任务，批次边界停止构建")
-                            self.wikiBuildTask?.cancel()
-                            return
+            // 单次阶段构建：抽取成闭包，供手动两阶段（draft→refined）串行复用。
+            // 聚合所有挂载分区 + 极速模式 colbert.db 的切片/摘要由各阶段自行取。
+            let runStage: (WikiBuildStage, [String], String) async -> WikiBuildStats = { stage, hotSources, ckKey in
+                let sourceChunks = stage == .refined ? agent.allZonesKnowledgeGraphSourceChunks() : []
+                let draftChunks = stage == .draft ? agent.allZonesWikiDraftChunks() : []
+                return await agent.ragEngine.buildKnowledgeWiki(
+                    auxLLM: agent.auxLLM,
+                    progress: { current, total, message in
+                        Task { @MainActor [weak self] in
+                            guard let self, self.isBuildingWiki else { return }
+                            // Dreaming 抢占（批次边界）：检测到用户活动/维护任务
+                            // 启动即取消；已完成批次已落盘，下次空闲重跑。手动
+                            // 构建不抢占（用户主动等待），但仍尊重停止按钮取消。
+                            if dreaming, self.isRunning || self.isSyncing || self.isDeduplicating
+                                || self.isBuildingANN || self.isBuildingKG || self.isResolvingEntities
+                                || self.isBuildingColbertANN || self.isModelLoading || self.isWarmingUp {
+                                self.appendLog("[wiki] Dreaming：检测到用户活动/维护任务，批次边界停止构建")
+                                self.wikiBuildTask?.cancel()
+                                return
+                            }
+                            self.statusText = total > 0 ? "\(message) \(current)/\(total)" : message
                         }
-                        self.statusText = total > 0 ? "\(message) \(current)/\(total)" : message
+                    },
+                    log: { line in
+                        Task { @MainActor [weak self] in self?.appendLog(line) }
+                    },
+                    extraChunkRefs: sourceChunks,
+                    extraDocOutlines: agent.allZonesWikiDocOutlines(),
+                    stage: stage,
+                    extraDraftChunks: draftChunks,
+                    sourceFingerprint: fingerprint,
+                    hotSources: hotSources,
+                    checkpointKey: ckKey)
+            }
+
+            // 两阶段执行 + 热点按需提取：
+            // - 手动构建：先初稿再全切片细化，两步都在本次任务内完成。
+            // - Dreaming：每轮只做一件事，优先级=新内容初稿 > 热点按需细化
+            //   > 全量细化 > 质检；热点 pass 用独立检查点，只处理命中文档，
+            //   快速且不干扰全量构建的断点。
+            let stats: WikiBuildStats
+            let stage: WikiBuildStage
+            var isHotPass = false
+            if dreaming {
+                let lastBuilt = UserDefaults.standard.string(forKey: Self.dreamingFingerprintKey)
+                let refinePending = UserDefaults.standard.string(forKey: Self.wikiRefinePendingKey)
+                if fingerprint != lastBuilt {
+                    stage = .draft
+                    stats = await runStage(stage, [], "")
+                } else if !pendingHot.isEmpty {
+                    // 热点按需提取：只细化这批命中文档，独立 checkpoint。
+                    await MainActor.run { [weak self] in
+                        self?.statusText = L("Dreaming：优先细化 \(pendingHot.count) 个热点文档…")
                     }
-                },
-                log: { line in
-                    Task { @MainActor [weak self] in self?.appendLog(line) }
-                },
-                extraChunkRefs: sourceChunks,
-                extraDocOutlines: agent.allZonesWikiDocOutlines())
+                    isHotPass = true
+                    stage = .refined
+                    let hotStats = await runStage(stage, pendingHot, "hot")
+                    // 未取消、且没有「整批失败」就记账：
+                    // - 有批次且部分成功 → 本轮确实细化了热点；
+                    // - batches==0（检查点命中，说明该热点集此前已成功处理完）
+                    //   也要 mark，否则 pendingHot 永不清除、dreaming 反复空唤醒。
+                    // 只有「整批全败」才保留 pending 供下次重试。
+                    let allFailed = hotStats.batches > 0 && hotStats.failedBatches >= hotStats.batches
+                    if !Task.isCancelled, !allFailed {
+                        agent.markWikiHotExtracted(pendingHot)
+                    }
+                    stats = hotStats
+                } else {
+                    stage = .refined  // refinePending 或兜底
+                    stats = await runStage(stage, [], "")
+                }
+            } else {
+                await MainActor.run { [weak self] in
+                    self?.appendLog("[wiki] 第一阶段：按文档摘要快速生成 wiki 初稿…")
+                    self?.statusText = L("知识 Wiki 第一阶段：生成初稿…")
+                }
+                let draftStats = await runStage(.draft, [], "")
+                await MainActor.run { [weak self] in
+                    self?.appendLog("[wiki] 第一阶段完成：初稿 \(draftStats.pagesWritten) 词条"
+                        + "（\(draftStats.batches) 批），开始第二阶段全切片细化…")
+                    self?.statusText = L("知识 Wiki 第二阶段：全切片细化…")
+                }
+                // 第一阶段被取消则不进入细化（用户点了停止）。
+                if Task.isCancelled {
+                    stats = draftStats
+                    stage = .draft
+                } else {
+                    let refinedStats = await runStage(.refined, [], "")
+                    // 汇报以细化为准；初稿页数并入日志单独说明。
+                    stats = refinedStats
+                    stage = .refined
+                }
+            }
             // 被抢占与否在 detached 任务内部自检：Task.isCancelled 即本任务。
             let wasCancelled = Task.isCancelled
             await MainActor.run { [weak self] in
@@ -3466,16 +3552,52 @@ final class AppViewModel: ObservableObject {
                         self.dreamingLastFailureAt = Date()
                         self.appendLog("[wiki] Dreaming 构建全部批次失败，冷却 1 小时内不再自动重试")
                         self.statusText = L("Dreaming 构建失败")
+                    } else if isHotPass {
+                        // 热点 pass 是局部增量：只记日志，不动全局指纹/阶段记账。
+                        self.appendLog("[wiki] Dreaming 热点提取完成："
+                            + "细化 \(stats.pagesWritten) 个词条（\(stats.batches) 批，"
+                            + "失败批 \(stats.failedBatches)）")
+                        self.statusText = L("Dreaming 热点文档已细化")
                     } else {
                         UserDefaults.standard.set(fingerprint,
                                                   forKey: Self.dreamingFingerprintKey)
-                        self.appendLog("[wiki] Dreaming 构建完成：写入 \(stats.pagesWritten) 个词条"
-                            + "（\(stats.batches) 批，失败批 \(stats.failedBatches)，"
-                            + (stats.usedMainModelFallback ? "主模型兜底）" : "辅助模型）"))
-                        self.statusText = L("Dreaming 构建完成")
+                        if stage == .draft {
+                            // 初稿完成：记账待细化，下次空闲用全切片提升质量。
+                            UserDefaults.standard.set(fingerprint,
+                                                      forKey: Self.wikiRefinePendingKey)
+                            if stats.batches == 0 {
+                                // 还没有章节/全书摘要，初稿无输入：下次空闲直接
+                                // 走全切片细化，保证用户仍有可用 wiki。
+                                self.appendLog("[wiki] Dreaming 第一阶段跳过：尚无文档摘要，"
+                                    + "下次空闲直接用全部切片细化")
+                                self.statusText = L("Dreaming wiki 待细化")
+                            } else {
+                                self.appendLog("[wiki] Dreaming 第一阶段完成：wiki 初稿已可"
+                                    + "使用（\(stats.pagesWritten) 词条 / \(stats.batches) 批），"
+                                    + "将在空闲时按全部切片细化")
+                                self.statusText = L("Dreaming wiki 初稿已就绪")
+                            }
+                        } else {
+                            // 细化完成：清掉待细化标记，后续走质检抽检持续提升。
+                            UserDefaults.standard.removeObject(forKey: Self.wikiRefinePendingKey)
+                            self.appendLog("[wiki] Dreaming 第二阶段完成：全切片细化"
+                                + "写入 \(stats.pagesWritten) 个词条"
+                                + "（\(stats.batches) 批，失败批 \(stats.failedBatches)，"
+                                + (stats.usedMainModelFallback ? "主模型兜底）" : "辅助模型）"))
+                            self.statusText = L("Dreaming wiki 细化完成")
+                        }
                     }
+                } else if wasCancelled {
+                    self.appendLog("[wiki] 知识 Wiki 构建已中断（已完成部分保留）")
+                    self.statusText = L("知识 Wiki 构建已中断")
                 } else {
-                    self.appendLog("[wiki] 知识 Wiki 构建完成：写入 \(stats.pagesWritten) 个词条"
+                    // 手动两阶段全部完成：记账指纹并清掉待细化标记，避免下次
+                    // 空闲 Dreaming 又对同一批内容重复细化。
+                    UserDefaults.standard.set(fingerprint,
+                                              forKey: Self.dreamingFingerprintKey)
+                    UserDefaults.standard.removeObject(forKey: Self.wikiRefinePendingKey)
+                    self.appendLog("[wiki] 知识 Wiki 构建完成（初稿 + 细化两阶段）："
+                        + "写入 \(stats.pagesWritten) 个词条"
                         + "（\(stats.batches) 批，失败批 \(stats.failedBatches)，"
                         + (stats.usedMainModelFallback ? "主模型兜底）" : "辅助模型）"))
                     self.statusText = L("知识 Wiki 构建完成")

@@ -89,6 +89,103 @@ public final class WikiStore {
             refs TEXT NOT NULL
         );
         """)
+        // 两阶段构建状态：记录当前产物所处阶段与对应语料指纹。
+        try db.execute("""
+        CREATE TABLE IF NOT EXISTS wiki_stage(
+            k TEXT PRIMARY KEY,
+            v TEXT NOT NULL
+        );
+        """)
+        // 热点来源：查询命中的文档 source（检索期原始绝对路径，不带 zone 前缀）。
+        // hit_count/extracted_count 用于「按需优先提取」：命中即 +1，热点 pass
+        // 处理完把 extracted_count 追平 hit_count；再次命中又会变待提取。
+        try db.execute("""
+        CREATE TABLE IF NOT EXISTS wiki_hot(
+            source TEXT PRIMARY KEY,
+            hit_count INTEGER NOT NULL DEFAULT 0,
+            last_hit REAL NOT NULL,
+            extracted_count INTEGER NOT NULL DEFAULT 0
+        );
+        """)
+    }
+
+    // MARK: 热点来源（按需优先提取）
+
+    /// 查询命中记账：每个 source 命中次数 +1 并刷新最近命中时间。空数组忽略。
+    public func recordHotHits(_ sources: [String], at date: Date = Date()) {
+        let unique = Set(sources.filter { !$0.isEmpty })
+        guard !unique.isEmpty else { return }
+        lock.lock(); defer { lock.unlock() }
+        let now = date.timeIntervalSince1970
+        try? db.transaction {
+            for source in unique {
+                try db.execute("""
+                INSERT INTO wiki_hot(source, hit_count, last_hit, extracted_count)
+                VALUES(?, 1, ?, 0)
+                ON CONFLICT(source) DO UPDATE SET
+                    hit_count = hit_count + 1,
+                    last_hit = excluded.last_hit
+                """, [.text(source), .double(now)])
+            }
+        }
+    }
+
+    /// 待提取热点：hit_count > extracted_count（命中后尚未被热点 pass 处理），
+    /// 按命中次数降序、最近命中降序。limit 封顶防止一次提取过多。
+    public func pendingHotSources(limit: Int = 64) -> [String] {
+        lock.lock(); defer { lock.unlock() }
+        var out: [String] = []
+        try? db.stream("""
+        SELECT source FROM wiki_hot WHERE hit_count > extracted_count
+        ORDER BY hit_count DESC, last_hit DESC LIMIT \(max(1, min(limit, 512)))
+        """) { row in
+            guard let source = row.text(0) else { return true }
+            out.append(source)
+            return true
+        }
+        return out
+    }
+
+    /// 热点 pass 处理完：把这些 source 的 extracted_count 追平 hit_count
+    /// （只追踪本次真正处理的 source；再次命中会重新变待提取）。
+    public func markHotExtracted(_ sources: [String]) {
+        let unique = Set(sources.filter { !$0.isEmpty })
+        guard !unique.isEmpty else { return }
+        lock.lock(); defer { lock.unlock() }
+        try? db.transaction {
+            for source in unique {
+                try db.execute("""
+                UPDATE wiki_hot SET extracted_count = hit_count WHERE source = ?
+                """, [.text(source)])
+            }
+        }
+    }
+
+    // MARK: 两阶段构建状态
+
+    /// 记录已完成阶段与语料指纹（draft / refined）。
+    public func setBuildStage(_ stage: WikiBuildStage, fingerprint: String) throws {
+        lock.lock(); defer { lock.unlock() }
+        try db.transaction {
+            try db.execute("INSERT OR REPLACE INTO wiki_stage(k, v) VALUES('stage', ?)",
+                           [.text(stage.rawValue)])
+            try db.execute("INSERT OR REPLACE INTO wiki_stage(k, v) VALUES('fingerprint', ?)",
+                           [.text(fingerprint)])
+        }
+    }
+
+    /// 返回 (已完成阶段, 对应指纹)。无记录时 nil。
+    public func buildStage() -> (stage: WikiBuildStage, fingerprint: String)? {
+        lock.lock(); defer { lock.unlock() }
+        var stage: String?
+        var fp: String?
+        try? db.stream("SELECT k, v FROM wiki_stage WHERE k IN ('stage','fingerprint')") { row in
+            guard let k = row.text(0), let v = row.text(1) else { return true }
+            if k == "stage" { stage = v } else if k == "fingerprint" { fp = v }
+            return true
+        }
+        guard let stage, let fp, let parsed = WikiBuildStage(rawValue: stage) else { return nil }
+        return (parsed, fp)
     }
 
     // MARK: 写入

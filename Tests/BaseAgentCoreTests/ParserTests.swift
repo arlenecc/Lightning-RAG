@@ -975,8 +975,8 @@ final class ParserTests: XCTestCase {
         // docling 已移除：未识别的旧值统一回退到 Apple Vision，避免默默走 Ovis。
         XCTAssertEqual(config.ragPDFEngine, .vision)
         XCTAssertEqual(config.ragEmbeddingModel, "jina-embeddings-v5-text-nano-mlx-int4")
-        // overlap 越界时按默认比例（chunk_size 的 10%）重置：500 / 10 = 50。
-        XCTAssertEqual(config.ragChunkOverlap, 50)
+        // overlap 越界时按默认比例（chunk_size 的 5%）重置：500 / 20 = 25。
+        XCTAssertEqual(config.ragChunkOverlap, 25)
     }
 
     func testConfigMigratesOldChunkDefaults() throws {
@@ -984,9 +984,9 @@ final class ParserTests: XCTestCase {
         try #"{"rag_chunk_size":500,"rag_chunk_overlap":50}"#
             .write(to: path, atomically: true, encoding: .utf8)
         let config = AgentConfig.load(path.path)
-        // 旧默认 500/50（bge 512 窗口）迁移到 800/80（nomic 8192 窗口）。
+        // 旧默认 500/50（bge 512 窗口）迁移到 800/40（5% overlap）。
         XCTAssertEqual(config.ragChunkSize, 800)
-        XCTAssertEqual(config.ragChunkOverlap, 80)
+        XCTAssertEqual(config.ragChunkOverlap, 40)
     }
 
     /// 新默认值：jina-v5 MLX int4 + 固定 128 维 + int8、800/80 切片等。
@@ -1001,7 +1001,7 @@ final class ParserTests: XCTestCase {
         XCTAssertEqual(config.ragMatryoshkaDim, 128)
         XCTAssertEqual(config.ragVectorElementType, .int8)
         XCTAssertEqual(config.ragChunkSize, 800)
-        XCTAssertEqual(config.ragChunkOverlap, 80)
+        XCTAssertEqual(config.ragChunkOverlap, 40)
         XCTAssertEqual(config.ragSearchMaxTotalChars, 20_000)
         XCTAssertEqual(config.kernelMaxToolChars, 12_000)
         XCTAssertEqual(config.ragAuxSummarizeMinChars, 5_000)
@@ -1010,7 +1010,7 @@ final class ParserTests: XCTestCase {
                        "混合检索先融合 rowid/分数，内层只需 1-2 倍召回")
         let options = ChunkingOptions(config: config)
         XCTAssertEqual(options.chunkSizeTokens, 800, "切片预算按 token 计，含 overlap")
-        XCTAssertEqual(options.overlapTokens, 80, "overlap 占 10%，计入 800 token 总预算")
+        XCTAssertEqual(options.overlapTokens, 40, "overlap 占 5%，计入 800 token 总预算")
 
         // 阈值可持久化并回读（用户后续可直接改配置文件调参）。
         let path = directory.appendingPathComponent("config-rag-thresholds.json")

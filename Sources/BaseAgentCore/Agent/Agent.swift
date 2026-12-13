@@ -1122,17 +1122,11 @@ public final class Agent: @unchecked Sendable {
         // 未构建分区的词条索引恒空，逐库查询是无效功；全部未构建或用户显式
         // 定向分区时不过滤——零命中路径会透传「尚未构建」指引。
         if config.isWikiMode {
-            let wikiZones: [KnowledgeZone]
-            if targetedZoneID == nil {
-                let capable = searchZones.filter { zone in
-                    guard let engine = zoneEngines[zone.id] else { return false }
-                    return FileManager.default.fileExists(atPath: (engine.wikiDirectory
-                        as NSString).appendingPathComponent("wiki.db"))
-                }
-                wikiZones = capable.isEmpty ? searchZones : capable
-            } else {
-                wikiZones = searchZones
-            }
+            // 查所有分区：wiki 词条轨按设计只在默认库（见 buildKnowledgeWiki），
+            // 但原文切片 FTS 轨读各分区自己的 index.sqlite——若按 wiki.db 是否
+            // 存在过滤，非默认分区因其 wiki.db 从未创建会被整体跳过，连同它们
+            // 的原文 FTS 命中一起丢失。空 wiki 库的 FTS 查询很轻，直接查全部分区。
+            let wikiZones = searchZones
             let wikiStarted = Date()
             let results = await withTaskGroup(
                 of: (String, String, RAGRetrievalOutcome)?.self) { group in
@@ -1733,6 +1727,25 @@ public final class Agent: @unchecked Sendable {
         return out
     }
 
+    /// 聚合所有挂载分区的「第一阶段初稿」输入：每文件的目录/章节摘要/全书摘要
+    /// 合成切片。id/source 加 zone 前缀，与切片轨同契约；喂给 buildKnowledgeWiki
+    /// (stage: .draft) 快速产出可用初稿。
+    public func allZonesWikiDraftChunks() -> [KnowledgeGraphStore.ChunkListItem] {
+        var out: [KnowledgeGraphStore.ChunkListItem] = []
+        var seen = Set<String>()
+        for zone in config.mountedZones {
+            guard let engine = zoneEngines[zone.id] else { continue }
+            for chunk in engine.wikiDraftChunks() {
+                let taggedID = "\(zone.id)|\(chunk.id)"
+                guard seen.insert(taggedID).inserted else { continue }
+                out.append(KnowledgeGraphStore.ChunkListItem(
+                    id: taggedID, text: chunk.text,
+                    source: "\(zone.name)/\(chunk.source)", heading: chunk.heading))
+            }
+        }
+        return out
+    }
+
     /// 各挂载分区的文档目录树（仅章节标题），键与 allZonesKnowledgeGraphSourceChunks
     /// 的改写来源名（分区名/文档名）一致，供 wiki 构建批次随批下发。
     public func allZonesWikiDocOutlines() -> [String: String] {
@@ -1744,6 +1757,60 @@ public final class Agent: @unchecked Sendable {
             }
         }
         return out
+    }
+
+    /// 聚合所有挂载分区的待提取热点来源，source 加 zone 名前缀，与构建期
+    /// `allZonesKnowledgeGraphSourceChunks`（`分区名/绝对路径`）同格式，供
+    /// 第二阶段按热点优先筛选切片。按命中热度已在各引擎内排序，这里再去重。
+    /// 热点 source 的跨库标记格式：`zoneID|zoneName/原始source`。
+    /// - zoneID 唯一（source 哈希），用于 mark 时精确定位引擎，避免同名分区串标；
+    /// - zoneName 段保留，供构建期与 chunk.source（`zoneName/绝对路径`）匹配。
+    public func allZonesPendingWikiHotSources(limit: Int = 64) -> [String] {
+        var out: [String] = []
+        var seen = Set<String>()
+        for zone in config.mountedZones {
+            guard let engine = zoneEngines[zone.id] else { continue }
+            for source in engine.pendingWikiHotSources(limit: limit) {
+                // 各 zone 库里记录的 source 可能已带本分区名前缀（构建期词条
+                // 溯源的 "zoneName/相对路径"），先剥掉再统一加一次，避免双前缀
+                // 导致热点过滤时路径对不上。
+                var raw = source
+                let namePrefix = zone.name + "/"
+                if raw.hasPrefix(namePrefix) { raw = String(raw.dropFirst(namePrefix.count)) }
+                let tagged = "\(zone.id)|\(zone.name)/\(raw)"
+                if seen.insert(tagged).inserted { out.append(tagged) }
+            }
+        }
+        return out
+    }
+
+    /// 热点 pass 处理完后，跨分区把这些 source 标记为已提取。
+    /// 按 `zoneID|` 段精确找到分区引擎，再剥掉该分区的 `zoneName/` 还原为
+    /// 检索期原始 source 记账——不依赖 zone.name 唯一，避免同名分区串标。
+    public func markWikiHotExtracted(_ taggedSources: [String]) {
+        // zoneID → 该分区引擎（精确，不受同名影响）
+        var enginesByID: [String: RAGEngine] = [:]
+        for zone in config.mountedZones {
+            if let engine = zoneEngines[zone.id] { enginesByID[zone.id] = engine }
+        }
+        var rawByZone: [String: [String]] = [:]
+        for tagged in taggedSources {
+            guard let bar = tagged.firstIndex(of: "|") else { continue }
+            let zoneID = String(tagged[..<bar])
+            let rest = String(tagged[tagged.index(after: bar)...])  // "zoneName/原始source"
+            guard let zone = config.mountedZones.first(where: { $0.id == zoneID }),
+                  let slash = rest.firstIndex(of: "/") else { continue }
+            let namePrefix = String(rest[..<slash])  // zoneName（此分区记录时的名字）
+            let raw = String(rest[rest.index(after: slash)...])
+            guard namePrefix == zone.name else { continue }
+            // 同一文档在库里有两种记账 key：原文轨裸路径 raw、词条轨带分区名前缀
+            // （构建期溯源格式）。两种都 mark（不存在则 UPDATE 空转），保证清干净。
+            rawByZone[zoneID, default: []].append(raw)
+            rawByZone[zoneID, default: []].append(namePrefix + "/" + raw)
+        }
+        for (zoneID, raw) in rawByZone {
+            enginesByID[zoneID]?.markWikiHotExtracted(raw)
+        }
     }
 
     /// 全分区数据源指纹：分区 id + 各分区文档清单/内容哈希拼接。

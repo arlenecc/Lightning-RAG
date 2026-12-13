@@ -151,8 +151,20 @@ public enum DocumentOutline {
                     return
                 }
                 // 结构化格式（EPUB/Office）的标题来自样式/NCX，不做 OCR 噪声过滤；
-                // PDF/TXT 的正则候选先剔掉参考文献/URL/译注等伪标题。
-                if !explicit, Self.isNoiseTitle(parsed.1) { return }
+                // PDF/TXT 以及「PDF 解析缓存 .md」的正则候选先剔掉参考文献/URL/
+                // 译注/尾注等伪标题——缓存 .md 里的 `## 注释 | NOTE |` 会把
+                // 每块尾注切成独立短片。
+                let isPDFDerivedMarkdown = source.lowercased().contains(".pdf_")
+                if (!explicit || isPDFDerivedMarkdown), Self.isNoiseTitle(parsed.1) {
+                    return
+                }
+                // PDF 派生 Markdown 的尾注区里，OCR 会把 `Engineering`、
+                // `f.`、`de France` 这类短纯拉丁引用分类行识别成标题，
+                // 每块引用因此成为独立短片。真章节标题至少 2 个词或含中文。
+                if isPDFDerivedMarkdown, parsed.0 >= 2,
+                   Self.isShortLatinPseudoHeading(parsed.1) {
+                    return
+                }
                 // 行内去重：同一位置只保留第一个命中的规则。
                 if candidates.contains(where: { $0.location == match.range.location }) { return }
                 candidates.append((match.range.location, parsed.0, parsed.1))
@@ -258,6 +270,13 @@ public enum DocumentOutline {
         }
         // 悬空冒号标题（「第一章 大自然的不法分子：」）无信息量。
         if text.hasSuffix("：") || text.hasSuffix(":") { return true }
+        // PDF 尾注/参考文献块标记：OCR 会在每块尾注前生成 `注释 | NOTE |`
+        // 或 `70 MCC 279 (1956).` 这样的伪标题（实测两本扫描书 20/48 个标题
+        // 属于此类），它们让每块尾注成为独立短片。
+        if footnoteMarkerRegex.firstMatch(
+            in: text, range: NSRange(text.startIndex..<text.endIndex, in: text)) != nil {
+            return true
+        }
         return false
     }
 
@@ -270,6 +289,23 @@ public enum DocumentOutline {
         options: [.caseInsensitive])
     private static let latinFragmentRegex = try! NSRegularExpression(
         pattern: #"^[a-z0-9][a-z0-9\-_./ ]{1,79}[/.]$"#, options: [.caseInsensitive])
+    private static let footnoteMarkerRegex = try! NSRegularExpression(
+        pattern: #"(?i)^注释\s*[|｜]\s*NOTE|\bMCC\s*\d+\s*\(\d{4}\)|\bappears at\b.*\(\d{4}\)"#)
+
+    /// PDF 尾注区里的短纯拉丁伪标题（`Engineering`/`Books`/`f.`/`de France`）。
+    /// 真英文章节标题通常 ≥2 个实词或含中文，这类单行引用分类标题过滤掉。
+    static func isShortLatinPseudoHeading(_ title: String) -> Bool {
+        let trimmed = title.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty, trimmed.count <= 24 else { return false }
+        // 含中文、数字编号、常见章节词的是真标题。
+        if trimmed.unicodeScalars.contains(where: {
+            $0.value >= 0x4E00 && $0.value <= 0x9FFF }) { return false }
+        if trimmed.range(of: #"(?i)\b(chapter|part|section|introduction|conclusion|notes?|references?|appendix)\b"#,
+                         options: .regularExpression) != nil { return false }
+        let words = trimmed.split(whereSeparator: { !$0.isLetter })
+        // 单个短词（≤12 字母）或单个字母 + 点 = 引用分类/文献编号。
+        return words.count <= 2 && trimmed.allSatisfy { $0.isLetter || $0.isWhitespace || $0 == "." }
+    }
 
     /// 「第X章/Chapter/（一）」行的整体可读性校验。
     /// 含逗号的标题（「第一章 引言，背景」）保留，但只允许短行，

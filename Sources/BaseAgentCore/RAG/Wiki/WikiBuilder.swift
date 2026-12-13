@@ -163,6 +163,7 @@ public final class WikiBuilder {
                       batchCharBudget: Int? = nil,
                       resumeFingerprint: String? = nil,
                       roundsPerBatch: Int = 2,
+                      checkpointKey: String = "",
                       shouldCancel: @escaping () -> Bool = { false },
                       progress: ((Int, Int, String) -> Void)? = nil,
                       log: ((String) -> Void)? = nil) async -> WikiBuildStats {
@@ -179,7 +180,8 @@ public final class WikiBuilder {
         // makeBatches 是确定性分批，同指纹必同边界；指纹变了就全量重跑。
         var startBatch = 0
         if let fingerprint = resumeFingerprint,
-           let checkpoint = Self.loadCheckpoint(wikiDirectory: wikiDirectory),
+           let checkpoint = Self.loadCheckpoint(wikiDirectory: wikiDirectory,
+                                                key: checkpointKey),
            checkpoint.fingerprint == fingerprint,
            checkpoint.batchCount == batches.count {
             if checkpoint.completedBatches >= batches.count {
@@ -191,7 +193,7 @@ public final class WikiBuilder {
                 log?("[wiki] 断点续跑：跳过已完成的前 \(startBatch)/\(batches.count) 批")
             }
         } else {
-            Self.removeCheckpoint(wikiDirectory: wikiDirectory)
+            Self.removeCheckpoint(wikiDirectory: wikiDirectory, key: checkpointKey)
         }
 
         // 已有词条状态：slug → (markdown, description, sources)。构建是增量合并式：
@@ -460,7 +462,8 @@ public final class WikiBuilder {
                 Self.saveCheckpoint(fingerprint: fingerprint,
                                     batchCount: batches.count,
                                     completedBatches: index + 1,
-                                    wikiDirectory: wikiDirectory)
+                                    wikiDirectory: wikiDirectory,
+                                    key: checkpointKey)
             }
         }
 
@@ -1727,30 +1730,34 @@ public final class WikiBuilder {
         var savedAt: String
     }
 
-    static func checkpointURL(wikiDirectory: String) -> URL {
-        URL(fileURLWithPath: (wikiDirectory as NSString)
-            .appendingPathComponent("checkpoint.json"))
+    /// key 非空时用 `checkpoint-<key>.json`，让热点 pass 与全量构建各自持有
+    /// 独立断点，互不干扰（热点集变化不会让全量构建的断点失效）。
+    static func checkpointURL(wikiDirectory: String, key: String = "") -> URL {
+        let name = key.isEmpty ? "checkpoint.json" : "checkpoint-\(key).json"
+        return URL(fileURLWithPath: (wikiDirectory as NSString)
+            .appendingPathComponent(name))
     }
 
-    static func loadCheckpoint(wikiDirectory: String) -> BatchCheckpoint? {
-        guard let data = try? Data(contentsOf: checkpointURL(wikiDirectory: wikiDirectory)) else {
-            return nil
-        }
+    static func loadCheckpoint(wikiDirectory: String, key: String = "") -> BatchCheckpoint? {
+        guard let data = try? Data(contentsOf:
+                checkpointURL(wikiDirectory: wikiDirectory, key: key)) else { return nil }
         return try? JSONDecoder().decode(BatchCheckpoint.self, from: data)
     }
 
     static func saveCheckpoint(fingerprint: String, batchCount: Int,
-                               completedBatches: Int, wikiDirectory: String) {
+                               completedBatches: Int, wikiDirectory: String,
+                               key: String = "") {
         let checkpoint = BatchCheckpoint(fingerprint: fingerprint,
                                          batchCount: batchCount,
                                          completedBatches: completedBatches,
                                          savedAt: ISO8601DateFormatter().string(from: Date()))
         guard let data = try? JSONEncoder().encode(checkpoint) else { return }
-        try? data.write(to: checkpointURL(wikiDirectory: wikiDirectory), options: .atomic)
+        try? data.write(to: checkpointURL(wikiDirectory: wikiDirectory, key: key), options: .atomic)
     }
 
-    static func removeCheckpoint(wikiDirectory: String) {
-        try? FileManager.default.removeItem(at: checkpointURL(wikiDirectory: wikiDirectory))
+    static func removeCheckpoint(wikiDirectory: String, key: String = "") {
+        try? FileManager.default.removeItem(at: checkpointURL(wikiDirectory: wikiDirectory,
+                                                              key: key))
     }
 
     // MARK: 归并 pass（organizer 的语义部分）

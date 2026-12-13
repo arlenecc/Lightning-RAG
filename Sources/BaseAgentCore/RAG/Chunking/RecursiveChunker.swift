@@ -8,20 +8,29 @@ struct RecursiveChunker {
 
     static func split(_ text: String, options: ChunkingOptions) -> [String] {
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return [] }
+        // 直接按分隔符层级递归：段落 → 换行 → 句末 → 词间 → 字符。
+        // 不能再预先按 token 硬切——预切会把段落/句子从中间劈开，后续
+        // 各层分隔符只能看到碎片，无法恢复自然边界（表格/代码也一样）。
+        // 超长单行由最后一层 `splitByTokens` 处理，不会漏掉。
+        // 按总预算估算片数，取均分目标：贪心填满会让尾片远低于 80%，
+        // 而句子是离散单元、事后既拆不开也合不进（合并会超预算被 embedding
+        // 截断）。均分从源头让每片都落在目标附近。
         let budget = options.contentBudgetTokens
-        // 先按 token 预算硬切，防止单行超长（代码/表格）。
-        let capped = splitByTokens(text, maxTokens: budget)
-        var output: [String] = []
-        for piece in capped {
-            output.append(contentsOf: splitRecursive(piece, separators: separators,
-                                                     options: options, depth: 0))
-        }
+        let total = options.tokenCounter(text)
+        // 片数按 chunkSize（含 overlap 的完整预算）估算，而非扣掉 overlap 的
+        // 正文预算——否则会多切一片，尾片低于 80%。目标仍不超过正文预算。
+        let count = max(1, Int(ceil(Double(total) / Double(options.chunkSizeTokens))))
+        let target = count > 1 ? max(options.chunkSizeTokens * 4 / 5,
+                                     min(budget, total / count)) : budget
+        let output = splitRecursive(text, separators: separators,
+                                    options: options, depth: 0, target: target)
         return output.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
     }
 
     private static func splitRecursive(_ text: String, separators: [String],
-                                       options: ChunkingOptions, depth: Int) -> [String] {
+                                       options: ChunkingOptions, depth: Int,
+                                       target: Int) -> [String] {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
         let budget = options.contentBudgetTokens
@@ -37,7 +46,8 @@ struct RecursiveChunker {
             return splitByTokens(trimmed, maxTokens: budget)
         }
         guard trimmed.contains(sep) else {
-            return splitRecursive(trimmed, separators: separators, options: options, depth: depth + 1)
+            return splitRecursive(trimmed, separators: separators, options: options,
+                                  depth: depth + 1, target: target)
         }
 
         let parts = componentsKeeping(trimmed, separator: sep)
@@ -54,15 +64,19 @@ struct RecursiveChunker {
             let candidate = current + part
             if options.tokenCounter(candidate) <= budget {
                 current = candidate
+                // 达到均分目标即收片，不再贪心填满到预算上限。
+                if options.tokenCounter(current) >= target { flush() }
                 continue
             }
             flush()
             // 单个 part 仍然超限 → 用更细的分隔符继续递归。
             if options.tokenCounter(part) > budget {
                 chunks.append(contentsOf: splitRecursive(part, separators: separators,
-                                                         options: options, depth: depth + 1))
+                                                         options: options, depth: depth + 1,
+                                                         target: target))
             } else {
                 current = part
+                if options.tokenCounter(current) >= target { flush() }
             }
         }
         flush()
@@ -97,10 +111,14 @@ struct RecursiveChunker {
             current.append(char)
             used += char.unicodeScalars.reduce(0.0) { $0 + EmbeddingTokenEstimator.weight($1) }
             if used >= Double(budget) {
-                let breakIndex = lastNaturalBreak(in: current)
-                if breakIndex > current.count / 2 {
-                    let head = String(current.prefix(breakIndex))
-                    let tail = String(current.dropFirst(breakIndex))
+                // 先在后半段找句末；找不到再全段找，宁可切小一点也不要
+                // 从句子中间劈开（后半段可能是一整句长文本/表格行）。
+                let breakIndex = lastNaturalBreak(in: current, minimumFraction: 0.5)
+                let fallbackIndex = breakIndex > 0
+                    ? breakIndex : lastNaturalBreak(in: current, minimumFraction: 0)
+                if fallbackIndex > 0 {
+                    let head = String(current.prefix(fallbackIndex))
+                    let tail = String(current.dropFirst(fallbackIndex))
                     if !head.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         chunks.append(head)
                     }
@@ -119,14 +137,16 @@ struct RecursiveChunker {
         return chunks
     }
 
-    private static func lastNaturalBreak(in text: String) -> Int {
+    private static func lastNaturalBreak(in text: String,
+                                         minimumFraction: Double) -> Int {
         let chars = Array(text)
         guard !chars.isEmpty else { return 0 }
-        let lower = max(1, chars.count / 2)
+        let lower = max(1, Int(Double(chars.count) * minimumFraction))
         var index = chars.count - 1
-        while index > lower {
+        while index >= lower {
             let ch = chars[index]
-            if ch == "\n" || ch == "。" || ch == "！" || ch == "？" || ch == "." {
+            if ch == "\n" || ch == "。" || ch == "！" || ch == "？" || ch == "；"
+                || ch == "." || ch == "!" || ch == "?" || ch == ";" {
                 return index + 1
             }
             index -= 1

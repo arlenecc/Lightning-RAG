@@ -1348,6 +1348,47 @@ public final class RAGEngine {
         return out
     }
 
+    /// 第一阶段（快速初稿）输入：每个文件一份「目录结构 + 章节摘要 + 全书摘要」
+    /// 合成切片。复用 WikiBuilder 现有分批（按 source 连续 → 一文件一批）与整条
+    /// 提取/质检/索引流程，只是输入从全文切片换成轻量摘要，故能快速出可用初稿。
+    /// 没有摘要的文件跳过（避免空输入诱导模型编造）；目录来自 documents.chapters
+    /// 完整树（不是 digest 的 1-2 级骨架）。
+    public func wikiDraftChunks() -> [KnowledgeGraphStore.ChunkListItem] {
+        guard let store = try? ensureMetadataStore() else { return [] }
+        var out: [KnowledgeGraphStore.ChunkListItem] = []
+        for doc in store.allDocumentRows() {
+            let outline = OutlineResolver.outlineText(fromChaptersJSON: doc.chapters) ?? ""
+            let chapters = (try? store.chapterSummaries(docID: doc.docID)) ?? []
+            let book = try? store.bookSummary(docID: doc.docID)
+            var parts: [String] = []
+            if !outline.isEmpty {
+                parts.append("【章节目录结构】\n\(outline)")
+            }
+            if !chapters.isEmpty {
+                let lines = chapters.map { c -> String in
+                    let title = c.title.isEmpty ? c.heading : c.title
+                    return "- \(title)：\(c.summary)"
+                }
+                parts.append("【章节摘要】\n\(lines.joined(separator: "\n"))")
+            }
+            if let summary = book, !summary.summary.isEmpty {
+                parts.append("【全书摘要】\n\(summary.summary)")
+            }
+            guard !parts.isEmpty else { continue }
+            let text = parts.joined(separator: "\n\n")
+            // synthetic- 前缀：与真实切片 id 区分，便于溯源与调试。source 用
+            // mdPath（绝对路径）：与 refined 阶段的 chunks.source（绝对路径）
+            // 同格式——保证两阶段词条的 sources/热点溯源/目录树键全程对齐
+            // （docName 是相对路径，跨阶段错位会让 draft 命中的热点在 refined
+            // 切片里匹配不上、refined 目录树下发失效）。
+            let source = doc.mdPath.isEmpty ? doc.docName : doc.mdPath
+            out.append(KnowledgeGraphStore.ChunkListItem(
+                id: "draft|\(doc.docID)", text: text,
+                source: source, heading: ""))
+        }
+        return out
+    }
+
     /// 选择知识图谱抽取模型：显式传入 > 已注入辅助模型 > 主模型兜底。
     /// 返回 `usedFallback` 供调用方提示「抽取期间系统会变慢」。
     private func resolveKnowledgeGraphLLM(
@@ -1475,6 +1516,30 @@ public final class RAGEngine {
         (try? ensureWikiStore())?.pageCount() ?? 0
     }
 
+    /// 当前 wiki 构建阶段与对应源指纹（未构建过返回 nil）。
+    public func wikiBuildStage() -> (stage: WikiBuildStage, fingerprint: String)? {
+        (try? ensureWikiStore())?.buildStage()
+    }
+
+    /// 查询命中热点记账：把命中的原始文档 source（绝对路径，不带 zone 前缀）
+    /// 写入本引擎 wiki.db，供按需优先提取使用。供 wikiSearch 调用。
+    public func recordWikiHotHits(_ sources: [String]) {
+        guard !sources.isEmpty, let store = try? ensureWikiStore() else { return }
+        store.recordHotHits(sources)
+    }
+
+    /// 本引擎待提取的热点 source（命中后尚未被热点 pass 处理）。
+    public func pendingWikiHotSources(limit: Int = 64) -> [String] {
+        guard let store = try? ensureWikiStore() else { return [] }
+        return store.pendingHotSources(limit: limit)
+    }
+
+    /// 把本引擎这些 source 的热点标记为已提取（热点 pass 处理后调用）。
+    public func markWikiHotExtracted(_ sources: [String]) {
+        guard !sources.isEmpty, let store = try? ensureWikiStore() else { return }
+        store.markHotExtracted(sources)
+    }
+
     /// wiki 构建数据源选择（与 KnowledgeGraphBuilder 的 extraChunkRefs 契约一致）。
     /// extraChunkRefs 非空时视为调用方提供的完整集合（按 id 去重，跨分区聚合里
     /// 已含本分区），不再拼接自身 chunks 表，避免默认分区切片重复蒸馏。
@@ -1495,12 +1560,15 @@ public final class RAGEngine {
 
     /// 本分区各文档的目录树（仅章节标题，来自 documents 表的 chapters JSON）。
     /// wiki 构建批次随批下发，使命名与粒度跨批一致；无目录的文档不在映射里。
+    /// 键用 mdPath（绝对路径）：与 chunks.source 同格式，draft/refined 两个
+    /// 阶段的 `docOutlines[chunk.source]` 都能命中（docName 相对路径查不到）。
     public func wikiDocOutlines() -> [String: String] {
         var out: [String: String] = [:]
         for record in store?.allDocumentRows() ?? [] {
             guard let text = OutlineResolver.outlineText(fromChaptersJSON: record.chapters),
                   !text.isEmpty else { continue }
-            out[record.docName] = text
+            let key = record.mdPath.isEmpty ? record.docName : record.mdPath
+            out[key] = text
         }
         return out
     }
@@ -1549,7 +1617,12 @@ public final class RAGEngine {
         progress: ((Int, Int, String) -> Void)? = nil,
         log: ((String) -> Void)? = nil,
         extraChunkRefs: [KnowledgeGraphStore.ChunkListItem] = [],
-        extraDocOutlines: [String: String] = [:]
+        extraDocOutlines: [String: String] = [:],
+        stage: WikiBuildStage = .refined,
+        extraDraftChunks: [KnowledgeGraphStore.ChunkListItem] = [],
+        sourceFingerprint: String = "",
+        hotSources: [String] = [],
+        checkpointKey: String = ""
     ) async -> WikiBuildStats {
         var stats = WikiBuildStats()
         guard let selection = resolveKnowledgeGraphLLM(preferred: auxLLM) else {
@@ -1568,11 +1641,59 @@ public final class RAGEngine {
         // 为空才读本引擎 chunks 表。此前是「自身 + extra」拼接，而调用方传入的
         // 全分区聚合（allZonesKnowledgeGraphSourceChunks）已包含默认分区，
         // 导致默认分区切片被蒸馏两遍（单分区也整库翻倍、双倍 LLM 批次）。
-        let chunks = Self.resolveSourceChunks(own: knowledgeGraphSourceChunks(),
+        var chunks: [KnowledgeGraphStore.ChunkListItem]
+        if stage == .draft {
+            // 第一阶段：每文件目录+章节摘要+全书摘要的合成切片。extra 非空 =
+            // 调用方已聚合全部挂载分区的 draft（同 extraChunkRefs 契约）。
+            chunks = Self.resolveSourceChunks(own: wikiDraftChunks(),
+                                              extraChunkRefs: extraDraftChunks)
+            if chunks.isEmpty {
+                log?("[wiki] 还没有任何文档摘要（目录/章节摘要/全书摘要），"
+                    + "无法生成 wiki 初稿；请先生成摘要或直接做完整构建")
+                return stats
+            }
+            log?("[wiki] 第一阶段（初稿）：用 \(chunks.count) 份文档摘要快速生成 wiki")
+        } else {
+            chunks = Self.resolveSourceChunks(own: knowledgeGraphSourceChunks(),
                                               extraChunkRefs: extraChunkRefs)
-        guard !chunks.isEmpty else {
-            log?("[wiki] 知识库还没有任何切片，请先完成知识同步再构建 wiki")
-            return stats
+            guard !chunks.isEmpty else {
+                log?("[wiki] 知识库还没有任何切片，请先完成知识同步再构建 wiki")
+                return stats
+            }
+        }
+        // 热点优先 pass：只保留命中文档的切片，让热点文件先被细化。热源的
+        // source 带 zone 前缀（分区名/绝对路径），与 chunks.source 同格式；
+        // 也兼容不带前缀的原始绝对路径（单分区直调）。makeBatches 按 source
+        // 连续切批，热点切片自然排进前面的批，先落盘、可抢占时保住热点成果。
+        if stage == .refined, !hotSources.isEmpty {
+            // 热源格式（Agent.allZonesPendingWikiHotSources）：
+            //   `zoneID|zoneName/原始source`（原始 source 多为 /abs/path）。
+            // chunk.source 格式（allZonesKnowledgeGraphSourceChunks）：
+            //   `zoneName//abs/path`。
+            // 归一到「原始文档路径」比较，兼容：带/不带 zoneID、带/不带 zoneName、
+            // 单库直调（裸路径）与多库聚合（双前缀）各种组合。
+            func normalizedPath(_ s: String) -> String {
+                var x = s
+                if let bar = x.firstIndex(of: "|") { x = String(x[x.index(after: bar)...]) }
+                // 去掉第一个 "/" 之前的 zoneName 段（保留 "/" 起的路径）
+                if let slash = x.firstIndex(of: "/") { x = String(x[slash...]) }
+                // 折叠 // 前缀为单 /（zoneName//abs/path → /abs/path）
+                while x.hasPrefix("//") { x.removeFirst() }
+                return x
+            }
+            let hotPaths = Set(hotSources.map(normalizedPath))
+            let filtered = chunks.filter { chunk in
+                let path = normalizedPath(chunk.source)
+                if hotPaths.contains(path) { return true }
+                // 兜底后缀匹配：路径可能只到目录或带不同前缀深度。
+                return hotPaths.contains { path.hasSuffix($0) || $0.hasSuffix(path) }
+            }
+            if filtered.isEmpty {
+                log?("[wiki] 热点 pass：\(hotSources.count) 个热点文档无可细化切片，跳过")
+                return stats
+            }
+            chunks = filtered
+            log?("[wiki] 热点优先 pass：\(hotSources.count) 个热点文档 / \(chunks.count) 切片")
         }
         // 目录树与切片同契约：extra 非空 = 全分区聚合（AppModel 注入），否则读本分区。
         let docOutlines = Self.resolveDocOutlines(own: wikiDocOutlines(),
@@ -1593,11 +1714,16 @@ public final class RAGEngine {
         // 批次输入预算按所选模型的窗口自适应：窗口小的辅助模型（如 8k）装不下
         // 默认 20k 字符批次，超窗会把系统提示截掉，模型失去 SOP 后输出的就是
         // 无格式垃圾。批次变多但每批都完整可用。
+        // 阶段参与指纹：draft/refined 输入不同，检查点必须分开，否则 refined
+        // 会命中 draft 的检查点而被整体跳过（新内容永远蒸馏不进来）。
+        let resumeFP = (checkpointKey.isEmpty ? "" : checkpointKey + "|")
+            + stage.rawValue + "|" + Self.wikiCorpusFingerprint(from: chunks)
         stats = await builder.build(sourceChunks: chunks,
                                     docOutlines: docOutlines,
                                     batchCharBudget: Self.wikiBatchCharBudget(
                                         contextWindowTokens: service.contextWindow),
-                                    resumeFingerprint: Self.wikiCorpusFingerprint(from: chunks),
+                                    resumeFingerprint: resumeFP,
+                                    checkpointKey: checkpointKey,
                                     shouldCancel: { Task.isCancelled },
                                     progress: progress, log: log)
 
@@ -1620,7 +1746,11 @@ public final class RAGEngine {
         var gapOutcomes: [WikiResolver.GapOutcome] = []
         let pagesDir = (wikiDirectory as NSString).appendingPathComponent("pages")
         var allPages = loadWikiPagesWithDBChunks(pagesDir)
-        if !Task.isCancelled, stats.pagesWritten > 0 || stats.mergesApplied > 0 {
+        // 热点 pass 只带命中文档的切片（子集），却要验全库 pages，非热点页会因
+        // 切片缺席被误记「无法回验」、虚增 failedPages。热点是局部增量，全量质检
+        // 由常规 refined/质检抽检负责，这里跳过 verify/resolver。
+        if !Task.isCancelled, checkpointKey.isEmpty,
+           stats.pagesWritten > 0 || stats.mergesApplied > 0 {
             let verifier = WikiVerifier(
                 evidenceCharBudget: Self.wikiBatchCharBudget(
                     contextWindowTokens: service.contextWindow)) { messages, shouldCancel in
@@ -1701,11 +1831,16 @@ public final class RAGEngine {
         // 疑点聚合页（escalations.md，参考实现根部红旗清单的收缩版）+ 目录重建：
         // 都要在索引重建之前落盘，随 FTS 一起可检索。
         if stats.pagesWritten > 0 || stats.mergesApplied > 0 || !allPages.isEmpty {
-            WikiBuilder.writeEscalations(pagesDirectory: pagesDir,
-                                         verifyPages: verifySummary?.pages ?? [],
-                                         outcomes: gapOutcomes,
-                                         failedBatches: stats.failedBatches,
-                                         pages: &allPages)
+            // 热点 pass 跳过了 verify/resolver，verifySummary/gapOutcomes 是空值；
+            // 若此处用空数据重写 escalations，会抹掉全量构建积累的疑点/缺口清单。
+            // 热点是局部增量——保留既有 escalations.md，只重建随页变化的目录/技能页。
+            if checkpointKey.isEmpty {
+                WikiBuilder.writeEscalations(pagesDirectory: pagesDir,
+                                             verifyPages: verifySummary?.pages ?? [],
+                                             outcomes: gapOutcomes,
+                                             failedBatches: stats.failedBatches,
+                                             pages: &allPages)
+            }
             WikiBuilder.writeIndex(pages: allPages, wikiDirectory: wikiDirectory)
             WikiBuilder.writeSkill(pages: allPages, wikiDirectory: wikiDirectory)
         }
@@ -1732,11 +1867,25 @@ public final class RAGEngine {
             log?("[wiki] 索引重建失败：\(error.localizedDescription)")
         }
 
+        // 阶段记账：只有真正跑过（有批次）才落 stage，避免空跑覆盖已完成阶段。
+        // fingerprint 用「源文档指纹」（非 chunks），与 dreaming 判定同源；
+        // 细化阶段完成即记 refined，draft 完成记 draft。
+        // 热点 pass（checkpointKey 非空）不写 stage：它是局部增量，不应把全局
+        // 阶段/指纹改成子集状态（否则会误导 dreaming 认为全量已细化）。
+        if checkpointKey.isEmpty, stats.batches > 0, stats.failedBatches < stats.batches {
+            let sourceFP = sourceFingerprint.isEmpty
+                ? Self.wikiCorpusFingerprint(from: chunks) : sourceFingerprint
+            if let store = try? ensureWikiStore() {
+                try? store.setBuildStage(stage, fingerprint: sourceFP)
+            }
+        }
+
         // 构建报告落盘：护栏计数与质检结论持久化（设置页读取展示，排查不再
         // 依赖翻日志）。
         WikiBuildReport.save(
             WikiBuildReport(
                 finishedAt: ISO8601DateFormatter().string(from: Date()),
+                stage: stage.rawValue,
                 fingerprint: Self.wikiCorpusFingerprint(from: chunks),
                 indexPages: indexPages,
                 batches: stats.batches,
@@ -2030,8 +2179,23 @@ public final class RAGEngine {
         let sourceHits: [SearchHit]
         do {
             let metadataStore = try ensureMetadataStore()
-            sourceHits = try metadataStore.chunks(
-                withIDs: orderedRefs.map { $0.chunkID }, limit: 256)
+            // 多库构建时 chunkID 带 `zoneID|` 前缀（见 Agent.allZonesKnowledgeGraphSourceChunks），
+            // 而词条只存于默认库、默认库的 chunks 表是裸 id。直接按带前缀 id 查
+            // 恒为空 → 剥掉前缀再查一次（默认分区切片的正文就在本库）。非默认
+            // 分区切片的正文在各自库，这里取不到，由 multiZoneSearch 逐库检索时
+            // 各自的原文 FTS 轨补气泡。
+            var wanted: [String] = []
+            var seenWanted = Set<String>()
+            for ref in orderedRefs {
+                let candidates = [ref.chunkID,
+                                  ref.chunkID.split(separator: "|", maxSplits: 1).last
+                                      .map(String.init) ?? ref.chunkID]
+                for id in candidates {
+                    guard !id.isEmpty, seenWanted.insert(id).inserted else { continue }
+                    wanted.append(id)
+                }
+            }
+            sourceHits = try metadataStore.chunks(withIDs: wanted, limit: 256)
         } catch {
             AgentLog.warning("[wiki] 词条来源切片回读失败：\(error.localizedDescription)")
             sourceHits = []
@@ -2074,6 +2238,14 @@ public final class RAGEngine {
             return RAGRetrievalOutcome(
                 context: "（wiki 索引命中但页文件已丢失，请重新构建知识 Wiki）", citations: [])
         }
+        // 热点记账：三轨命中的原始文档 source 都算（双轨检索的 wiki 词条轨经
+        // 来源切片拿到 source，原文 FTS 轨与词条来源切片轨直接是 hit.source）。
+        // 记到本引擎 wiki.db；多分区由各 zone 引擎各自记录，构建前统一聚合。
+        var hotSources = sourceChunkRefs.map { $0.source }
+        hotSources += textHits.map { $0.source }
+        hotSources += sourceHits.map { $0.source }
+        recordWikiHotHits(hotSources)
+
         return RAGRetrievalOutcome(
             context: contextSections.joined(separator: "\n\n---\n\n"),
             citations: citations,
@@ -4150,8 +4322,8 @@ public final class RAGEngine {
         let limit = max(16, provider.maxContentTokens)
         guard configured > limit else { return (options, nil) }
         options.chunkSizeTokens = limit
-        // overlap 也计入模型输入预算，同步压到 10%。
-        options.overlapTokens = min(options.overlapTokens, limit / 10)
+        // overlap 也计入模型输入预算，同步压到 5%。
+        options.overlapTokens = min(options.overlapTokens, limit / 20)
         return (options, configured)
     }
 

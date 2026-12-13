@@ -1,5 +1,14 @@
 import Foundation
 
+// MARK: - 两阶段构建
+
+/// wiki 构建阶段。draft = 基于每个文件的目录/章节摘要/全书摘要快速产出初稿，
+/// 用户可尽快用上；refined = 读取全部文本切片细化、提升覆盖与质量。
+public enum WikiBuildStage: String, Sendable, Equatable, Codable {
+    case draft
+    case refined
+}
+
 // MARK: - Wiki 词条模型
 
 /// 一个 wiki 词条（一个 markdown 文件）的解析结果。

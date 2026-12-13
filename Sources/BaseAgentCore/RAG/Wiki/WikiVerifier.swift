@@ -59,6 +59,8 @@ struct WikiRepair: Sendable {
 /// 质量不再只存在于日志流里，设置页与排查都可直接读取。
 public struct WikiBuildReport: Codable, Sendable, Equatable {
     public var finishedAt: String
+    /// 本次构建阶段（可选，旧报告缺该键；draft 初稿 / refined 细化）。
+    public var stage: String?
     /// 本轮语料指纹（`RAGEngine.wikiCorpusFingerprint`）。
     public var fingerprint: String
     /// 索引词条数。

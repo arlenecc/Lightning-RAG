@@ -123,7 +123,7 @@ final class RAGEngineNomicInt8E2ETests: XCTestCase {
         XCTAssertEqual(int8Config.ragMatryoshka, .auto)
         XCTAssertEqual(int8Config.ragMatryoshkaDim, 512)
         XCTAssertEqual(int8Config.ragChunkSize, 800)
-        XCTAssertEqual(int8Config.ragChunkOverlap, 80)
+        XCTAssertEqual(int8Config.ragChunkOverlap, 40)
 
         let provider = try XCTUnwrap(
             LocalModelFactory.shared.makeEmbedding(config: int8Config),

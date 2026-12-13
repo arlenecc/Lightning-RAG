@@ -47,7 +47,7 @@ final class ChunkParameterConsistencyTests: XCTestCase {
             config: config, embedding: WindowedFakeEmbedding())
         XCTAssertEqual(resolved.clampedFrom, 1_200, "收口前的用户设置值必须回传，用于日志")
         XCTAssertEqual(resolved.options.chunkSizeTokens, 510, "不得超模型窗口（512 − 2 特殊 token）")
-        XCTAssertEqual(resolved.options.overlapTokens, 51, "overlap 计入模型输入，按 10% 同步收口")
+        XCTAssertEqual(resolved.options.overlapTokens, 25, "overlap 计入模型输入，按 5% 同步收口")
     }
 
     func testChunkSizeBelowWindowIsKeptVerbatim() {

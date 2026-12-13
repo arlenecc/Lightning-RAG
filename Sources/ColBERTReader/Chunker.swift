@@ -12,7 +12,7 @@ struct ChunkOptions {
     var minChars = 2500
     var maxChars = 3000
     var targetChars = 2750
-    var overlapRatio = 0.01
+    var overlapRatio = 0.05
     var semanticThreshold = 0.55
     var similarityFloor = 0.15
 }
