@@ -121,4 +121,20 @@ final class CoreOpinionExtractorTests: XCTestCase {
         XCTAssertEqual(try CoreOpinionExtractor.extractScanningAll(text, topN: 5),
                        CoreOpinionExtractor.extract(text, topN: 5))
     }
+
+    /// 英文参考文献条目（CJK 占比 <15% 的长 ASCII 句）被过滤，不再挤进
+    /// 核心句或保真席位；中英混排的中文正文句不受影响。
+    func testCitationFragmentsAreFiltered() {
+        let text = """
+        苏巴哈斯是「为无地址的地方提供地址」组织的项目经理，向印度每个贫民窟提供街道地址。
+        Condit, The Port of New York, 2:346.29.64-65.30.
+        截至 2015 年，政府透露只有 0.03%的阿达哈尔卡的号码是通过这种方式发布的。
+        Working Paper, University of Chicago Graduate School of Business, 1999, and the International Monetary Fund, World Economic Outlook, September 2002, p. 116, contend that the cost of sea freight has not fallen significantly in recent decades.
+        """
+        let extracted = CoreOpinionExtractor.extract(text, topN: 5)
+        XCTAssertFalse(extracted.contains { $0.contains("Condit") }, "文献条目被过滤")
+        XCTAssertFalse(extracted.contains { $0.contains("Working Paper") }, "长英文文献句被过滤")
+        XCTAssertTrue(extracted.contains { $0.contains("苏巴哈斯") }, "中文核心句保留")
+        XCTAssertTrue(extracted.contains { $0.contains("0.03%") }, "混排数字事实句保留")
+    }
 }

@@ -179,4 +179,136 @@ final class OutlineResolverTests: XCTestCase {
             nodes: deep, totalEntries: 3, anchoredEntries: 0,
             noiseEntries: 0, textLength: 100), 0)
     }
+
+    /// 目录条目「1、加尔各答…」锚到部标题+章节名同行（「发展 1、加尔各答…」）：
+    /// 去标点锚定键包含匹配生效，章节正文从真实标题行开始，不再均匀插值出
+    /// 把序言内容并进第 1 章的虚构边界（实测章节摘要串页的根因）。
+    func testTOCAnchorsFusedPartHeaderAndChapterTitle() throws {
+        let markdown = """
+        # 街道地址的故事
+
+        序言之前的介绍内容，讲述桑尼·卡森街道命名的争议故事。
+
+        发展 1、加尔各答：街道地址如何改变贫民窟？
+
+        苏巴哈斯是「为无地址的地方提供地址」组织的项目经理，向印度贫民窟提供街道地址。
+
+        2、海地：街道地址能阻止流行病吗？
+
+        海地 chapter 的正文内容，讨论流行病防治。
+        """
+        let toc = """
+        发展
+        1、加尔各答：街道地址如何改变贫民窟？
+        2、海地：街道地址能阻止流行病吗？
+        """
+        let resolved = OutlineResolver.resolve(markdown: markdown,
+                                               parsedOutline: toc,
+                                               docName: "book.pdf",
+                                               tocEntries: OutlineResolver.tocEntries(
+                                                   fromChaptersJSON: encode([
+                                                       ["level": 1, "title": "发展"],
+                                                       ["level": 2, "title": "1、加尔各答：街道地址如何改变贫民窟？"],
+                                                       ["level": 2, "title": "2、海地：街道地址能阻止流行病吗？"],
+                                                   ])))
+        let kolkata = resolved.sections.first { $0.title.contains("加尔各答") }
+        XCTAssertNotNil(kolkata)
+        XCTAssertTrue(kolkata?.body.contains("苏巴哈斯") ?? false, "章节正文从真实标题行开始")
+        XCTAssertFalse(kolkata?.body.contains("桑尼·卡森") ?? true, "序言内容不再并进第 1 章")
+    }
+
+    /// 页眉式截断标题（「# 8 伊朗：为什么街道名称」≠ 目录全文）：目录 ⊇ 行的
+    /// 前缀包含匹配让截断标题也能锚定，避免该章被均匀插值。
+    func testTOCAnchorsTruncatedPageHeaderTitles() throws {
+        let markdown = """
+        # 8 伊朗：为什么街道名称
+
+        伊朗 chapter 正文，讨论街道名称随革命运动改变。
+        """
+        let toc = "8、伊朗：为什么街道名称 会随着革命运动而改变？"
+        let resolved = OutlineResolver.resolve(markdown: markdown,
+                                               parsedOutline: toc,
+                                               docName: "book.pdf",
+                                               tocEntries: OutlineResolver.tocEntries(
+                                                   fromChaptersJSON: encode([
+                                                       ["level": 2, "title": "8、伊朗：为什么街道名称 会随着革命运动而改变？"],
+                                                   ])))
+        XCTAssertEqual(resolved.sections.first?.body, "伊朗 chapter 正文，讨论街道名称随革命运动改变。")
+    }
+
+    /// 目录页 OCR 漏印章号章节（9 → 11 缺 10）：insertMissingNumberedChapters
+    /// 在前一节点正文区间内找到「10」开头的标题行，插入节点并收紧边界。
+    /// （实测《地址的故事》目录页漏掉「10、佛罗里达州的好莱坞」。）
+    func testInsertsMissingNumberedChapterFromBody() throws {
+        let markdown = """
+        序言与第 1-8 章的正文内容。
+        # 9 柏林：关于反思过去
+        柏林 chapter 正文内容。
+        # 10 佛罗里达州的好莱坞：为什么美国人不能停止关于南部联盟街道名称的
+        好莱坞 chapter 正文内容，讨论南部联盟街道名称争议。
+        # 11 圣路易斯：马丁·路德·金的街道
+        圣路易斯 chapter 正文内容。
+        """
+        let nodes = [
+            OutlineNode(level: 2, title: "9、柏林：关于反思过去，纳粹的街道名称告诉了我们什么信息？",
+                        start: 14, end: 44, page: 209),
+            OutlineNode(level: 2, title: "11、圣路易斯：马丁·路德·金的街道 揭示了美国哪些种族信息？",
+                        start: 118, end: 160, page: 247),
+        ]
+        let (completed, inserted) = OutlineResolver.insertMissingNumberedChapters(
+            nodes, markdown: markdown)
+        XCTAssertTrue(inserted, "缺章被补回")
+        XCTAssertEqual(completed.count, 3)
+        XCTAssertEqual(completed[1].title, "10 佛罗里达州的好莱坞：为什么美国人不能停止关于南部联盟街道名称的")
+        XCTAssertEqual(completed[1].level, 2)
+        XCTAssertEqual(completed[0].end, completed[1].start, "柏林章的右边界收紧到好莱坞起点")
+        XCTAssertEqual(completed[1].end, completed[2].start, "好莱坞章右边界到圣路易斯起点")
+        // 编号连续的目录不再触发插入；「10 年后…」正文句不算章节起点。
+        let contiguous = [
+            OutlineNode(level: 2, title: "1、加尔各答", start: 0, end: 30, page: 32),
+            OutlineNode(level: 2, title: "2、海地", start: 30, end: 60, page: 57),
+        ]
+        let (unchanged, noneInserted) = OutlineResolver.insertMissingNumberedChapters(
+            contiguous, markdown: "1、加尔各答\n正文。\n10 年后的统计数字出现了。\n2、海地\n")
+        XCTAssertFalse(noneInserted)
+        XCTAssertEqual(unchanged.count, 2)
+    }
+
+    /// resolve 端到端：目录缺章时正则候选胜出的合成文档也能保住完整章节集。
+    func testResolveKeepsBodyHeadingWhenTOCMissingChapter() throws {
+        let markdown = """
+        # 9 柏林：关于反思过去
+
+        柏林 chapter 正文内容。
+
+        # 10 佛罗里达州的好莱坞：为什么美国人不能停止关于南部联盟街道名称的
+
+        好莱坞 chapter 正文内容，讨论南部联盟街道名称争议。
+
+        # 11 圣路易斯：马丁·路德·金的街道
+
+        圣路易斯 chapter 正文内容。
+        """
+        let toc = "9、柏林：关于反思过去，纳粹的街道名称告诉了我们什么信息？\n11、圣路易斯：马丁·路德·金的街道 揭示了美国哪些种族信息？"
+        let resolved = OutlineResolver.resolve(markdown: markdown,
+                                               parsedOutline: toc,
+                                               docName: "book.pdf",
+                                               tocEntries: OutlineResolver.tocEntries(
+                                                   fromChaptersJSON: encode([
+                                                       ["level": 2, "title": "9、柏林：关于反思过去，纳粹的街道名称告诉了我们什么信息？"],
+                                                       ["level": 2, "title": "11、圣路易斯：马丁·路德·金的街道 揭示了美国哪些种族信息？"],
+                                                   ])))
+        let hollywood = resolved.sections.first { $0.title.contains("好莱坞") }
+        XCTAssertNotNil(hollywood, "缺失的第 10 章存在（插入或正则）")
+        XCTAssertTrue(hollywood?.body.contains("南部联盟街道名称争议") ?? false)
+        // 柏林章的正文边界收紧，不再吞并好莱坞章内容。
+        let berlin = resolved.sections.first { $0.title.contains("柏林") }
+        XCTAssertFalse(berlin?.body.contains("好莱坞 chapter 正文内容") ?? true)
+    }
+}
+
+/// 把条目数组编码成 chapters JSON（测试辅助）。
+private func encode(_ items: [[String: Any]]) -> String {
+    let data = try! JSONSerialization.data(withJSONObject: items, options: [])
+    return String(data: data, encoding: .utf8)!
 }

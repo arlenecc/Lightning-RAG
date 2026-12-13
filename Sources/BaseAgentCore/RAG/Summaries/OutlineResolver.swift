@@ -80,7 +80,11 @@ public enum OutlineResolver {
                                noiseEntries: 0, source: "none", score: 0)
         }
 
-        let repaired = repairTitles(chosen.nodes, markdown: markdown)
+        // 目录页 OCR 可能漏印章号章节（9、柏林 → 11、圣路易斯 缺 10）：
+        // 按编号连续性在正文中找回缺失章的起始行并补节点。
+        let (completed, inserted) = insertMissingNumberedChapters(chosen.nodes,
+                                                                  markdown: markdown)
+        let repaired = repairTitles(completed, markdown: markdown)
         // 择优之后再统一去噪/去重：噪声条目不该靠「换个下一行」修好，
         // 直接剔除，避免目录页条目与正文标题重复出现。
         let cleaned = deduplicate(repaired.nodes.filter {
@@ -106,7 +110,8 @@ public enum OutlineResolver {
             nodes: cleaned, sections: sections,
             source: cleaned.isEmpty ? "none" : chosen.source,
             digest: digest, chaptersJSON: chaptersJSON,
-            hadRepairs: repaired.repaired || cleaned.count != repaired.nodes.count,
+            hadRepairs: repaired.repaired || cleaned.count != repaired.nodes.count
+                || inserted,
             quality: max(0, min(1, precision * confidence)))
     }
 
@@ -296,13 +301,11 @@ public enum OutlineResolver {
         var anchors: [Int?] = []
         var searchStart = 0
         for entry in entries {
-            let target = normalize(entry.title)
+            let target = anchorKey(entry.title)
             var found: Int?
             if searchStart < lines.count {
                 for index in searchStart..<lines.count {
-                    let candidate = normalize(lines[index].text)
-                    if candidate == target
-                        || (target.count >= 4 && candidate.hasPrefix(target)) {
+                    if anchorMatches(target, lines[index]) {
                         found = index
                         break
                     }
@@ -419,6 +422,39 @@ public enum OutlineResolver {
         return replace(cjkSpaceRegex, in: collapsed, with: "")
     }
 
+    /// 锚定键：归一化后再去掉全部非字母/数字字符。
+    /// 目录条目「1、加尔各答：…？」与正文「1 加尔各答…」「# 1 加尔各答」
+    /// 归一化后仍不相等（顿号/空格/问号差异），VLM 转换的 PDF 正文几乎全部
+    /// 锚不上（实测 28 章只锚上 10 章），剩余章节在前后锚点间均匀插值出
+    /// 虚构边界，章节摘要因此串页（维也纳章混入伦敦/罗马句）。去掉标点后
+    /// 这些形态全部一致。
+    private static func anchorKey(_ line: String) -> String {
+        normalize(line).filter { $0.isLetter || $0.isNumber }
+    }
+
+    /// 目录条目与正文行的锚定匹配。`target` 是条目锚定键，`line` 是正文行。
+    /// - 相等：标准匹配；
+    /// - 行前缀 ⊇ 条目（键长 ≥4）：行 = 目录标题 + 续文（标题与首段黏行）；
+    /// - 行包含条目（键长 ≥8）：部标题与章节名同行（「发展 1、加尔各答…」）；
+    /// - 条目前缀 ⊇ 行（键长 ≥4，且行可识别为标题）：页眉式截断标题
+    ///   （「# 8 伊朗：为什么街道名称」≠ 目录全文「8、伊朗：…会随着革命运动而改变？」）。
+    ///   截断行必须是标题行，避免把恰好以同段文字开头的正文句锚进目录。
+    private static func anchorMatches(_ target: String, _ line: LineEntry) -> Bool {
+        guard !target.isEmpty else { return false }
+        let candidate = anchorKey(line.text)
+        guard !candidate.isEmpty else { return false }
+        if candidate == target { return true }
+        if target.count >= 4, candidate.hasPrefix(target) { return true }
+        if target.count >= 8, candidate.count >= 8, candidate.contains(target) {
+            return true
+        }
+        if target.count >= 4, candidate.count >= 4, target.hasPrefix(candidate),
+           line.headingTitle != nil {
+            return true
+        }
+        return false
+    }
+
     private static func replace(_ regex: NSRegularExpression, in text: String,
                                 with template: String) -> String {
         let range = NSRange(text.startIndex..<text.endIndex, in: text)
@@ -430,6 +466,79 @@ public enum OutlineResolver {
         pattern: #"(?<=[\u2E80-\u303F\u3040-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uAC00-\uD7AF\uF900-\uFAFF\uFF00-\uFFEF])[ ]+(?=[\u2E80-\u303F\u3040-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uAC00-\uD7AF\uF900-\uFAFF\uFF00-\uFFEF])"#)
 
     // MARK: - 保守修复
+
+    /// 目录页 OCR 漏印章号章节的补齐：编号连续（「9、柏林」→「11、圣路易斯」
+    /// 缺 10）时，在前一节点正文区间内找「10」开头的章节起始行（页眉截断标题
+    /// 或「10、标题」普通行），插入节点并收紧前一节点的区间。实测《地址的故事》
+    /// 目录页漏掉「10、佛罗里达州的好莱坞」，其正文被并进第 9 章参与摘要。
+    /// 只在两侧条目都带编号、缺口 ≤4 时触发，避免对无编号目录造成误伤。
+    static func insertMissingNumberedChapters(_ nodes: [OutlineNode],
+                                              markdown: String) -> ([OutlineNode], Bool) {
+        guard nodes.count >= 2 else { return (nodes, false) }
+        let lines = lineIndex(markdown)
+        var result = nodes
+        var inserted = false
+        var index = 0
+        while index < result.count - 1 {
+            let a = result[index]
+            let b = result[index + 1]
+            if let aNum = leadingNumber(a.title), let bNum = leadingNumber(b.title),
+               bNum > aNum + 1, bNum - aNum <= 4,
+               let found = findMissingChapterLine(number: aNum + 1, in: lines,
+                                                  range: (a.start, b.start)) {
+                result[index].end = found.location
+                result.insert(OutlineNode(level: a.level, title: found.title,
+                                          start: found.location, end: b.start,
+                                          page: nil),
+                              at: index + 1)
+                inserted = true
+            }
+            index += 1
+        }
+        return (result, inserted)
+    }
+
+    /// 在行序列的字符区间内找指定编号的章节起始行。
+    /// 普通行要求「10、」形态（数字后跟顿号），标题行（页眉截断）放宽为
+    /// 「10 标题」；编号后至少再跟 4 个字母/数字，避免「10 年后…」这类
+    /// 正文句被当成章节起点。
+    private static func findMissingChapterLine(number: Int, in lines: [LineEntry],
+                                               range: (start: Int, end: Int)) -> (location: Int, title: String)? {
+        guard range.end > range.start else { return nil }
+        let numberKey = String(number)
+        for line in lines {
+            guard line.location >= range.start, line.location < range.end else { continue }
+            var text = line.text
+            if let headingRange = text.range(of: #"^#{1,6}\s+"#, options: .regularExpression) {
+                text.removeSubrange(headingRange)
+            }
+            text = text.trimmingCharacters(in: .whitespaces)
+            guard text.count >= 4, text.count <= 80,
+                  !isBadTitle(text), !DocumentOutline.isNoiseTitle(text) else { continue }
+            let key = anchorKey(text)
+            guard key.hasPrefix(numberKey) else { continue }
+            guard key.dropFirst(numberKey.count).count >= 4 else { continue }
+            let headingLike = line.headingTitle != nil
+            let punctuated = text.hasPrefix("\(number)、") || text.hasPrefix("\(number).")
+                || text.hasPrefix("\(number)．")
+            guard headingLike || punctuated else { continue }
+            return (line.location, text)
+        }
+        return nil
+    }
+
+    /// 标题开头的阿拉伯编号（「9、柏林」→ 9；「第 1 章」→ nil）。
+    private static func leadingNumber(_ title: String) -> Int? {
+        let trimmed = title.trimmingCharacters(in: .whitespaces)
+        guard let match = leadingNumberRegex.firstMatch(
+            in: trimmed,
+            range: NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)),
+            let range = Range(match.range(at: 1), in: trimmed) else { return nil }
+        return Int(trimmed[range])
+    }
+
+    private static let leadingNumberRegex = try! NSRegularExpression(
+        pattern: #"^(\d{1,3})[、.．,，:：]\s*"#)
 
     /// 按归一化标题保留首次出现（正文位置更早、更适合做章节边界）。
     private static func deduplicate(_ nodes: [OutlineNode]) -> [OutlineNode] {

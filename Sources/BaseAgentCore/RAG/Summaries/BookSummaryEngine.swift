@@ -406,8 +406,8 @@ public final class BookSummaryEngine: @unchecked Sendable {
             // 大部头的粗层级章节可达数十万字：整段 extract 的 TextRank 是
             // O(n²)（数千句 → 分钟级 + 数百 MB 图矩阵），改接分窗版并每窗
             // 检查取消，取消延迟从"不可中断"降到单窗约 0.2s。
-            let core = try CoreOpinionExtractor.extractScanningAll(
-                body, topN: 3, isCancelled: { cancellation.cancelled })
+            let core = Self.dedupSentences(try CoreOpinionExtractor.extractScanningAll(
+                body, topN: 3, isCancelled: { cancellation.cancelled }))
                 .joined(separator: "\n")
             return core.isEmpty ? Self.fallbackSummary(for: section) : core
         }
@@ -581,8 +581,8 @@ public final class BookSummaryEngine: @unchecked Sendable {
             // 千章大部头的章节摘要拼接可达上千句：同样走分窗提取，
             // 避免整段 TextRank 的 O(n²)；分窗后最终摘要更均匀地覆盖
             // 全书前中后段（旧版容易集中在开头）。
-            var summary = try CoreOpinionExtractor.extractScanningAll(
-                joined, topN: 5, isCancelled: { cancellation.cancelled })
+            var summary = Self.dedupSentences(try CoreOpinionExtractor.extractScanningAll(
+                joined, topN: 5, isCancelled: { cancellation.cancelled }))
                 .joined(separator: "\n")
             if summary.isEmpty {
                 summary = chapters.prefix(5)
@@ -857,6 +857,31 @@ public final class BookSummaryEngine: @unchecked Sendable {
     }
 
     // MARK: - 工具
+
+    /// 核心句去重：同一事实句在不同窗口/章节里会以加连接词、增删空格的
+    /// 变体重复出现（实测全书摘要里「超过 40% 涉及街道名称的变更」出现两次）。
+    /// 精确匹配靠小写化去空白键；变体用字符 2-gram 包含率 ≥0.85 判重
+    /// （共享部分占较短句的比例——前缀/后缀扩展型变体的包含率接近 1）。
+    static func dedupSentences(_ sentences: [String]) -> [String] {
+        var kept: [String] = []
+        var exactKeys = Set<String>()
+        var keptGrams: [Set<String>] = []
+        for sentence in sentences {
+            let letters = sentence.lowercased().filter { $0.isLetter || $0.isNumber }
+            guard letters.count >= 6 else { continue }
+            let grams = Set(CharacterNgramBM25.grams(letters, n: 2))
+            let isDuplicate = exactKeys.contains(letters)
+                || (!grams.isEmpty && keptGrams.contains { kept in
+                    let shared = kept.intersection(grams).count
+                    return Double(shared) / Double(min(kept.count, grams.count)) >= 0.85
+                })
+            guard !isDuplicate else { continue }
+            kept.append(sentence)
+            exactKeys.insert(letters)
+            keptGrams.append(grams)
+        }
+        return kept
+    }
 
     /// 第一个没有“内容哈希匹配且非空”摘要的章节下标；全部有效时返回总数。
     static func firstMissingSectionIndex(sections: [BookSection],

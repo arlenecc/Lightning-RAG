@@ -671,4 +671,19 @@ final class BookSummaryEngineTests: XCTestCase {
         XCTAssertFalse(record.summary.isEmpty)
         XCTAssertEqual(try store.summaryJob(docID: document.docID)?.status, .completed)
     }
+
+    /// 核心句去重：加连接词/改空格的变体句判重保留首次出现；不同事实句保留。
+    func testDedupSentencesDropsVariants() {
+        let sentences = [
+            "在某些年份，在纽约市议会通过的所有地方法律中，超过 40%涉及街道名称的变更。",
+            "然而，我要再重复一次：在某些年份，在纽约市议会通过的所有地方法律中，超过40%涉及到街道名称的变更。",
+            "截至 2015 年，政府透露只有 0.03%的阿达哈尔卡的号码是通过这种方式发布的。",
+            "苏巴哈斯是「为无地址的地方提供地址」组织的项目经理。",
+        ]
+        let deduped = BookSummaryEngine.dedupSentences(sentences)
+        XCTAssertEqual(deduped.count, 3, "变体句只保留一次")
+        XCTAssertTrue(deduped[0].contains("在某些年份"))
+        XCTAssertTrue(deduped.contains { $0.contains("0.03%") })
+        XCTAssertTrue(deduped.contains { $0.contains("苏巴哈斯") })
+    }
 }

@@ -70,7 +70,7 @@ public enum CoreOpinionExtractor {
     /// - Returns: 核心句数组（按原文顺序），空文本返回 []
     public static func extract(_ text: String, query: String? = nil,
                                topN: Int = perMethodTopN) -> [String] {
-        let sentences = splitSentences(text)
+        let sentences = splitSentences(text).filter { !isCitationFragment($0) }
         guard !sentences.isEmpty else { return [] }
         let n = max(1, min(topN, sentences.count))
 
@@ -159,6 +159,29 @@ public enum CoreOpinionExtractor {
     }
 
     // MARK: - 切句
+
+    /// 文献/脚注句过滤：英文参考文献条目（作者, 书名, 出版社, 年份, 页码）被
+    /// 切句后是低 CJK 占比的长 ASCII 句，还会命中版本号/年份等事实模式，
+    /// 在保真席位里挤掉真正的中文事实句（实测《集装箱改变世界》的章节与
+    /// 全书摘要一半是文献条目）。CJK 占比 <15% 且 ≥30 字的长句视为文献句；
+    /// 中英混排的正文句（如带英文书名的中文叙述）不受影响。
+    static func isCitationFragment(_ sentence: String) -> Bool {
+        guard sentence.count >= 30 else { return false }
+        let cjk = sentence.reduce(0) { $0 + (isCJKCharacter($1) ? 1 : 0) }
+        return Double(cjk) / Double(sentence.count) < 0.15
+    }
+
+    private static func isCJKCharacter(_ character: Character) -> Bool {
+        guard character.unicodeScalars.count == 1,
+              let scalar = character.unicodeScalars.first else { return false }
+        switch scalar.value {
+        case 0x2E80...0x9FFF, 0xF900...0xFAFF, 0x3040...0x30FF, 0xAC00...0xD7AF,
+             0x20000...0x2FA1F:
+            return true
+        default:
+            return false
+        }
+    }
 
     /// 复用 CharacterNgramBM25 的切句（按中英文句末标点与换行），
     /// 并修复小数点/版本号被误当句末的问题（"0.05%" 会被切成 "0." + "05%"），
