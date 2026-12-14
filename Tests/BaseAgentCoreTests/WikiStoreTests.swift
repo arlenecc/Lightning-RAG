@@ -329,9 +329,25 @@ final class WikiBuilderTests: XCTestCase {
                 id: "3", text: "短文本", source: "book-b", heading: "h"),
         ]
         let batches = WikiBuilder.makeBatches(chunks)
-        // 每批 6k 字符预算：两个 4k 切片不能同批 → 3 批（budget×2 + source 切换）。
-        XCTAssertGreaterThanOrEqual(batches.count, 2, "超预算必须切批")
+        // 6k 预算 +20% 上限 = 7200：两个 4k 切片合计 8000 超上限 → 切批；换 source 再切。
+        XCTAssertGreaterThanOrEqual(batches.count, 2, "超上限必须切批")
         XCTAssertEqual(batches.reduce(0) { $0 + $1.count }, 3, "全部切片都要覆盖")
+        XCTAssertEqual(Set(batches.flatMap { $0.map { $0.id } }).count, 3, "切片整片装入、不重复不切碎")
+    }
+
+    /// 20% 容差：装得下就整片塞进同一批，不必为卡死 6k 把相邻切片拆开。
+    func testMakeBatchesAllowsTwentyPercentHeadroom() {
+        let chunks = [
+            KnowledgeGraphStore.ChunkListItem(
+                id: "1", text: String(repeating: "字", count: 4000),
+                source: "book", heading: "h"),
+            KnowledgeGraphStore.ChunkListItem(
+                id: "2", text: String(repeating: "字", count: 3000),
+                source: "book", heading: "h"),
+        ]
+        let batches = WikiBuilder.makeBatches(chunks)
+        XCTAssertEqual(batches.count, 1, "4000+3000=7000 在 6k×1.2=7200 内，同批")
+        XCTAssertEqual(batches.first?.map { $0.id }, ["1", "2"])
     }
 }
 
@@ -774,7 +790,8 @@ final class WikiBuildBudgetTests: XCTestCase {
         XCTAssertTrue(prompt.contains("≤ 6000 字符"))
         XCTAssertTrue(prompt.contains("预算将尽"))
         // 输出止损线从 12k 下调到 8k：小模型输出越长越容易退化成复读循环。
-        XCTAssertEqual(WikiBuilder.batchCharBudget, 20_000)
+        // 输入预算 20k→6k：本地 4B 主模型在 20k 大批次下复读/覆盖塌缩。
+        XCTAssertEqual(WikiBuilder.batchCharBudget, 6_000)
         XCTAssertEqual(WikiBuilder.maxOutputChars, 8_000)
         XCTAssertLessThan(WikiBuilder.maxOutputChars, 10_000)
         // 时序纪律与长页图景（参考实现 valid_from/valid_to 与 Current picture）：
@@ -2484,7 +2501,8 @@ final class WikiQualityGuardTests: XCTestCase {
     // MARK: 批次预算自适应
 
     func testWikiBatchCharBudgetAdaptsToContextWindow() {
-        XCTAssertEqual(RAGEngine.wikiBatchCharBudget(contextWindowTokens: 32_768), 15_768)
+        XCTAssertEqual(RAGEngine.wikiBatchCharBudget(contextWindowTokens: 32_768), 6_000,
+                       "32k 主模型窗口下就是默认 6k 上限")
         XCTAssertEqual(RAGEngine.wikiBatchCharBudget(contextWindowTokens: 8_192), 4_000,
                        "8k 辅助模型窗口退到保底值")
         XCTAssertEqual(RAGEngine.wikiBatchCharBudget(contextWindowTokens: 400_000),

@@ -58,10 +58,14 @@ public struct WikiGap: Codable, Sendable, Equatable {
 /// （关闭 thinking、独立 KV，不碰主会话缓存），并提示「构建期间系统会变慢」。
 public final class WikiBuilder {
 
-    /// 单批输入的字符预算：主模型上下文默认 32k（20k 字符 ≈ 1.1~1.4 万 token，
-    /// 加词条清单与输出仍装得下）；批次数比旧 6k 预算少约 70%，系统提示与
-    /// 词条清单的重复次数同步减少。辅助模型窗口不足时，使用方可临时调大其上下文窗口。
-    static let batchCharBudget = 20_000
+    /// 单批输入的字符预算（第二阶段细化用）：本地 4B 主模型在 20k 字符大批次下
+    /// 会复读/跑偏，小批次把复读局限在单批内。实测 6k 与 5k 覆盖相当，按 6k
+    /// 一批减少批次数与系统提示重复。第一阶段初稿不走这个预算（按内容分 3 批）。
+    static let batchCharBudget = 6_000
+    /// 单批字符总量的上浮容差：按预算 +20% 作为切批上限（6k → 7.2k），
+    /// 让相邻切片能整片装进同一批，不必为卡死 6k 而在切片中间找边界。
+    /// 下限同样允许 -20%（约 4.8k）：换来源或装不下下一整片时提前收批即可。
+    static let batchCharTolerance = 0.2
     /// 单批输出硬上限（字符）：SOP 已约束 ≤6000，这里是模型不听话时的
     /// 断流止损线。上限从 12k 下调：小模型输出越长越容易退化成复读循环
     /// （实测 4B/2bit 模型会循环重复同一段直到撞线），止损线越低，垃圾
@@ -158,9 +162,12 @@ public final class WikiBuilder {
     /// 性分批保证同指纹同边界），中断后续跑；指纹不一致全量重跑。
     /// `roundsPerBatch`：单批抽取轮数（默认 2，与 `maxRoundsPerBatch` 一致）。
     /// 测试可固定为 1 以断言单轮语义（脚本化桩输出通常只准备了一轮的内容）。
+    /// `prebuiltBatches`：调用方已按内容切好批时直接采用，跳过字符预算分批
+    /// （第一阶段初稿用：按内容固定 3 批，不按字数切、不打碎切片）。
     public func build(sourceChunks: [KnowledgeGraphStore.ChunkListItem],
                       docOutlines: [String: String] = [:],
                       batchCharBudget: Int? = nil,
+                      prebuiltBatches: [[KnowledgeGraphStore.ChunkListItem]]? = nil,
                       resumeFingerprint: String? = nil,
                       roundsPerBatch: Int = 2,
                       checkpointKey: String = "",
@@ -172,8 +179,8 @@ public final class WikiBuilder {
         var openGaps: [WikiGap] = []
         try? FileManager.default.createDirectory(atPath: pagesDirectory,
                                                  withIntermediateDirectories: true)
-        let batches = Self.makeBatches(sourceChunks,
-                                       charBudget: batchCharBudget ?? Self.batchCharBudget)
+        let batches = prebuiltBatches ?? Self.makeBatches(
+            sourceChunks, charBudget: batchCharBudget ?? Self.batchCharBudget)
         progress?(0, batches.count, "准备构建 wiki")
 
         // 断点续跑：检查点指纹与本轮一致且批次数相同 → 跳过已完成前缀。
@@ -490,12 +497,17 @@ public final class WikiBuilder {
     // MARK: 批次划分
 
     /// 按来源连续切片聚合批次：换来源即换批（切片已按 (source, chunk_index)
-    /// 有序，同一文档的切片天然连续）；单文档超预算时在批边界切开。
+    /// 有序，同一文档的切片天然连续）。切片是最小不可分单元——每个文本分片
+    /// 整片装入某一批，绝不在批边界把它切碎（切碎会丢上下文、破坏溯源 id）。
+    /// 批总量以 `charBudget` 为目标，允许上浮 `batchCharTolerance`（默认 20%，
+    /// 6k → 7.2k）：装得下就继续塞整片，装不下才收批，避免为卡死预算把相邻
+    /// 切片拆散或产生恰好卡线的批次。单个切片本身超过上限时独占一批。
     /// `charBudget` 由调用方按模型上下文窗口估算传入（窗口小的辅助模型
     /// 用小批次，避免输入超窗后系统提示被截、模型失去 SOP 胡乱输出）。
     static func makeBatches(_ chunks: [KnowledgeGraphStore.ChunkListItem],
                             charBudget: Int = WikiBuilder.batchCharBudget)
         -> [[KnowledgeGraphStore.ChunkListItem]] {
+        let upperBound = Int(Double(charBudget) * (1 + Self.batchCharTolerance))
         var batches: [[KnowledgeGraphStore.ChunkListItem]] = []
         var current: [KnowledgeGraphStore.ChunkListItem] = []
         var currentChars = 0
@@ -503,7 +515,7 @@ public final class WikiBuilder {
             let chars = chunk.text.count
             let sourceChanged = !current.isEmpty && current.last!.source != chunk.source
             if !current.isEmpty,
-               sourceChanged || currentChars + chars > charBudget {
+               sourceChanged || currentChars + chars > upperBound {
                 batches.append(current)
                 current = []
                 currentChars = 0

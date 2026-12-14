@@ -1348,45 +1348,172 @@ public final class RAGEngine {
         return out
     }
 
-    /// 第一阶段（快速初稿）输入：每个文件一份「目录结构 + 章节摘要 + 全书摘要」
-    /// 合成切片。复用 WikiBuilder 现有分批（按 source 连续 → 一文件一批）与整条
-    /// 提取/质检/索引流程，只是输入从全文切片换成轻量摘要，故能快速出可用初稿。
-    /// 没有摘要的文件跳过（避免空输入诱导模型编造）；目录来自 documents.chapters
-    /// 完整树（不是 digest 的 1-2 级骨架）。
+    /// 第一阶段（快速初稿）输入分组标记：draft 阶段不按字数分批，按内容固定
+    /// 分 3 批——① 目录结构+全书摘要 ② 前言+简介 ③ 全部章节摘要。标记放在
+    /// `heading` 里供 `wikiDraftBatches(from:)` 归批；多分区聚合原样透传 heading。
+    private static let draftGroupOutline = "初稿·目录与全书摘要"
+    private static let draftGroupFront = "初稿·前言与简介"
+    private static let draftGroupChapters = "初稿·章节摘要"
+    /// 3 批的固定顺序：目录/全书摘要 → 前言/简介 → 章节摘要。
+    private static let draftGroupOrder = [draftGroupOutline, draftGroupFront, draftGroupChapters]
+
+    /// 第一阶段（快速初稿）输入：每个文件按内容产出最多 3 个合成切片（见
+    /// `draftGroupOrder`），不再按字数切碎——第一批「目录结构 + 全书摘要」、
+    /// 第二批「前言 + 简介」、第三批「全部章节摘要」。每片内部保留完整原文，
+    /// 字数不限；`wikiDraftBatches(from:)` 把同类汇总成恰好 3 批交给抽取。
+    /// 没有对应材料的文件不产出该组切片（避免空输入诱导模型编造）；目录来自
+    /// documents.chapters 完整树（不是 digest 的 1-2 级骨架）。
     public func wikiDraftChunks() -> [KnowledgeGraphStore.ChunkListItem] {
         guard let store = try? ensureMetadataStore() else { return [] }
+        // draft| 前缀：与真实切片 id 区分，便于溯源与调试。source 用 mdPath
+        // （绝对路径）：与 refined 阶段的 chunks.source 同格式——保证两阶段词条
+        // 的 sources/热点溯源/目录树键全程对齐（docName 是相对路径，跨阶段错位
+        // 会让 draft 命中的热点在 refined 切片里匹配不上）。
         var out: [KnowledgeGraphStore.ChunkListItem] = []
         for doc in store.allDocumentRows() {
-            let outline = OutlineResolver.outlineText(fromChaptersJSON: doc.chapters) ?? ""
-            let chapters = (try? store.chapterSummaries(docID: doc.docID)) ?? []
-            let book = try? store.bookSummary(docID: doc.docID)
-            var parts: [String] = []
-            if !outline.isEmpty {
-                parts.append("【章节目录结构】\n\(outline)")
+            let source = doc.mdPath.isEmpty ? doc.docName : doc.mdPath
+            func append(_ group: String, _ suffix: String, _ text: String) {
+                guard !text.isEmpty else { return }
+                out.append(KnowledgeGraphStore.ChunkListItem(
+                    id: "draft|\(doc.docID)|\(suffix)", text: text,
+                    source: source, heading: group))
             }
+
+            // 第一批：目录结构 + 全书摘要。
+            var outlineParts: [String] = []
+            if let outline = OutlineResolver.outlineText(fromChaptersJSON: doc.chapters),
+               !outline.isEmpty {
+                outlineParts.append("【章节目录结构】\n\(outline)")
+            }
+            if let book = try? store.bookSummary(docID: doc.docID), !book.summary.isEmpty {
+                outlineParts.append("【全书摘要】\n\(book.summary)")
+            }
+            append(Self.draftGroupOutline, "outline", outlineParts.joined(separator: "\n\n"))
+
+            // 第二批：前言 + 简介（原文行扫描，见 draftFrontSections）。
+            let frontText = Self.draftFrontSections(document: doc)
+                .map { "\($0.label)\n\($0.text)" }.joined(separator: "\n\n")
+            append(Self.draftGroupFront, "front", frontText)
+
+            // 第三批：全部章节摘要（一个文件一段，整片不拆）。
+            let chapters = (try? store.chapterSummaries(docID: doc.docID)) ?? []
             if !chapters.isEmpty {
                 let lines = chapters.map { c -> String in
                     let title = c.title.isEmpty ? c.heading : c.title
                     return "- \(title)：\(c.summary)"
                 }
-                parts.append("【章节摘要】\n\(lines.joined(separator: "\n"))")
+                append(Self.draftGroupChapters, "chapters", "【章节摘要】\n\(lines.joined(separator: "\n"))")
             }
-            if let summary = book, !summary.summary.isEmpty {
-                parts.append("【全书摘要】\n\(summary.summary)")
-            }
-            guard !parts.isEmpty else { continue }
-            let text = parts.joined(separator: "\n\n")
-            // synthetic- 前缀：与真实切片 id 区分，便于溯源与调试。source 用
-            // mdPath（绝对路径）：与 refined 阶段的 chunks.source（绝对路径）
-            // 同格式——保证两阶段词条的 sources/热点溯源/目录树键全程对齐
-            // （docName 是相对路径，跨阶段错位会让 draft 命中的热点在 refined
-            // 切片里匹配不上、refined 目录树下发失效）。
-            let source = doc.mdPath.isEmpty ? doc.docName : doc.mdPath
-            out.append(KnowledgeGraphStore.ChunkListItem(
-                id: "draft|\(doc.docID)", text: text,
-                source: source, heading: ""))
         }
         return out
+    }
+
+    /// 把 draft 切片按 `heading` 分组标记汇总成固定 3 批（顺序同 `draftGroupOrder`）：
+    /// 目录+全书摘要 / 前言+简介 / 全部章节摘要。每批装下所有文档的同类切片，
+    /// 不按字数再切、不打碎任何一片。用于 `WikiBuilder.build(prebuiltBatches:)`。
+    static func wikiDraftBatches(from chunks: [KnowledgeGraphStore.ChunkListItem])
+        -> [[KnowledgeGraphStore.ChunkListItem]] {
+        var byGroup: [String: [KnowledgeGraphStore.ChunkListItem]] = [:]
+        for chunk in chunks {
+            byGroup[chunk.heading, default: []].append(chunk)
+        }
+        return draftGroupOrder.compactMap { byGroup[$0] }.filter { !$0.isEmpty }
+    }
+
+    /// 从原文补取「前言/序言」与「简介/内容简介」：这两块常在目录与章节摘要之外，
+    /// 却是全书论证链的密集区（实测 20k 大批次下整片丢失），作为初稿原材料补入。
+    /// 前言用行扫描定位标题行、截到下一个正式章节标题行；不能用 OutlineResolver
+    /// 的 section 边界——其 TOC 页码插值会把《地址的故事》序言从 8800 字符切到
+    /// 仅 324 字符（页 13→32 的插值边界落在序言开头），丢失整段论证链。
+    /// 简介多为段落内标签而非标题，同样用行扫描截取到下一段落标记。
+    private static func draftFrontSections(document: DocumentRecord) -> [(label: String, text: String)] {
+        guard !document.mdPath.isEmpty,
+              let markdown = try? String(contentsOfFile: document.mdPath, encoding: .utf8),
+              !markdown.isEmpty else { return [] }
+        var out: [(label: String, text: String)] = []
+
+        let keywords = ["前言", "序言", "导言", "引言", "绪论", "推荐序", "preface", "introduction"]
+        let tocTitles = (OutlineResolver.outlineText(fromChaptersJSON: document.chapters) ?? "")
+            .components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        // 目录行带页码点线，正文标题行没有；用它区分正文前言与目录里的同名条目。
+        // 不限长度：OCR 常把标题与首段正文黏成一行（《集装箱》推荐序 131 字符）。
+        func isPrefaceTitle(_ t: String) -> Bool {
+            !t.contains("…") && !t.contains(".....")
+                && keywords.contains { t.lowercased().hasPrefix($0) }
+        }
+        // 章节标题：目录标题精确前缀 + 空格，或「第 N 章 / 数字、」编号；
+        // 正文里「发展 1、加尔各答…」这类标题与首段黏行也能命中。
+        func isChapterTitle(_ line: String) -> Bool {
+            let t = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !t.isEmpty, !t.contains("…"), !t.contains(".....") else { return false }
+            if t.hasPrefix("#") { return true }
+            // OCR 黏行：标题后直接跟正文（《集装箱》「第 1 章、…新泽西州的纽华克港」），
+            // 因此只看前缀、不限行长，否则整章会被当前言吞进来。
+            if t.range(of: #"^\d+、|^第\s*\d+\s*章|^附录"#, options: .regularExpression) != nil {
+                return true
+            }
+            return tocTitles.contains { t.hasPrefix($0) }
+        }
+
+        let lines = markdown.components(separatedBy: .newlines)
+        var i = 0
+        while i < lines.count {
+            let t = lines[i].trimmingCharacters(in: .whitespacesAndNewlines)
+            guard isPrefaceTitle(t) else { i += 1; continue }
+            // 从标题行本身收起：OCR 黏行里标题后紧跟正文，跳过会丢首段。
+            var j = i
+            var body: [String] = []
+            while j < lines.count {
+                let next = lines[j].trimmingCharacters(in: .whitespacesAndNewlines)
+                let anotherPreface = j > i && isPrefaceTitle(next)
+                if j > i, isChapterTitle(lines[j]), !anotherPreface { break }
+                body.append(next)
+                j += 1
+            }
+            let text = body.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            if text.count >= 40 { out.append(("【前言】", text)) }
+            i = j
+        }
+
+        if let intro = draftIntroText(from: markdown) {
+            out.append(("【简介】", intro))
+        }
+        return out
+    }
+
+    /// 行扫描截取「内容简介：…」到「作者简介/目录/序言」等下一段落标记。
+    private static func draftIntroText(from markdown: String) -> String? {
+        let labels = ["内容简介：", "内容简介:", "内容概要：", "简介：", "简介:"]
+        let stops = ["作者简介", "目录", "媒体&名人推荐", "序言", "前言",
+                     "推荐序", "导言", "引言", "绪论", "# "]
+        let lines = markdown.components(separatedBy: .newlines)
+        guard let start = lines.firstIndex(where: { line in
+            let t = line.trimmingCharacters(in: .whitespaces)
+            return labels.contains { t.hasPrefix($0) }
+        }) else { return nil }
+        var first = lines[start].trimmingCharacters(in: .whitespaces)
+        for label in labels where first.hasPrefix(label) {
+            first = String(first.dropFirst(label.count))
+            break
+        }
+        var collected: [String] = []
+        var count = first.count
+        if !first.isEmpty { collected.append(first) }
+        for line in lines[(start + 1)...] {
+            let t = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if t.isEmpty {
+                if collected.last?.isEmpty == false { collected.append("") }
+                continue
+            }
+            if stops.contains(where: { t.hasPrefix($0) }) { break }
+            if count + t.count > 4_000 { break }
+            collected.append(t)
+            count += t.count
+        }
+        let text = collected.joined(separator: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return text.count >= 20 ? text : nil
     }
 
     /// 选择知识图谱抽取模型：显式传入 > 已注入辅助模型 > 主模型兜底。
@@ -1642,17 +1769,28 @@ public final class RAGEngine {
         // 全分区聚合（allZonesKnowledgeGraphSourceChunks）已包含默认分区，
         // 导致默认分区切片被蒸馏两遍（单分区也整库翻倍、双倍 LLM 批次）。
         var chunks: [KnowledgeGraphStore.ChunkListItem]
+        // 第一阶段按内容预置 3 批（目录+全书摘要 / 前言+简介 / 章节摘要），
+        // 不按字数切批；nil = 第二阶段走常规字符预算分批。
+        var prebuiltBatches: [[KnowledgeGraphStore.ChunkListItem]]? = nil
         if stage == .draft {
-            // 第一阶段：每文件目录+章节摘要+全书摘要的合成切片。extra 非空 =
-            // 调用方已聚合全部挂载分区的 draft（同 extraChunkRefs 契约）。
+            // 第一阶段：每文件按内容产出最多 3 个合成切片（见 wikiDraftChunks）。
+            // extra 非空 = 调用方已聚合全部挂载分区的 draft（同 extraChunkRefs 契约）。
             chunks = Self.resolveSourceChunks(own: wikiDraftChunks(),
                                               extraChunkRefs: extraDraftChunks)
             if chunks.isEmpty {
-                log?("[wiki] 还没有任何文档摘要（目录/章节摘要/全书摘要），"
+                log?("[wiki] 还没有任何文档摘要（目录/前言/简介/章节摘要/全书摘要），"
                     + "无法生成 wiki 初稿；请先生成摘要或直接做完整构建")
                 return stats
             }
-            log?("[wiki] 第一阶段（初稿）：用 \(chunks.count) 份文档摘要快速生成 wiki")
+            let contentBatches = Self.wikiDraftBatches(from: chunks)
+            if !contentBatches.isEmpty {
+                prebuiltBatches = contentBatches
+                log?("[wiki] 第一阶段（初稿）：按内容分 \(contentBatches.count) 批"
+                    + "（目录/全书摘要 → 前言/简介 → 章节摘要），共 \(chunks.count) 份切片")
+            } else {
+                // 调用方传入的 draft 切片没有分组标记（跨版本兼容）：退回按字数分批。
+                log?("[wiki] 第一阶段（初稿）：\(chunks.count) 份切片无内容分组，退回字数分批")
+            }
         } else {
             chunks = Self.resolveSourceChunks(own: knowledgeGraphSourceChunks(),
                                               extraChunkRefs: extraChunkRefs)
@@ -1711,9 +1849,10 @@ public final class RAGEngine {
             guard let self, let store = try? self.ensureWikiStore() else { return }
             try? store.replaceSourceChunks(map)
         }
-        // 批次输入预算按所选模型的窗口自适应：窗口小的辅助模型（如 8k）装不下
-        // 默认 20k 字符批次，超窗会把系统提示截掉，模型失去 SOP 后输出的就是
-        // 无格式垃圾。批次变多但每批都完整可用。
+        // 批次输入预算按所选模型的窗口自适应：默认 6000 字符（本地 4B 主模型
+        // 在 20k 大批次下复读/跑偏，小批次覆盖明显更好）；窗口特别小的辅助
+        // 模型可在 4000 字符下限再收一档，超窗会把系统提示截掉，模型失去 SOP
+        // 后输出的就是无格式垃圾。切片整片装入、批总量可上浮 20%。
         // 阶段参与指纹：draft/refined 输入不同，检查点必须分开，否则 refined
         // 会命中 draft 的检查点而被整体跳过（新内容永远蒸馏不进来）。
         let resumeFP = (checkpointKey.isEmpty ? "" : checkpointKey + "|")
@@ -1722,6 +1861,7 @@ public final class RAGEngine {
                                     docOutlines: docOutlines,
                                     batchCharBudget: Self.wikiBatchCharBudget(
                                         contextWindowTokens: service.contextWindow),
+                                    prebuiltBatches: prebuiltBatches,
                                     resumeFingerprint: resumeFP,
                                     checkpointKey: checkpointKey,
                                     shouldCancel: { Task.isCancelled },
@@ -1999,11 +2139,12 @@ public final class RAGEngine {
         return output
     }
 
-    /// 按模型上下文窗口估算 wiki 批次输入的字符预算。
+    /// 按模型上下文窗口估算 wiki 批次输入的字符预算（第二阶段细化用）。
     /// 中文按 ≈1 token/字保守估算；预留系统提示 + 词条清单 + 可合并原文
-    /// （≈9k 字符）与输出止损线（8k 字符）后全部给切片；窗口再小也保底
-    /// 4k 字符（批次变多但每批完整可用）。32k 主模型窗口下约 15.7k，
-    /// 8k 辅助模型窗口下退到 4k。
+    /// （≈9k 字符）与输出止损线（8k 字符）后全部给切片。默认上限 6k
+    /// （本地 4B 主模型 20k 大批次实测复读/覆盖塌缩，见 WikiBuilder 注释）；
+    /// 窗口再小也保底 4k 字符（批次变多但每批完整可用）。32k 主模型窗口下
+    /// 就是 6k，8k 辅助模型窗口下退到 4k。第一阶段初稿不按字数分批。
     static func wikiBatchCharBudget(contextWindowTokens: Int) -> Int {
         guard contextWindowTokens > 0 else { return WikiBuilder.batchCharBudget }
         return max(4_000, min(WikiBuilder.batchCharBudget, contextWindowTokens - 17_000))

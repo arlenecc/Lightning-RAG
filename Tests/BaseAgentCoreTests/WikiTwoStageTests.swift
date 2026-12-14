@@ -67,8 +67,8 @@ final class WikiTwoStageTests: XCTestCase {
         return (engine, root)
     }
 
-    /// 第一阶段输入把「目录结构 + 章节摘要 + 全书摘要」合成每文件一条切片，
-    /// source=docName 让 makeBatches 一文件一批；无摘要的文件跳过。
+    /// 第一阶段输入按内容分 3 组（目录+全书摘要 / 前言+简介 / 章节摘要），
+    /// 每组一文件一片、字数不限；source=mdPath 与 refined 阶段对齐；无摘要的文件跳过。
     func testDraftChunksFromDocumentSummaries() throws {
         let (engine, root) = try makeEngine()
         defer { engine.close(); try? FileManager.default.removeItem(at: root) }
@@ -77,14 +77,23 @@ final class WikiTwoStageTests: XCTestCase {
         defer { store.close() }
 
         let chaptersJSON = """
-        [{"title":"第一章 起源","level":1,"page":1},{"title":"第二节 发展","level":2,"page":5}]
+        [{"title":"序言：地址的意义","level":1,"page":1},{"title":"第一章 起源","level":1,"page":2},{"title":"第二节 发展","level":2,"page":5}]
         """
         let mdA = root.appendingPathComponent("book-A.md").path
         let idA = VectorStore.hashSource(mdA)
+        let intro = "内容简介：本书讲述地址如何承载身份与权力，给出核心结论。"
+        let preface = "序言：地址的意义\n"
+            + String(repeating: "序言里给出了全书最关键的事实与论证。", count: 8)
+        let markdown = [intro, "作者简介：某某", "目录", preface,
+                        "第一章 起源\n起源正文。", "第二节 发展\n发展正文。"].joined(separator: "\n\n")
+        try markdown.write(toFile: mdA, atomically: true, encoding: .utf8)
         try store.upsertDocument(docName: "book-A.pdf", digest: "骨架",
                                  chapters: chaptersJSON, mdPath: mdA, contentHash: "h1")
         try store.upsertChapterSummary(ChapterSummaryRecord(
-            docID: idA, sectionIndex: 0, heading: "第一章 起源",
+            docID: idA, sectionIndex: 0, heading: "序言：地址的意义",
+            title: "地址的意义", level: 1, summary: "讲述序言的关键事实。"))
+        try store.upsertChapterSummary(ChapterSummaryRecord(
+            docID: idA, sectionIndex: 1, heading: "第一章 起源",
             title: "起源", level: 1, summary: "讲述起源的关键事实。"))
         try store.upsertBookSummary(BookSummaryRecord(
             docID: idA, summary: "全书围绕起源与发展展开，给出核心结论。"))
@@ -94,17 +103,107 @@ final class WikiTwoStageTests: XCTestCase {
                                  mdPath: mdB, contentHash: "h2")
 
         let drafts = engine.wikiDraftChunks()
-        XCTAssertEqual(drafts.count, 1, "只有含摘要的文件产出初稿切片")
-        XCTAssertEqual(drafts.first?.source, mdA,
-                       "draft source 用 mdPath 绝对路径，与 refined chunks.source 对齐")
-        XCTAssertTrue(drafts.first?.id.hasPrefix("draft|") ?? false)
-        let text = drafts.first?.text ?? ""
+        XCTAssertFalse(drafts.isEmpty, "只有含摘要的文件产出初稿切片")
+        XCTAssertTrue(drafts.allSatisfy { $0.source == mdA },
+                      "draft source 用 mdPath 绝对路径，与 refined chunks.source 对齐")
+        XCTAssertTrue(drafts.allSatisfy { $0.id.hasPrefix("draft|") })
+        let text = drafts.map { $0.text }.joined(separator: "\n")
         XCTAssertTrue(text.contains("【章节目录结构】"), text)
         XCTAssertTrue(text.contains("第一章 起源"), "完整目录树（非 digest）应进入初稿")
         XCTAssertTrue(text.contains("【章节摘要】"), text)
         XCTAssertTrue(text.contains("讲述起源的关键事实"), text)
         XCTAssertTrue(text.contains("【全书摘要】"), text)
         XCTAssertTrue(text.contains("核心结论"), text)
+        XCTAssertTrue(text.contains("【前言】"), "前言原文应作为初稿原材料")
+        XCTAssertTrue(text.contains("序言里给出了全书最关键的事实"), "前言正文应进入初稿")
+        XCTAssertTrue(text.contains("【简介】"), "内容简介应作为初稿原材料")
+        XCTAssertTrue(text.contains("本书讲述地址如何承载身份与权力"), "简介正文应进入初稿")
+        // 按内容恰好 3 组：目录/全书摘要、前言/简介、章节摘要。
+        let batches = RAGEngine.wikiDraftBatches(from: drafts)
+        XCTAssertEqual(batches.count, 3)
+        XCTAssertTrue(batches[0].first?.text.contains("【章节目录结构】") ?? false)
+        XCTAssertTrue(batches[0].first?.text.contains("【全书摘要】") ?? false)
+        XCTAssertTrue(batches[1].first?.text.contains("【前言】") ?? false)
+        XCTAssertTrue(batches[1].first?.text.contains("【简介】") ?? false)
+        XCTAssertTrue(batches[2].first?.text.contains("【章节摘要】") ?? false)
+    }
+
+    /// 内容分组不打碎长材料：超长全书摘要整片留在第一批，字数不限。
+    func testDraftChunksKeepLongMaterialWhole() throws {
+        let (engine, root) = try makeEngine()
+        defer { engine.close(); try? FileManager.default.removeItem(at: root) }
+        let store = try VectorStore(dbPath: engine.indexDBPath,
+                                    dimension: 2, enableSQLiteVec: false)
+        defer { store.close() }
+        let md = root.appendingPathComponent("long.md").path
+        let id = VectorStore.hashSource(md)
+        try "".write(toFile: md, atomically: true, encoding: .utf8)
+        try store.upsertDocument(docName: "long.pdf", digest: "骨架", mdPath: md, contentHash: "h")
+        let longSummary = String(repeating: "这是一段需要进入初稿的长篇全书摘要。", count: 600)
+        try store.upsertBookSummary(BookSummaryRecord(docID: id, summary: longSummary))
+
+        let drafts = engine.wikiDraftChunks()
+        XCTAssertEqual(drafts.count, 1, "只有全书摘要 → 只产出第一批一片")
+        XCTAssertGreaterThan(drafts.first?.text.count ?? 0, WikiBuilder.batchCharBudget,
+                             "初稿按内容分批，超长材料不按字数切碎")
+        XCTAssertTrue(drafts.first?.text.contains("这是一段需要进入初稿的长篇全书摘要") ?? false)
+        XCTAssertEqual(RAGEngine.wikiDraftBatches(from: drafts).count, 1)
+    }
+
+    /// 多文档聚合：同类内容汇总进同一批，不按字数或 source 拆散。
+    func testDraftBatchesAggregateMultipleDocsByGroup() throws {
+        let (engine, root) = try makeEngine()
+        defer { engine.close(); try? FileManager.default.removeItem(at: root) }
+        let store = try VectorStore(dbPath: engine.indexDBPath,
+                                    dimension: 2, enableSQLiteVec: false)
+        defer { store.close() }
+        for i in 1...3 {
+            let md = root.appendingPathComponent("book-\(i).md").path
+            let id = VectorStore.hashSource(md)
+            try store.upsertDocument(docName: "book-\(i).pdf", digest: "骨架\(i)", mdPath: md, contentHash: "h\(i)")
+            try store.upsertBookSummary(BookSummaryRecord(docID: id, summary: "第 \(i) 本核心结论。"))
+        }
+        let drafts = engine.wikiDraftChunks()
+        XCTAssertEqual(drafts.count, 3)
+        let batches = RAGEngine.wikiDraftBatches(from: drafts)
+        XCTAssertEqual(batches.count, 1)
+        XCTAssertEqual(batches[0].count, 3, "三本的全书摘要聚合进同一批")
+    }
+
+    /// OCR 黏行回归：标题与正文同在一行（且远超 60 字）时，前言须完整抓取，
+    /// 后续章节黏行标题须正确终止前言，不能把整章正文吞进来（《集装箱》实测坑）。
+    func testDraftPrefaceWithGluedHeadings() throws {
+        let (engine, root) = try makeEngine()
+        defer { engine.close(); try? FileManager.default.removeItem(at: root) }
+        let store = try VectorStore(dbPath: engine.indexDBPath,
+                                    dimension: 2, enableSQLiteVec: false)
+        defer { store.close() }
+        let md = root.appendingPathComponent("glued.md").path
+        let id = VectorStore.hashSource(md)
+        let intro = "内容简介：这是一本讲地址与权力的书，给出核心结论与关键事实。"
+        // 标题与首段正文黏成一行，长度远超 60。
+        let gluedPreface = "序言：地址的意义" + String(repeating: "序言正文含关键事实与论证。", count: 500)
+        let gluedChapter = "第 1 章、起源这是第一章正文，不应被当前言吞入。"
+        let markdown = [intro, "作者简介：某某", "目录", gluedPreface, gluedChapter]
+            .joined(separator: "\n\n")
+        try markdown.write(toFile: md, atomically: true, encoding: .utf8)
+        try store.upsertDocument(
+            docName: "glued.pdf", digest: "骨架",
+            chapters: """
+            [{"title":"序言：地址的意义","level":1},{"title":"第 1 章、起源","level":1}]
+            """, mdPath: md, contentHash: "h")
+        try store.upsertBookSummary(BookSummaryRecord(docID: id, summary: "全书给出核心结论。"))
+
+        let drafts = engine.wikiDraftChunks()
+        let preface = drafts.filter { $0.text.contains("【前言】") }
+            .map { $0.text }.joined(separator: "\n")
+        XCTAssertTrue(preface.contains("序言正文含关键事实与论证"), "黏行标题后的序言正文须完整")
+        XCTAssertFalse(preface.contains("不应被当前言吞入"), "下一章黏行标题须终止前言")
+        XCTAssertGreaterThan(preface.count, 5_000, "长序言不应被截断到几百字")
+        // 初稿按内容分批：长序言整片留在第二批，不受字数预算限制。
+        let batches = RAGEngine.wikiDraftBatches(from: drafts)
+        XCTAssertEqual(batches.count, 2) // 全书摘要 + 前言/简介（空文档无章节摘要）
+        XCTAssertTrue(batches[1].contains { $0.text.contains("【前言】") })
     }
 
     /// 端到端：draft 阶段跑通提取管线、产出初稿页、并记 draft 阶段与指纹。
