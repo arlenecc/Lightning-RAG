@@ -2177,10 +2177,9 @@ public final class KernelLoop {
                 totalTokens += apiTotal + estReasoning
             }
         }
-        let completion = usage["completion_tokens"] ?? 0
-        let generated = max(Date().timeIntervalSince(ttfb ?? t0), 1e-6)
-        callbacks.onTokenSpeed(totalTokens,
-                               completion > 0 ? Double(completion) / generated : 0.0)
+        // tps 用服务上报值（生成循环内计时），不再由 Kernel 用 completion/首字节间隔
+        // 现算——短回复整段一个 chunk 到达时分母趋 0 会把速率放大到几万。
+        callbacks.onTokenSpeed(totalTokens, Self.tokenSpeed(from: usage))
 
         let toolCalls = calls.map(toolCallWithID)
         AgentTrace.record(turn: turnsUsed, phase: "llm",
@@ -2209,6 +2208,15 @@ public final class KernelLoop {
         var copy = raw
         copy.id = "kcall_\(toolCallCounter)"
         return copy
+    }
+
+    /// 解码速率取值（UI 展示用）：直接用服务在生成循环内算好的
+    /// `tokens_per_second`（MLX/VLM/GGUF/ONNX 均上报）。Kernel 侧曾按
+    /// `completion_tokens / (流结束 − 首字节)` 现算：短回复整段在一个 chunk 里
+    /// 到达时首字节≈结束，分母趋 0，tps 被放大到几万（实测 46579.6）。
+    /// 远端 OpenAI 兼容后端不上报该字段，此时返回 0（UI 不展示速率）。
+    static func tokenSpeed(from usage: [String: Int]) -> Double {
+        Double(max(0, usage["tokens_per_second"] ?? 0))
     }
 
     // MARK: ACT：RAG 工具结果进历史前的收紧

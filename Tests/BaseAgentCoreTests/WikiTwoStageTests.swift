@@ -67,8 +67,8 @@ final class WikiTwoStageTests: XCTestCase {
         return (engine, root)
     }
 
-    /// 第一阶段输入按内容分 3 组（目录+全书摘要 / 前言+简介 / 章节摘要），
-    /// 每组一文件一片、字数不限；source=mdPath 与 refined 阶段对齐；无摘要的文件跳过。
+    /// 第一阶段输入：每文件 1 片，按序合并目录结构/全书摘要/前言简介/章节摘要，
+    /// 字数不限；source=mdPath 与 refined 阶段对齐；无材料的文件跳过。
     func testDraftChunksFromDocumentSummaries() throws {
         let (engine, root) = try makeEngine()
         defer { engine.close(); try? FileManager.default.removeItem(at: root) }
@@ -118,17 +118,19 @@ final class WikiTwoStageTests: XCTestCase {
         XCTAssertTrue(text.contains("序言里给出了全书最关键的事实"), "前言正文应进入初稿")
         XCTAssertTrue(text.contains("【简介】"), "内容简介应作为初稿原材料")
         XCTAssertTrue(text.contains("本书讲述地址如何承载身份与权力"), "简介正文应进入初稿")
-        // 按内容恰好 3 组：目录/全书摘要、前言/简介、章节摘要。
+        // 全部材料合并为 1 批，一片含四类标签。
+        XCTAssertEqual(drafts.count, 1, "一个文件产出一片合成切片")
         let batches = RAGEngine.wikiDraftBatches(from: drafts)
-        XCTAssertEqual(batches.count, 3)
-        XCTAssertTrue(batches[0].first?.text.contains("【章节目录结构】") ?? false)
-        XCTAssertTrue(batches[0].first?.text.contains("【全书摘要】") ?? false)
-        XCTAssertTrue(batches[1].first?.text.contains("【前言】") ?? false)
-        XCTAssertTrue(batches[1].first?.text.contains("【简介】") ?? false)
-        XCTAssertTrue(batches[2].first?.text.contains("【章节摘要】") ?? false)
+        XCTAssertEqual(batches.count, 1)
+        let one = batches[0].first?.text ?? ""
+        XCTAssertTrue(one.contains("【章节目录结构】"))
+        XCTAssertTrue(one.contains("【全书摘要】"))
+        XCTAssertTrue(one.contains("【前言】"))
+        XCTAssertTrue(one.contains("【简介】"))
+        XCTAssertTrue(one.contains("【章节摘要】"))
     }
 
-    /// 内容分组不打碎长材料：超长全书摘要整片留在第一批，字数不限。
+    /// 不打碎长材料：超长全书摘要整片留在唯一一批，字数不限。
     func testDraftChunksKeepLongMaterialWhole() throws {
         let (engine, root) = try makeEngine()
         defer { engine.close(); try? FileManager.default.removeItem(at: root) }
@@ -200,10 +202,10 @@ final class WikiTwoStageTests: XCTestCase {
         XCTAssertTrue(preface.contains("序言正文含关键事实与论证"), "黏行标题后的序言正文须完整")
         XCTAssertFalse(preface.contains("不应被当前言吞入"), "下一章黏行标题须终止前言")
         XCTAssertGreaterThan(preface.count, 5_000, "长序言不应被截断到几百字")
-        // 初稿按内容分批：长序言整片留在第二批，不受字数预算限制。
+        // 初稿合并 1 批：长序言整片留在唯一一批，不受字数预算限制。
         let batches = RAGEngine.wikiDraftBatches(from: drafts)
-        XCTAssertEqual(batches.count, 2) // 全书摘要 + 前言/简介（空文档无章节摘要）
-        XCTAssertTrue(batches[1].contains { $0.text.contains("【前言】") })
+        XCTAssertEqual(batches.count, 1)
+        XCTAssertTrue(batches[0].contains { $0.text.contains("【前言】") })
     }
 
     /// 端到端：draft 阶段跑通提取管线、产出初稿页、并记 draft 阶段与指纹。

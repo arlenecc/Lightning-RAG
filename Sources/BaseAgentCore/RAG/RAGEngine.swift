@@ -1348,20 +1348,16 @@ public final class RAGEngine {
         return out
     }
 
-    /// 第一阶段（快速初稿）输入分组标记：draft 阶段不按字数分批，按内容固定
-    /// 分 3 批——① 目录结构+全书摘要 ② 前言+简介 ③ 全部章节摘要。标记放在
-    /// `heading` 里供 `wikiDraftBatches(from:)` 归批；多分区聚合原样透传 heading。
-    private static let draftGroupOutline = "初稿·目录与全书摘要"
-    private static let draftGroupFront = "初稿·前言与简介"
-    private static let draftGroupChapters = "初稿·章节摘要"
-    /// 3 批的固定顺序：目录/全书摘要 → 前言/简介 → 章节摘要。
-    private static let draftGroupOrder = [draftGroupOutline, draftGroupFront, draftGroupChapters]
+    /// 第一阶段（快速初稿）输入标记：draft 阶段不按字数分批，全部材料合并成
+    /// 一批抽取。标记放在 `heading` 里供 `wikiDraftBatches(from:)` 识别；
+    /// 用「初稿·」前缀以兼容旧版三组标记（旧数据也一并归到同一批）。
+    private static let draftGroupPrefix = "初稿·"
+    private static let draftGroupAll = "初稿·目录摘要前言简介章节"
 
-    /// 第一阶段（快速初稿）输入：每个文件按内容产出最多 3 个合成切片（见
-    /// `draftGroupOrder`），不再按字数切碎——第一批「目录结构 + 全书摘要」、
-    /// 第二批「前言 + 简介」、第三批「全部章节摘要」。每片内部保留完整原文，
-    /// 字数不限；`wikiDraftBatches(from:)` 把同类汇总成恰好 3 批交给抽取。
-    /// 没有对应材料的文件不产出该组切片（避免空输入诱导模型编造）；目录来自
+    /// 第一阶段（快速初稿）输入：每个文件产出 1 个合成切片，按序拼接
+    /// 「目录结构 + 全书摘要 + 前言/简介 + 章节摘要」四类材料，不再分批切碎。
+    /// 字数不限；`wikiDraftBatches(from:)` 把所有文件的切片汇总成恰好 1 批交给
+    /// 抽取。没有任何材料的文件不产出切片（避免空输入诱导模型编造）；目录来自
     /// documents.chapters 完整树（不是 digest 的 1-2 级骨架）。
     public func wikiDraftChunks() -> [KnowledgeGraphStore.ChunkListItem] {
         guard let store = try? ensureMetadataStore() else { return [] }
@@ -1371,53 +1367,43 @@ public final class RAGEngine {
         // 会让 draft 命中的热点在 refined 切片里匹配不上）。
         var out: [KnowledgeGraphStore.ChunkListItem] = []
         for doc in store.allDocumentRows() {
-            let source = doc.mdPath.isEmpty ? doc.docName : doc.mdPath
-            func append(_ group: String, _ suffix: String, _ text: String) {
-                guard !text.isEmpty else { return }
-                out.append(KnowledgeGraphStore.ChunkListItem(
-                    id: "draft|\(doc.docID)|\(suffix)", text: text,
-                    source: source, heading: group))
-            }
-
-            // 第一批：目录结构 + 全书摘要。
-            var outlineParts: [String] = []
+            var parts: [String] = []
+            // ① 目录结构 + 全书摘要。
             if let outline = OutlineResolver.outlineText(fromChaptersJSON: doc.chapters),
                !outline.isEmpty {
-                outlineParts.append("【章节目录结构】\n\(outline)")
+                parts.append("【章节目录结构】\n\(outline)")
             }
             if let book = try? store.bookSummary(docID: doc.docID), !book.summary.isEmpty {
-                outlineParts.append("【全书摘要】\n\(book.summary)")
+                parts.append("【全书摘要】\n\(book.summary)")
             }
-            append(Self.draftGroupOutline, "outline", outlineParts.joined(separator: "\n\n"))
-
-            // 第二批：前言 + 简介（原文行扫描，见 draftFrontSections）。
-            let frontText = Self.draftFrontSections(document: doc)
-                .map { "\($0.label)\n\($0.text)" }.joined(separator: "\n\n")
-            append(Self.draftGroupFront, "front", frontText)
-
-            // 第三批：全部章节摘要（一个文件一段，整片不拆）。
+            // ② 前言 + 简介（原文行扫描，见 draftFrontSections）。
+            parts.append(contentsOf: Self.draftFrontSections(document: doc)
+                .map { "\($0.label)\n\($0.text)" })
+            // ③ 全部章节摘要。
             let chapters = (try? store.chapterSummaries(docID: doc.docID)) ?? []
             if !chapters.isEmpty {
                 let lines = chapters.map { c -> String in
                     let title = c.title.isEmpty ? c.heading : c.title
                     return "- \(title)：\(c.summary)"
                 }
-                append(Self.draftGroupChapters, "chapters", "【章节摘要】\n\(lines.joined(separator: "\n"))")
+                parts.append("【章节摘要】\n\(lines.joined(separator: "\n"))")
             }
+            guard !parts.isEmpty else { continue }
+            let source = doc.mdPath.isEmpty ? doc.docName : doc.mdPath
+            out.append(KnowledgeGraphStore.ChunkListItem(
+                id: "draft|\(doc.docID)|all", text: parts.joined(separator: "\n\n"),
+                source: source, heading: Self.draftGroupAll))
         }
         return out
     }
 
-    /// 把 draft 切片按 `heading` 分组标记汇总成固定 3 批（顺序同 `draftGroupOrder`）：
-    /// 目录+全书摘要 / 前言+简介 / 全部章节摘要。每批装下所有文档的同类切片，
-    /// 不按字数再切、不打碎任何一片。用于 `WikiBuilder.build(prebuiltBatches:)`。
+    /// 把所有 draft 切片汇总成恰好 1 批（顺序即 `chunks` 顺序，由
+    /// `allDocumentRows()` 决定），不按字数再切、不打碎任何一片。识别「初稿·」
+    /// 前缀以兼容旧版三组标记。用于 `WikiBuilder.build(prebuiltBatches:)`。
     static func wikiDraftBatches(from chunks: [KnowledgeGraphStore.ChunkListItem])
         -> [[KnowledgeGraphStore.ChunkListItem]] {
-        var byGroup: [String: [KnowledgeGraphStore.ChunkListItem]] = [:]
-        for chunk in chunks {
-            byGroup[chunk.heading, default: []].append(chunk)
-        }
-        return draftGroupOrder.compactMap { byGroup[$0] }.filter { !$0.isEmpty }
+        let draft = chunks.filter { $0.heading.hasPrefix(draftGroupPrefix) }
+        return draft.isEmpty ? [] : [draft]
     }
 
     /// 从原文补取「前言/序言」与「简介/内容简介」：这两块常在目录与章节摘要之外，
@@ -1769,11 +1755,11 @@ public final class RAGEngine {
         // 全分区聚合（allZonesKnowledgeGraphSourceChunks）已包含默认分区，
         // 导致默认分区切片被蒸馏两遍（单分区也整库翻倍、双倍 LLM 批次）。
         var chunks: [KnowledgeGraphStore.ChunkListItem]
-        // 第一阶段按内容预置 3 批（目录+全书摘要 / 前言+简介 / 章节摘要），
+        // 第一阶段全部材料合并为 1 批（目录+全书摘要+前言/简介+章节摘要），
         // 不按字数切批；nil = 第二阶段走常规字符预算分批。
         var prebuiltBatches: [[KnowledgeGraphStore.ChunkListItem]]? = nil
         if stage == .draft {
-            // 第一阶段：每文件按内容产出最多 3 个合成切片（见 wikiDraftChunks）。
+            // 第一阶段：每文件产出 1 个含全部材料的合成切片（见 wikiDraftChunks）。
             // extra 非空 = 调用方已聚合全部挂载分区的 draft（同 extraChunkRefs 契约）。
             chunks = Self.resolveSourceChunks(own: wikiDraftChunks(),
                                               extraChunkRefs: extraDraftChunks)
@@ -1785,8 +1771,8 @@ public final class RAGEngine {
             let contentBatches = Self.wikiDraftBatches(from: chunks)
             if !contentBatches.isEmpty {
                 prebuiltBatches = contentBatches
-                log?("[wiki] 第一阶段（初稿）：按内容分 \(contentBatches.count) 批"
-                    + "（目录/全书摘要 → 前言/简介 → 章节摘要），共 \(chunks.count) 份切片")
+                log?("[wiki] 第一阶段（初稿）：全部材料合并为 \(contentBatches.count) 批"
+                    + "（目录/全书摘要+前言/简介+章节摘要），共 \(chunks.count) 份切片")
             } else {
                 // 调用方传入的 draft 切片没有分组标记（跨版本兼容）：退回按字数分批。
                 log?("[wiki] 第一阶段（初稿）：\(chunks.count) 份切片无内容分组，退回字数分批")

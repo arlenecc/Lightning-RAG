@@ -122,8 +122,8 @@ final class MultiZoneWikiE2E: XCTestCase {
             extraDraftChunks: agent.allZonesWikiDraftChunks(),
             sourceFingerprint: fingerprint)
         XCTAssertEqual(draftStats.failedBatches, 0)
-        XCTAssertGreaterThanOrEqual(draftStats.batches, 2,
-                                    "两个分区的摘要应各成一批（按 source 聚合）")
+        XCTAssertEqual(draftStats.batches, 1,
+                       "初稿全部材料合并为 1 批，两分区摘要同批聚合")
         XCTAssertGreaterThanOrEqual(agent.ragEngine.wikiPageCount(), 1)
         XCTAssertEqual(agent.ragEngine.wikiBuildStage()?.stage, .draft)
 
