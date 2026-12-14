@@ -10,7 +10,7 @@ macOS 原生自主 Agent。控制流是**三态自动机 + 五级上下文压缩
 - **向量检索模式**（默认）：jina-v5 单向量 + Matryoshka + int8 入库，FTS5 + 向量 RRF 融合 + 二值粗筛 + 可选 ANN + reranker；切片正文先入库、embedding 后台异步补齐。
 - **极速检索模式**（ColBERT 多向量）：jina-colbert-v2 多向量 + 残差量化写独立 `colbert.db`，簇心粗筛 + MaxSim 精排；大分片进上下文、其余作引用气泡；编码同样后台异步补齐。
 - **决策判定模式**：BM25 粗筛原文切片 → 字符级 3-gram BM25 抽核心句代表切片 → PKU-KCL-Meteor 决策模型批量判定相关性 → 返回得分最高的 TopN；不依赖 embedding。
-- **Wiki 模式**（v1.5.0 新增）：点「构建知识 Wiki」，用辅助模型（不可用时主模型 isolated 兜底）把已同步切片蒸馏成 markdown 词条页，写入独立 `<ragDir>/wiki/wiki.db` 的 FTS5 索引；按 2 万字符/批蒸馏并随批附「仅章节标题」目录树，构建结束自动跑归并 pass（LLM 只产出「谁并入谁」计划，机械执行正文并入、aliases 并入与全库双链改写），跨批次重复词条自动归拢；检索用 jieba 分词后按 BM25 加权命中（标题 10 / 标签 5 / 双链 3 / 正文 1），命中后回读词条原文，top-1 进上下文、其余作引用气泡。不依赖 embedding / reranker / 向量回填。可勾选「启用Dreaming模式」（wiki 选项卡）：主模型空闲且知识源有更新（文档清单/内容哈希指纹变化）时后台自动重建，用户交互或维护任务在批次边界抢占中断、下次空闲续建，参考 RSI 的空闲轮询机制。
+- **Wiki 模式**（v1.5.0 新增，v1.5.10 成熟）：点「构建知识 Wiki」，用辅助模型（不可用时主模型 isolated 兜底）把已同步切片蒸馏成 markdown 词条页，写入独立 `<ragDir>/wiki/wiki.db` 的 FTS5 索引；按 **6000 字符/批**（±20% 自适应）分批蒸馏，每批最多 2 轮补抽（新主题覆盖塌缩时追加），首轮输出无法解析时附格式约束重试一次；随批附章节目录树与已有词条清单做增量合并。构建结束自动跑 **质检闭环**（`WikiVerifier`：分层抽样 → 疑点聚合 → 逐句机械修复 → 写回），再跑 **归并 pass**（LLM 只产出「谁并入谁」计划，机械执行正文并入、aliases 并入与全库双链改写；同主题散页 `-extended`/`-N` 变体自动收敛；段落级去重同标题 ≥85% / 逐字 ≥95% 判重）。**切片级溯源**（v1.5.7）：frontmatter 不再内联 source_chunks，词条→来源切片映射改经 `wiki.db` 查询；**跨 slug 近复写护栏**（v1.5.10 后）：`titleIndex` 归一化锚定同主题散页，避免重复词条反复抽取。检索用 jieba 分词后按 BM25 加权命中（标题 10 / 标签 5 / 双链 3 / 正文 1），命中后回读词条原文，top-1 进上下文、其余作引用气泡。不依赖 embedding / reranker / 向量回填。可勾选「启用Dreaming模式」（wiki 选项卡）：主模型空闲且知识源有更新（文档清单/内容哈希指纹变化）时后台自动重建，用户交互或维护任务在批次边界抢占中断、下次空闲续建，参考 RSI 的空闲轮询机制；构建完成产出 `build-report.json` 含覆盖/空壳/复读残留等统计。另有只读质量报告脚本 `scripts/wiki-quality-report.py <wiki目录>` 供离线排查。
 
 前三种模式同步时都先把切片正文落库（FTS 立即可检索），向量/编码由后台补齐；完备状态与「补做向量」按钮在配置区可见。manifest 按切片存储归属分组（向量/决策共用 `index.sqlite`，极速用 `colbert.db`），模式切换互不触发全量重建，只有源目录切换才重建、内容变化走增量。Wiki 模式不参与同步管线与 manifest 分组：词条由显式构建生成，源内容变化后需重新构建 Wiki。
 
@@ -65,9 +65,9 @@ scripts/package-app.sh release && scripts/package-dmg.sh
 只产出单一形态：应用本体不含任何内置模型，potion 语义切片 / jina embedding /
 jina reranker 均在首次启动时从 hf-mirror 自动下载；cppjieba 词典（约 13MB）随 App
 内置，不参与下载。主模型、辅助模型与 OCR 需在配置中指定本地模型路径。按「打包 App
-→ 打包 DMG」顺序构建，当前发布标签 `v1.5.3` 对应的验证产物为
-`dist/Lightning-RAG-1.5.3.dmg`（约 44MB）。两个脚本的默认 `VERSION` 仍是 `1.4.17`，
-发布时建议显式传 `VERSION=1.5.3`，也可通过 `package-dmg.sh` 的参数覆盖。
+→ 打包 DMG」顺序构建，当前发布标签 `v1.5.10` 对应的验证产物为
+`dist/Lightning-RAG-1.5.10.dmg`（约 44MB）。两个脚本的默认 `VERSION` 仍是 `1.4.17`，
+发布时建议显式传 `VERSION=1.5.10`，也可通过 `package-dmg.sh` 的参数覆盖。
 
 测试覆盖（当前约 1800 个 XCTest；真实模型 E2E 在本地权重存在时随每次测试自动运行，缺少权重或需要外网/GGUF 等环境的用例会跳过）：sqlite-vec 事务写入/回滚、两段式 KNN、二值签名编码与 LSB-first 位打包、
     bin 表同 rowid 写入与覆盖率计数器、两阶段粗筛精排与 ANN 旁路、
@@ -76,7 +76,7 @@ jina reranker 均在首次启动时从 hf-mirror 自动下载；cppjieba 词典�
 
 定时任务有独立测试文件 `ScheduledTaskTests`：间隔/每日/每周/一次性规则与跨天跨月滚动、一次性任务只触发一次并自动停用、`schedules.json` 原子往返与缺字段容错、变更通知、`DispatchSourceTimer` 到期只触发一次、停用不触发、`run_now` 立即执行并更新运行时间、`schedule_task` 的 CRUD 与非法规则组合拒绝、工具 schema 与确认策略、Agent 注册工具并在关闭时停止调度器，以及 `runIsolated` 的计划隔离与恢复。
 
-RSI 另有 `RSIFoundationTests` / `RSIFixedProbesTests` / `RSIProbesTests` / `RSIProposingTests` / `RSIEvaluationTests` / `RSIReflectionTests` / `RSISchedulerTests` / `RSIOrchestratorTests` / `RSIIntegrationTests`，覆盖冻结锚与工作区、固定探针与检查器、提案门、非回归与回验回滚、经验库 GC/晋升、空闲调度与抢占续跑、九阶段周期与真实会话轨迹参与挖掘；本轮加固另覆盖探针设计逐元素宽松解码、定向优先与固定探针轮转、取消轨迹不作为失败证据、manifest 预测归一化、泛化守卫拒绝探针特例、角色会话空输出重试与交付路径契约。知识 Wiki 另有 `WikiStoreTests`：frontmatter / 双链解析、BM25 字段权重与来源过滤、upsert 与全量重建事务，以及「构建 → 索引 → 检索 → 回读原文」全链路。
+RSI 另有 `RSIFoundationTests` / `RSIFixedProbesTests` / `RSIProbesTests` / `RSIProposingTests` / `RSIEvaluationTests` / `RSIReflectionTests` / `RSISchedulerTests` / `RSIOrchestratorTests` / `RSIIntegrationTests`，覆盖冻结锚与工作区、固定探针与检查器、提案门、非回归与回验回滚、经验库 GC/晋升、空闲调度与抢占续跑、九阶段周期与真实会话轨迹参与挖掘；本轮加固另覆盖探针设计逐元素宽松解码、定向优先与固定探针轮转、取消轨迹不作为失败证据、manifest 预测归一化、泛化守卫拒绝探针特例、角色会话空输出重试与交付路径契约。知识 Wiki 另有 `WikiStoreTests`（frontmatter / 双链解析、BM25 字段权重与来源过滤、upsert 与全量重建事务、「构建 → 索引 → 检索 → 回读原文」全链路）、`WikiConsolidateTests`（归并计划宽松解析与链式重定向、机械合并正文段/aliases/全库双链改写、小库跳过）、`WikiTwoStageTests`（双阶段抽取、目录大纲驱动逐节填充）、`WikiRealExtractionValidationTests`（真实电子书抽取质量基线，门控 `WIKI_REAL_MODEL_TEST=1`）、`WikiVerifierTests`（分层抽样、疑点聚合 ≤6 条/页、逐句机械修复 correct/annotate/keep 三指令）、`WikiBuilderTests`（批次预算 6000±20% 自适应、多轮补抽 maxRoundsPerBatch=2、格式恢复重试、切片级溯源映射、跨 slug 近复写护栏）。章节摘要链路另有 `OutlineResolverTests`（anchorKey 四形态匹配、编号连续性缺章检测补节点）、`CoreOpinionExtractorTests`（CJK<15% 文献过滤、FACT_GUARANTEE_TOP=3 保真席位）、`BookSummaryEngineTests`（map-reduce 全书摘要、2-gram ≥0.85 跨章去重）、`BookSummaryCoordinatorTests`（章节-切片映射、后台 idle tick 重生成、chapter body hash 变化触发自动重做）。
 
 HTML 与 Office 解析另有专项覆盖：HTML 保存页的本地 iframe / frameset 接力（取正文最多的一份）、big5 等老编码嗅探、依赖 JavaScript 的页面给出明确失败原因、含 `h1` 的 `<header>` 保留、裸文本节点与 `<li>` 内块级元素、结构化清洗档保留 URL/IP 与段落空行；DOCX 编号列表与 `w:br`/`xml:space`、脚注编号与末尾列表（含 id=1 真实脚注）、`styles.xml` 样式名解析标题、vMerge 纵向合并/页眉页脚/图片替代文本；XLSX 日期（含秒与虚构闰日）与百分比格式、公式与缓存值、共享字符串空格、合并单元格、注音跳过、多行单元格不拆表；PPTX 图片/图表替代文本、表格换行、回退排序与演讲者备注。旧版 Office 另有专项覆盖：OLE2 复合文档扇区/FAT/miniFAT 读取与损坏文件拒绝、`.doc` 字号标题/粗斜体/中文、`.xls` BIFF8 共享字符串/日期/百分比/公式与多 sheet、货币/千分位/科学计数格式与跳过单元格统计、`.ppt` 幻灯片顺序、标题正文、演讲者备注与 Windows-1252 文本，以及 PPT95/加密/空文档/记录超限的明确报错。独立 Markdown 转换另覆盖单文件输出、目录相对结构、同名后缀、单文件失败不中断整批、输出目录跳过与不支持格式拒绝。
 
@@ -142,7 +142,17 @@ HTML 与 Office 解析另有专项覆盖：HTML 保存页的本地 iframe / fram
 
 **自定义 system prompt**：首次启动会在 `<workspace>/assets/system_prompt.txt` 写出内置的 `BASE_SYSTEM_PROMPT`；之后每次启动读取该文件并替换内置提示词，可直接用文本编辑器调整模型行为规则，**重启（或重新应用配置）后生效**（会话期间保持不变，以免 system 前缀抖动使 KV cache 反复重建）。文件内容空白或不可读时本次回退内置提示词，且不会覆盖文件。它替换的是协议主体，L0 META-SOP 与 L1 全局索引仍按多级记忆机制追加在其后；轻量轮（纯寒暄/能力问询）使用内核的极简提示，不受该文件影响。内置提示词中的 `<summary>` 标签、`rag_tools(op="outline")` 起手式、工具状态词等是内核回注与测试的硬依赖，建议在原文基础上调整，不要整段删除。
 
-**v1.5.0（当前）**：新增知识 Wiki 模式（第四种 RAG 模式）。`rag_mode="wiki"` 与向量/极速/决策四选一：用辅助模型（不可用时主模型 isolated 兜底）把已同步切片按来源与 6000 字符预算分批蒸馏成 markdown 词条页（`<ragDir>/wiki/pages/*.md`），写入独立 `wiki.db` 的 FTS5 索引（标题10/标签5/双链3/正文1，jieba 预分词）；检索 top-1 回读原文进上下文、其余作引用气泡，命中即 `relevanceConfirmed=true`，`status` 增报 `wiki_pages` / `rag_mode=wiki` / `vector_backend=wiki-bm25`。多分区词条统一汇总，构建可与同步/去重/ANN/KG/对话互斥并中途停止；新增 `WikiStoreTests` 覆盖解析、索引与全链路。RSI 侧同时加固采纳路径：泛化守卫拒绝探针特例补丁、manifest 预测归一化、定向探针优先与固定哨兵轮转、取消轨迹不进基线、交付路径契约与角色空输出重试；采纳日志明示何时对用户会话生效。
+**v1.5.10（当前）**：Wiki 模式成熟 + 章节摘要四项修复 + 预热超时修复 + 跨 slug 护栏 + 切片级溯源 + 质检闭环 + 多轮补抽 + 格式恢复重试。
+- **Wiki 构建全链路收敛**：批次预算从 20000 细化到 **6000 字符 ±20%** 自适应（`WikiBuilder.batchCharBudget=6_000`），`maxOutputChars=8_000` 防小模型复读循环；每批 **最多 2 轮补抽**（`maxRoundsPerBatch=2`）——首轮覆盖塌缩时附「只写新主题」约束追加；首轮输出无法解析时附格式约束再试一次；构建后自动跑 `WikiVerifier` 质检闭环（分层抽样 → 疑点聚合 ≤6 条/页 + 同事实去重 → **逐句机械修复**（correct/annotate/keep 指令，不再倾倒切片原文）→ 写回），再跑归并 pass 并新增段落级去重（同标题 ≥85% / 逐字 ≥95%）与同主题散页（`-extended`/`-N` 变体）收敛；**切片级溯源**（v1.5.7）：frontmatter 不再内联 source_chunks，词条→来源切片映射改经 `wiki.db` 查；**跨 slug 近复写护栏**：`titleIndex` 归一化锚定同主题散页，避免重复抽取；构建完成产出 `build-report.json`，新增只读排查脚本 `scripts/wiki-quality-report.py <wiki目录>`（覆盖/空壳/复读残留/悬空双链/sources 污染/FTS 索引）。
+- **章节摘要四项修复**（commit `3bbaab7`）：① 章节摘要串页（`OutlineResolver` 新增 `anchorKey` 四形态匹配：相等 / 行⊇条目 / 条目⊇行 / 行包含条目黏行；编号连续性检测自动补缺失章节点）；② 脚注混入（`CoreOpinionExtractor` 入口过滤 CJK 占比 <15% 的 ≥30 字长句，拦截文献条目）；③ 目录缺章（目录页 OCR 漏印章节号时，通过编号连续性检测自动在前后锚点区间补插节标题节点）；④ 全书摘要重复句（`BookSummaryEngine` 小写化精确键 + 字符 2-gram 包含率 ≥0.85 判重，同句跨章只留最早）。
+- **预热超时修复**（v1.5.8）：`MLXLLMService.preload()` 原来每次都等满 120s 墙钟上限；修复后正常路径快速返回，仅在 GPU 工作异常时才真正等待超时。
+- **重写文本切片链路**（v1.5.9）：`TextChunker` 真实电子书验证，切片边界改为章节结构优先 + 小节不被跨节搬句子切散；Wiki 双阶段抽取（先目录大纲、再逐节填充）。
+- **配置窗口路径选择框**（v1.5.7）：Wiki/Dreaming 等路径选择框修正为正确的 `NSOpenPanel` 行为。
+- **新增模块**：`WikiVerifier`、`BookSummaryCoordinator` / `BookSummaryEngine` / `BookSummaryModels`、`OutlineResolver`（均在 `Sources/BaseAgentCore/RAG/` 下）；新增测试：`WikiTwoStageTests`、`WikiRealExtractionValidationTests`、`OutlineResolverTests`、`CoreOpinionExtractorTests`、`BookSummary*Tests`、`WikiConsolidateTests`（已在 v1.5.x 增补）。
+
+**v1.5.3**：小版本增量，主要是 Dreaming 空闲自动构建（v1.5.2 引入后 v1.5.3 补齐抢占续跑、冷却与指纹持久化）与多分区 Wiki 汇总收尾。
+
+**v1.5.0（历史）**：新增知识 Wiki 模式（第四种 RAG 模式）。`rag_mode="wiki"` 与向量/极速/决策四选一：用辅助模型（不可用时主模型 isolated 兜底）把已同步切片按来源分批蒸馏成 markdown 词条页（`<ragDir>/wiki/pages/*.md`），写入独立 `wiki.db` 的 FTS5 索引（标题10/标签5/双链3/正文1，jieba 预分词）；检索 top-1 回读原文进上下文、其余作引用气泡，命中即 `relevanceConfirmed=true`，`status` 增报 `wiki_pages` / `rag_mode=wiki` / `vector_backend=wiki-bm25`。多分区词条统一汇总，构建可与同步/去重/ANN/KG/对话互斥并中途停止；新增 `WikiStoreTests` 覆盖解析、索引与全链路。RSI 侧同时加固采纳路径：泛化守卫拒绝探针特例补丁、manifest 预测归一化、定向探针优先与固定哨兵轮转、取消轨迹不进基线、交付路径契约与角色空输出重试；采纳日志明示何时对用户会话生效。
 
 **v1.4.30**：知识库全格式目录树统一提取与旧库重建；harness 工具结果数据边界、入参校验与确定性验收门；Release 构建启用 Osize / CMO / ThinLTO；MLX 预热 GPU 错误不再致命、退出看门狗超时硬退出，避免 Metal 与进程销毁并发崩溃。
 
@@ -583,6 +593,8 @@ docs/软件设计文档.md
 - FTS 分词方式变化不进 ingest 签名：从旧版 `NLTokenizer` + bigram 索引升级到 cppjieba 索引后，历史库需要执行一次全量同步或「重建向量库」才会重建 `chunks_fts`；仅切换 RAG 模式仍不需要重建。
 - cppjieba 词典约 13MB，会让 DMG 从约 38MB 增至约 44MB；2,000 文档基准下 FTS 库体积约 +23.5%。词典加载失败时会回退旧分词路径，但旧库与新查询模式混用可能降低中文召回，建议按上一条重建索引。
 - RSI 状态与用户工作区隔离，App 接线按 `rsi_canary_stage` 分阶段灰度（默认 0：只跑固定探针评测、失败挖掘与周期报告，不自动修改 harness）；阶段 1 提案 dryRun、阶段 2 才允许合并、阶段 3 另允许经验晋升，需显式配置。合并后的 harness 在下次重建 Agent 后才生效。
+- 知识 Wiki 抽取质量依赖辅助模型能力：4B 模型真机验证约 24 页词条（单轮输出受 `maxOutputChars=8000` 字符即 GAPS 收尾约束），2B 可稳定出词条但细节抽取偏浅，0.8B 不建议用于 Wiki 构建。质检闭环（`WikiVerifier`）能修正事实句错误但无法凭空补写缺失主题；同主题散页 `-extended`/`-N` 变体在归并 pass 收敛前会短暂共存，属正常中间状态。离线排查可运行 `scripts/wiki-quality-report.py <wiki目录>`（只读，统计覆盖/空壳/复读残留/悬空双链/FTS 索引）。
+- 章节摘要偶发跨主题拼贴（如"霍乱与罗马的感官地图"）属模型粒度偏好，非 bug；全书摘要去重（2-gram 包含率 ≥0.85）在极端情况下可能把两章描述同一事件但侧重不同的句子合并，已保守设阈值避免误杀。
 - Wiki 模式用 LLM 蒸馏词条，质量依赖辅助/主模型，可能漏掉细粒度条目；检索是 FTS5 BM25 关键词加权而非语义召回，命中分数与向量模式不可比。词条不随知识同步自动更新，源内容变化后需重新构建 Wiki；删除文档后旧词条页会保留到下次重建。
 - 从源码构建依赖本地 ONNX Runtime SwiftPM checkout 与 XCFramework；干净克隆不能直接 `swift build`。运行发布 DMG 不受此限制。
 - 退出收尾采用「等待 + 超时强制放行」策略：RSI 周期最多等 5 秒、闲时摘要最多等 3 秒、整体最多等 10 秒。超时会放弃剩余收尾直接退出，以牺牲部分清理换取不会卡死在后台任务上。
