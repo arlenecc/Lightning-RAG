@@ -141,6 +141,85 @@ final class RegressionTests: XCTestCase {
             "状态不应被清空，续接请求仍能看到旧便签")
     }
 
+    // MARK: - 任务锚点与折叠摘要保目标（2026-12-15 串台修复）
+
+    /// 后续 THINK 轮（requestTurn > 1）必须重注「当前任务锚点」：用户问题所在轮
+    /// 被折叠后，模型只剩一行摘要，实测问 A 书却检索上一任务的书名。
+    func testAnchorPromptInjectsTaskAnchorOnLaterRounds() {
+        let session = Session(budget: ContextBudget(total: 30_000))
+        session.currentRequestInput = "不如去死这本书主要讲什么"
+
+        let first = session.anchorPrompt(extra: "不如去死这本书主要讲什么", requestTurn: 1)
+        XCTAssertFalse(first.contains("[当前任务]"),
+            "首轮 extra 已含问题原文，不应重复注入锚点")
+
+        let later = session.anchorPrompt(extra: "\n", requestTurn: 3)
+        XCTAssertTrue(later.contains("[当前任务] 用户问题：不如去死这本书主要讲什么"), later)
+        XCTAssertTrue(later.contains("不要沿用"), later)
+    }
+
+    /// 寒暄抑制态不应注入任务锚点（与 key_info / 计划同规则）。
+    func testAnchorPromptTaskAnchorSuppressedForTrivialRequests() {
+        let session = Session(budget: ContextBudget(total: 30_000))
+        session.currentRequestInput = "不如去死这本书主要讲什么"
+        session.suppressTaskContextForCurrentRequest = true
+        let anchor = session.anchorPrompt(extra: "\n", requestTurn: 2)
+        XCTAssertFalse(anchor.contains("[当前任务]"), anchor)
+    }
+
+    /// 折叠摘要行必须保留用户问题原文：digestLine 过去只有「工具名/回答前 40 字」，
+    /// 用户问题被折叠后就彻底消失。
+    func testDigestLinePreservesUserQuestion() {
+        // 带工具调用、无 summary 的轮（status 直答轮的典型形态）。
+        let toolTurn = TurnRecord(index: 2, prompt: "你知识库里有什么\n\n### [WORKING MEMORY]\n")
+        toolTurn.toolCalls = [ToolCall(id: "c1", name: "rag_tools",
+                                       arguments: ["op": .string("status")])]
+        let line = toolTurn.digestLine()
+        XCTAssertTrue(line.contains("问：你知识库里有什么"), line)
+        XCTAssertTrue(line.contains("调用 rag_tools"), line)
+
+        // 纯提问轮（未发出任何工具就被折叠）。
+        let askTurn = TurnRecord(index: 3, prompt: "不如去死这本书主要讲什么")
+        XCTAssertTrue(askTurn.digestLine().contains("问：不如去死这本书主要讲什么"))
+
+        // 有 summary 的轮仍以 summary 为主，问题作为后缀补充。
+        let summarized = TurnRecord(index: 4, prompt: "柏林谈话录主要讲些什么")
+        summarized.summary = "完成检索"
+        XCTAssertTrue(summarized.digestLine().hasPrefix("[T4] 完成检索"))
+        XCTAssertTrue(summarized.digestLine().contains("问：柏林谈话录主要讲些什么"))
+
+        // 注入行（WORKING MEMORY / [System] / 续跑哨兵）不应被当成问题。
+        let injected = TurnRecord(index: 5, prompt: "\n### [WORKING MEMORY]\nCurrent turn: 9")
+        XCTAssertFalse(injected.digestLine().contains("问："), injected.digestLine())
+    }
+
+    /// spill 尾注附省略段头部预览：大纲类结果的关键结构常在省略段开头，
+    /// 预览可让模型免于反复绕圈读 spill 文件（实测浪费约 10 轮）。
+    func testSpillNoteIncludesOmittedPreview() throws {
+        let workspace = directory.path
+        defer { try? FileManager.default.removeItem(atPath: workspace) }
+        let head = String(repeating: "A", count: 200)
+        let omitted = "第一章、柏林谈自由\n第二章、民族主义\n"
+        let tail = String(repeating: "B", count: 300)
+        let raw = head + omitted + String(repeating: "正文。", count: 2_000) + tail
+        let trimmed = head + "…[省略]…" + tail
+        let note = ToolOutputSpill.noteIfTruncated(name: "rag_tools", raw: raw,
+                                                   trimmed: trimmed, workspace: workspace)
+        let unwrapped = try XCTUnwrap(note)
+        XCTAssertTrue(unwrapped.contains("省略段开头预览"), unwrapped)
+        XCTAssertTrue(unwrapped.contains("第一章、柏林谈自由"), unwrapped)
+        XCTAssertTrue(unwrapped.contains("不要用 shell/code 绕路"), unwrapped)
+    }
+
+    func testOmittedPreviewIsSingleLineAndBounded() {
+        let omitted = String(repeating: "细节内容\n", count: 200)
+        let raw = String(repeating: "H", count: 100) + omitted
+        let preview = ToolOutputSpill.omittedPreview(raw: raw, trimmed: String(repeating: "H", count: 100))
+        XCTAssertLessThanOrEqual(preview.count, 402)
+        XCTAssertFalse(preview.contains("\n"))
+    }
+
+
     /// 超长便签不再直接截断：先走注入的压缩器（LLM 压缩）；压缩器不可用
     /// 或输出仍超长时，保头保尾并显式标注中间省略，总长仍受 maxKeyInfo 约束。
     func testCheckpointOverlongCompressesInsteadOfTruncating() async throws {

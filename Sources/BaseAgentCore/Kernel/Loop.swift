@@ -434,6 +434,11 @@ public final class KernelLoop {
         pendingSeed = nil
         turnsUsed = 0
         distillRequested = false
+        // 任务锚点输入：新请求时记录用户问题原文（续跑段 userInput 为空则
+        // 沿用上一段的，保证自动续跑的锚点仍指向同一个任务）。
+        if !userInput.isEmpty {
+            session.currentRequestInput = userInput
+        }
 
         var pending = userInput
         /// 出现过「只有思考没有正文」的空回复后，本轮剩余调用关闭 thinking，
@@ -536,13 +541,19 @@ public final class KernelLoop {
             // 时跳过，避免与「直接调工具」的强指令打架。
             if toolsEnabled && session.getPlan() == nil && !didWork
                 && intentStall == 0 && !planGateHintInjected
-                && !isSimpleInput(userInput) {
+                && !isSimpleInput(userInput)
+                && !Self.looksLikeKnowledgeBaseQuestion(userInput) {
+                // 知识库清单/大纲问句（「知识库里有什么」）由 rag_tools(op=status)
+                // 一轮直答，决策门对 status/outline 结果已有放行逻辑；再催建计划
+                // 会把直答推进多步模式——实测（2026-12-15）计划建好、第 4 轮折叠
+                // 丢掉 status 数据后，模型挂着计划在文件系统里空转 5 轮。
                 pending += planGateHint
                 planGateHintInjected = true
                 gate("plan", action: .nudge, value: "hint=1",
                      limit: "once per segment", detail: "多步任务先建计划再动手")
             }
-            var userText = session.anchorPrompt(extra: pending)
+            var userText = session.anchorPrompt(extra: pending,
+                                                requestTurn: turnsUsed + 1)
             // 动态上下文只加在 user 消息尾部：system 与历史前缀保持不变，
             // 本地 KV cache 才能跨轮复用。
             // 动态上下文（命中技能/KB 说明）按「一次用户请求」
@@ -1507,7 +1518,10 @@ public final class KernelLoop {
             // 代建固定两步计划。旧实现一看到工具调用就代建，导致计划面板
             // 永远是那两步模板；这里把顺序倒过来。
             var planCorrectionHint: String?
+            // 知识库清单问句同样豁免计划纠正（理由同规划门）：status/outline
+            // 一轮直答，纠正提示只会把直答推进计划模式、多烧 prefill。
             if toolsEnabled, session.getPlan() == nil,
+               !Self.looksLikeKnowledgeBaseQuestion(userInput),
                (hasActual || isMultistep(userInput)) {
                 planCreateFailures += 1
                 if planCreateFailures <= maxPlanCreateCorrections {

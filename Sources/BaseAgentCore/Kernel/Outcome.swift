@@ -177,19 +177,45 @@ public final class TurnRecord: @unchecked Sendable {
     }
 
     /// L2/L3：本轮折叠成的一行摘要。
+    ///
+    /// summary 缺失时必须带上 prompt 首个有效行（即触发本轮的用户问题）：
+    /// 折叠摘要过去只有「工具名/回答前 40 字」，用户问题一旦被折叠就彻底
+    /// 消失，模型随即跑丢目标（实测问 A 书却检索上一任务的书名）。
     public func digestLine() -> String {
+        let question = promptQuestion()
         if !summary.isEmpty {
-            return "[T\(index)] \(summary)"
+            return "[T\(index)] \(summary)\(question)"
         }
         if !toolCalls.isEmpty {
             let names = toolCalls.prefix(4).map(\.name).joined(separator: ",")
             let tail = toolCalls.count > 4 ? "..." : ""
-            return "[T\(index)] 调用 \(names)\(tail)"
+            return "[T\(index)] \(question.isEmpty ? "" : question + "；")调用 \(names)\(tail)"
         }
         if !assistantText.isEmpty {
-            return "[T\(index)] \(String(assistantText.prefix(40)))"
+            return "[T\(index)] \(question.isEmpty ? "" : question + "；")"
+                + String(assistantText.prefix(40))
         }
-        return "[T\(index)] (空轮)"
+        return "[T\(index)] \(question.isEmpty ? "(空轮)" : question)"
+    }
+
+    /// prompt 的首个有效行（即触发本轮的用户问题）。
+    ///
+    /// `anchorPrompt` 的结构固定为「正文（extra）→ `### [WORKING MEMORY]` →
+    /// 注入协议行」，所以只取 marker 之前的内容：marker 之后的 key_info /
+    /// PLAN / facts / `Current turn:` 等注入行不可能是问题。marker 缺失
+    /// （手工构造的 TurnRecord）时退回扫描首个非注入行。
+    private func promptQuestion() -> String {
+        let body = prompt.split(separator: "### [WORKING MEMORY]",
+                                maxSplits: 1, omittingEmptySubsequences: false).first
+        let source = body.map(String.init) ?? prompt
+        for rawLine in source.split(separator: "\n", omittingEmptySubsequences: true) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty { continue }
+            if line.hasPrefix("###") || line.hasPrefix("[") || line.hasPrefix("<") { continue }
+            let folded = Session.singleLine(line, maxChars: 48)
+            return folded.isEmpty ? "" : "问：\(folded)"
+        }
+        return ""
     }
 }
 

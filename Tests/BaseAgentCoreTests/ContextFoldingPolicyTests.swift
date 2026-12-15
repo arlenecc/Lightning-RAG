@@ -160,10 +160,11 @@ final class ContextFoldingPolicyTests: XCTestCase {
         session.appendDigest("stale")
         XCTAssertEqual(session.discardHistory(keepingRecent: 2), 6)
         XCTAssertEqual(session.turns.map(\.prompt), ["u7", "u8"])
-        // 摘要行回注：残留 digest + 6 条被折叠轮摘要行（无 summary 回退首句）。
+        // 摘要行回注：残留 digest + 6 条被折叠轮摘要行（无 summary 回退首句，
+        // 并保留该轮 prompt 的用户问题，见 digestLine 的「问：」前缀）。
         XCTAssertEqual(session.extraDigest.count, 7)
         XCTAssertTrue(session.extraDigest.contains("stale"))
-        XCTAssertTrue(session.extraDigest.contains("[T1] a1"))
+        XCTAssertTrue(session.extraDigest.contains("[T1] 问：u1；a1"))
     }
 
     func testSlidOutOldTurnsAreDiscardedNotSummarized() {

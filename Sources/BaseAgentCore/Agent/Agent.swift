@@ -1968,6 +1968,13 @@ public final class Agent: @unchecked Sendable {
             if session.planOpenSteps().isEmpty {
                 session.clearPlan()
                 PlanStore.clear(config)
+                // 跨任务隔离：旧任务收尾后，折叠摘要区（earlier_context）里全是
+                // 上一任务的轨迹摘要。加一条边界行明确「以下是背景、勿沿用」——
+                // 实测（2026-12-15 日志）新问题「不如去死」被上一任务的柏林谈话录
+                // 摘要带偏，首轮检索 query 直接复用了旧书名。
+                session.appendDigest(
+                    "[边界] 以上摘要均属**已完成的上一任务**背景；本条用户消息开启新任务，"
+                    + "检索/回答只依据当前问题，不要沿用旧任务的书名、关键词或目标。")
                 log("[plan] 上一任务已收尾，清空计划以便重新规划")
             } else {
                 let open = session.planOpenSteps().prefix(5)

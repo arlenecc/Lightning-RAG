@@ -139,6 +139,13 @@ public final class Session: @unchecked Sendable {
     /// 当前请求是寒暄/能力问询时，抑制旧任务的 key_info / 计划 / 任务边界提示
     /// 回注；状态本身不清空，明确「继续上次任务」的请求会重新放行。
     public var suppressTaskContextForCurrentRequest = false
+    /// 本次用户请求的原始输入（由 `KernelLoop.run()` 在开头写入）。
+    ///
+    /// `anchorPrompt` 用它做「当前任务锚点」：折叠会把含用户问题的轮摘要成
+    /// 一行工具名（digestLine 不保留 prompt 原文），模型随即丢失目标——
+    /// 实测表现为「问 A 书却反复检索上一任务的书名」。锚点每轮重注、
+    /// 不进折叠窗口，保证目标永不因折叠丢失。
+    public var currentRequestInput: String = ""
     /// CONSOLIDATE 态主动折叠后留下的摘要行（这些 TurnRecord 已从 turns 移除）。
     public private(set) var extraDigest: [String] = []
 
@@ -438,13 +445,30 @@ public final class Session: @unchecked Sendable {
     // MARK: 锚点提示
 
     /// 下一轮 user 消息的正文。对应 GenericAgent 的 `_get_anchor_prompt`。
-    public func anchorPrompt(extra: String = "", everyN: Int = 8) -> String {
+    ///
+    /// - Parameters:
+    ///   - extra: 本轮新增的注入（用户首问 / 训诫 / 续跑哨兵）。
+    ///   - requestTurn: 本次用户请求内的第几个 THINK 轮（1 起）。首轮 `extra`
+    ///     就是用户问题原文，无需重复锚点；后续轮用户问题可能已被折叠进
+    ///     摘要区（digestLine 不保留 prompt 原文），必须重注锚点防跑丢。
+    public func anchorPrompt(extra: String = "", requestTurn: Int = 1, everyN: Int = 8) -> String {
         var parts: [String] = []
         if !extra.isEmpty {
             parts.append(extra.trimmingCharacters(in: .whitespacesAndNewlines))
         }
         parts.append("\n### [WORKING MEMORY]")
         parts.append("Current turn: \(turnIndex + 1)")
+        // 任务锚点：当前请求的用户问题原文，每轮重注、不进折叠窗口。
+        // 折叠只保留最近 2 轮原文，用户问题所在轮被摘除后模型只剩一行
+        // 摘要——实测（2026-12-15 日志）表现为问 A 书却检索上一任务的书名。
+        // 首轮 extra 已含问题原文，跳过以免重复。
+        if requestTurn > 1, !currentRequestInput.isEmpty, !suppressTaskContextForCurrentRequest {
+            let anchor = Self.singleLine(currentRequestInput, maxChars: 120)
+            if !anchor.isEmpty {
+                parts.append("[当前任务] 用户问题：\(anchor)（回答/检索以这个问题为准；"
+                    + "上文 earlier 摘要与最近工具结果若与它无关，属于已完成的旧任务，不要沿用）")
+            }
+        }
         let suppressTaskContext = suppressTaskContextForCurrentRequest
         let keyInfo = suppressTaskContext ? "" : getKeyInfo()
         if !keyInfo.isEmpty {
@@ -490,6 +514,16 @@ public final class Session: @unchecked Sendable {
             )
         }
         return parts.joined(separator: "\n")
+    }
+
+    /// 单行化 + 截断：锚点/摘要行嵌入用。换行折叠成「␤」，避免把锚点行撑成多行。
+    static func singleLine(_ text: String, maxChars: Int) -> String {
+        let collapsed = text
+            .replacingOccurrences(of: "\r", with: "")
+            .replacingOccurrences(of: "\n", with: "␤")
+            .trimmingCharacters(in: .whitespaces)
+        guard collapsed.count > maxChars else { return collapsed }
+        return String(collapsed.prefix(maxChars)) + "…"
     }
 
     // MARK: CONSOLIDATE：主动折叠

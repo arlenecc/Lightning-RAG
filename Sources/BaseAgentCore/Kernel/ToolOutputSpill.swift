@@ -28,20 +28,47 @@ public enum ToolOutputSpill {
     static let maxFiles = 200
 
     /// 裁剪确实发生时调用：原文落盘并返回内核尾注；未达阈值或落盘失败返回 nil。
+    ///
+    /// 尾注附带省略段的头部预览（约 400 字符）：大纲/清单类结果的关键结构
+    /// 往往就在省略段开头，预览常能让模型直接作答、省掉一次 spill 回读——
+    /// 实测（2026-12-15 日志）模型为看全大纲用 file_tools/shell_run/code_run
+    /// 反复绕圈读 spill 文件浪费约 10 轮。
     public static func noteIfTruncated(name: String, raw: String, trimmed: String,
                                        workspace: String) -> String? {
         guard raw.count - trimmed.count >= minSpillChars else { return nil }
         guard let relative = spill(name: name, content: raw, workspace: workspace) else {
             return nil
         }
-        return note(relativePath: relative, originalChars: raw.count)
+        return note(relativePath: relative, originalChars: raw.count,
+                    omittedPreview: omittedPreview(raw: raw, trimmed: trimmed))
+    }
+
+    /// 省略段的头部预览：trimmed 是 head+tail 结构，与 raw 的最长公共前缀
+    /// 即 head 长度，从那里取预览。找不到公共前缀（整段被裁）时取 raw 中部。
+    /// 上限 400 字符，单行化避免尾注被撑成多行。
+    static func omittedPreview(raw: String, trimmed: String, maxChars: Int = 400) -> String {
+        var headLen = 0
+        for (ri, ti) in zip(raw.indices, trimmed.indices) {
+            if raw[ri] != trimmed[ti] { break }
+            headLen += 1
+        }
+        let clamped = min(headLen, max(0, raw.count - 1))
+        let start = raw.index(raw.startIndex, offsetBy: clamped)
+        let preview = String(raw[start...].prefix(maxChars))
+        return Session.singleLine(preview, maxChars: maxChars)
     }
 
     /// 内核尾注：渲染在数据边界之外（见 `ToolDataBoundary.wrap` 的 `note`）。
-    public static func note(relativePath: String, originalChars: Int) -> String {
-        "[kernel] 上一条工具结果被内核截断（完整原文 \(originalChars) 字符已落盘）。"
-        + "需要被省略的部分时，用 file_tools(op=\"read\", path=\"\(relativePath)\", "
-        + "offset=起始行, limit=行数) 按行回读；不要原样重发同一次调用。"
+    public static func note(relativePath: String, originalChars: Int,
+                            omittedPreview: String = "") -> String {
+        let preview = omittedPreview.isEmpty
+            ? ""
+            : "省略段开头预览：\(omittedPreview)\n"
+        return "[kernel] 上一条工具结果被内核截断（完整原文 \(originalChars) 字符已落盘）。\n"
+            + preview
+            + "通常先基于截断正文与预览直接作答即可；确需被省略的其余部分时，用 "
+            + "file_tools(op=\"read\", path=\"\(relativePath)\", offset=起始行, limit=行数) "
+            + "一次按需回读，不要用 shell/code 绕路、也不要原样重发同一次调用。"
     }
 
     /// 落盘并返回相对 workspace 的路径；失败返回 nil。
