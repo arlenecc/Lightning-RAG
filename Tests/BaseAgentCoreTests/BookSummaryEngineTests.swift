@@ -1,4 +1,5 @@
 import XCTest
+import Foundation
 @testable import BaseAgentCore
 
 /// 记录每次调用、请求选项与并发峰值的辅助模型桩。
@@ -685,5 +686,120 @@ final class BookSummaryEngineTests: XCTestCase {
         XCTAssertTrue(deduped[0].contains("在某些年份"))
         XCTAssertTrue(deduped.contains { $0.contains("0.03%") })
         XCTAssertTrue(deduped.contains { $0.contains("苏巴哈斯") })
+    }
+
+    /// 摘要输入清洗：版权页/ISBN、脚注编号、英文文献条目被剔除，正文保留。
+    func testSanitizeSummaryInputDropsCopyrightAndFootnotes() {
+        let raw = """
+        版权信息书名：伊朗四千年作者：霍昌·纳哈万迪 ISBN：9787572602122 版权所有侵权必究
+        伊朗一方在兵将估算数字的基础上还要加上五千后勤人员。
+        ［7］参阅Bahram Afrassiabi，上文引用著作，第487页。
+        [8] Karim Khan Zand, Le Figaro-Histoire, n° 37, avril-mai 2018
+        加尔各答的贫民窟居民通过新地址获得了银行账户。
+        """
+        let cleaned = BookSummaryEngine.sanitizeSummaryInput(raw)
+        XCTAssertFalse(cleaned.contains("ISBN"))
+        XCTAssertFalse(cleaned.contains("版权所有"))
+        XCTAssertFalse(cleaned.contains("参阅"))
+        XCTAssertFalse(cleaned.contains("Le Figaro"))
+        XCTAssertTrue(cleaned.contains("五千后勤人员"))
+        XCTAssertTrue(cleaned.contains("获得了银行账户"))
+    }
+}
+
+/// 老库摘要修复工具（环境变量驱动，默认跳过）：
+/// 旧版本因标题黏行/空 body 生成大量「（正文较短）」占位摘要。此处直接读取
+/// 分库 documents/ 下的 Markdown 原文，用最新 coreSentences 方案重算章节/全书
+/// 摘要并回写目录。不调用模型，不动向量/二值表。库本身是副本，不做备份。
+final class LegacySummaryRepairTests: XCTestCase {
+    func testRepairLegacySummariesFromMarkdown() async throws {
+        let raw = ProcessInfo.processInfo.environment["RAG_SUMMARY_REPAIR_DBS"] ?? ""
+        let paths = raw.split(separator: ",").map(String.init)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !paths.isEmpty else {
+            throw XCTSkip("未设置 RAG_SUMMARY_REPAIR_DBS，跳过老库摘要修复")
+        }
+        let limit = Int(ProcessInfo.processInfo.environment["RAG_SUMMARY_REPAIR_LIMIT"] ?? "0") ?? 0
+
+        for path in paths {
+            let url = URL(fileURLWithPath: path)
+            let documentsDir = url.deletingLastPathComponent()
+                .appendingPathComponent("documents")
+            let store = try VectorStore.openForMetadata(dbPath: path)
+            defer { store.close() }
+            let engine = BookSummaryEngine(store: store, summaryMode: .coreSentences)
+
+            let docRows = try store.db.query("""
+                SELECT doc_id, doc_name, digest, chapters, md_path, content_hash,
+                       outline_source, outline_quality
+                FROM documents ORDER BY doc_name LIMIT ?
+                """, [.int(Int64(limit > 0 ? limit : Int.max))])
+
+            var repaired = 0
+            var skipped = 0
+            for row in docRows {
+                guard let docID = row["doc_id"]?.stringValue,
+                      let docName = row["doc_name"]?.stringValue,
+                      let mdPath = row["md_path"]?.stringValue, !mdPath.isEmpty else {
+                    skipped += 1
+                    continue
+                }
+                // 库里 md_path 指向旧机器绝对路径；按文件名直接取本工作目录
+                // 下同名 Markdown 原文（已核对每个分库数量一一对应）。
+                let localMD = documentsDir.appendingPathComponent(
+                    (mdPath as NSString).lastPathComponent)
+                guard FileManager.default.fileExists(atPath: localMD.path),
+                      let markdown = try? String(contentsOf: localMD, encoding: .utf8),
+                      !markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    skipped += 1
+                    continue
+                }
+
+                // 只清摘要相关表，绝不动 chunks / 向量 / bin 表。
+                try store.db.transaction {
+                    for table in ["chapter_summaries", "book_summaries", "summary_job_state"] {
+                        try store.db.execute("DELETE FROM \(table) WHERE doc_id = ?",
+                                             [.text(docID)])
+                    }
+                    // 分段表只在模型摘要模式使用，老库可能不存在。
+                    try? store.db.execute(
+                        "DELETE FROM chapter_summary_segments WHERE doc_id = ?", [.text(docID)])
+                    try? store.db.execute(
+                        "DELETE FROM book_summary_segments WHERE doc_id = ?", [.text(docID)])
+                }
+                let record = DocumentRecord(
+                    docID: docID, docName: docName,
+                    digest: row["digest"]?.stringValue ?? "",
+                    chapters: row["chapters"]?.stringValue ?? "",
+                    mdPath: localMD.path,
+                    contentHash: row["content_hash"]?.stringValue ?? "",
+                    outlineSource: row["outline_source"]?.stringValue ?? "",
+                    outlineQuality: row["outline_quality"]?.doubleValue ?? 0)
+                let now = Date()
+                let chapters = try await engine.processNextChapter(
+                    document: record, markdown: markdown, llm: nil, now: now,
+                    isCancelled: { false }, maxChapters: Int.max)
+                guard chapters.totalSections > 0 else {
+                    skipped += 1
+                    continue
+                }
+                // 必须传第一次 resolve 所用的原始目录：若传回写后的记录，
+                // processBookSummary 二次 resolve 会得到不同的 section hash，
+                // 误判「章节摘要与当前目录不一致」并回退到逐章处理。
+                _ = try await engine.processBookSummary(
+                    document: record, markdown: markdown, llm: nil, now: now,
+                    isCancelled: { false })
+                repaired += 1
+                if repaired % 100 == 0 {
+                    print("[summary-repair] \(url.lastPathComponent): \(repaired) 本完成")
+                }
+            }
+            let placeholders = (try? store.db.scalar(
+                "SELECT COUNT(*) FROM chapter_summaries WHERE summary LIKE '%（正文较短）%'"
+            ).intValue) ?? -1
+            print("[summary-repair] \(path) 完成：重算 \(repaired) 本，跳过 \(skipped) 本，"
+                  + "剩余占位章摘 \(placeholders)")
+        }
     }
 }

@@ -146,6 +146,8 @@ public final class BookSummaryEngine: @unchecked Sendable {
     }
 
     public static func normalizeBookSummary(_ raw: String) -> String {
+        // coreSentences 模式下全书摘要不经过 normalizeSummary（见 processBookSummary），
+        // 这里不额外加工；输出侧的脚注残片在 sanitizeSummaryInput 的输入端已过滤。
         normalizeSummary(raw, maxLength: 500, preferredCut: 250)
     }
 
@@ -236,6 +238,49 @@ public final class BookSummaryEngine: @unchecked Sendable {
             text = text.trimmingCharacters(in: .whitespaces)
         }
         return text
+    }
+
+    /// 摘要输入清洗：剔除版权页/ISBN 块、脚注/文献条目与 URL 噪声。
+    /// 摘要器读到的章节正文与章摘可能混进这些低信息内容（实测《伊朗四千年》
+    /// 全书摘要开头是整段版权页、《地址的故事》混进推荐序脚注），在进
+    /// 核心句提取 / 全书 map 之前按句过滤，比在输出侧补救更彻底。
+    static func sanitizeSummaryInput(_ raw: String) -> String {
+        let cleaned = raw.replacingOccurrences(of: "\r\n", with: "\n")
+        // 必须保留 \n\n 段落结构：splitSegments 依赖它切分片（测试断言固定分片数）。
+        // 逐段检查：整段都是版权页/脚注/文献噪声才剔除，正常段落原样保留。
+        let paragraphs = cleaned.components(separatedBy: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
+        let kept = paragraphs.filter { s in
+            guard !s.isEmpty else { return true } // 空行保留，维持段落分隔
+            let lower = s.lowercased()
+            // 版权页 / CIP / 出版信息整行（含 ISBN、版权所有、出版社、定价等）。
+            if lower.contains("isbn") || s.contains("版权所有") || s.contains("版权信息")
+                || s.contains("出版发行") || s.contains("出版社") || s.contains("责任编辑")
+                || s.contains("印次") || s.contains("定价") || s.contains("图书在版编目") {
+                return false
+            }
+            // 脚注编号开头（［n］/[n]/【n】）的文献条目行。
+            if s.range(of: #"^[\[【［]\s*\d+\s*[\]】］]"#, options: .regularExpression) != nil {
+                return false
+            }
+            if CoreOpinionExtractor.isCitationFragment(s) { return false }
+            return true
+        }
+        var text = kept.joined(separator: "\n")
+        // 正文里 inline 的脚注编号（「40%［1］涉及」）与孤立的右书名号残片
+        // （「】纽约、…」）是 OCR/推荐序混入的噪声，剥掉但不改正文语义。
+        for pattern in [#"\[\d+\]"#, #"［\d+］"#] {
+            text = replaceRegex(pattern, in: text, with: "")
+        }
+        if text.hasPrefix("】") { text.removeFirst() }
+        return text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func replaceRegex(_ pattern: String, in text: String,
+                                     with template: String) -> String {
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return text }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        return regex.stringByReplacingMatches(in: text, options: [], range: range,
+                                              withTemplate: template)
     }
 
     // MARK: - 章节结构
@@ -398,7 +443,8 @@ public final class BookSummaryEngine: @unchecked Sendable {
                                   llm: LLMService?,
                                   now: Date,
                                   cancellation: SummaryCancellation) async throws -> String {
-        let body = section.body.trimmingCharacters(in: .whitespacesAndNewlines)
+        let body = Self.sanitizeSummaryInput(
+            section.body.trimmingCharacters(in: .whitespacesAndNewlines))
         if body.count < 40 {
             return Self.fallbackSummary(for: section)
         }
@@ -576,7 +622,7 @@ public final class BookSummaryEngine: @unchecked Sendable {
         if summaryMode == .coreSentences {
             try cancellation.check()
             let joined = chapters
-                .map { "【\($0.heading)】\($0.summary)" }
+                .map { "【\($0.heading)】\(Self.sanitizeSummaryInput($0.summary))" }
                 .joined(separator: "\n")
             // 千章大部头的章节摘要拼接可达上千句：同样走分窗提取，
             // 避免整段 TextRank 的 O(n²)；分窗后最终摘要更均匀地覆盖
@@ -586,9 +632,21 @@ public final class BookSummaryEngine: @unchecked Sendable {
                 .joined(separator: "\n")
             if summary.isEmpty {
                 summary = chapters.prefix(5)
-                    .map { "\($0.heading)：\($0.summary)" }
+                    .map { "\($0.heading)：\(Self.sanitizeSummaryInput($0.summary))" }
                     .joined(separator: "\n")
             }
+            // 核心句提取偶尔从「【标题】正文」里切出孤立的 】 开头残片，
+            // 去掉行首的孤立右括号/书名号（正文里的正常配对不受影响）。
+            summary = summary.components(separatedBy: "\n").map { line in
+                var l = line
+                while let first = l.first, "】］)》".contains(first) {
+                    // 仅当行内没有对应左符号时才剥，避免破坏「（…）」完整引用。
+                    let opens = "【［（《"
+                    if let firstChar = l.first, opens.contains(firstChar) { break }
+                    l.removeFirst()
+                }
+                return l
+            }.joined(separator: "\n")
             guard !summary.isEmpty else {
                 throw AgentError.llm("核心句提取未返回有效的全书摘要")
             }
@@ -611,7 +669,7 @@ public final class BookSummaryEngine: @unchecked Sendable {
         guard let llm else {
             throw AgentError.llm("辅助模型不可用，无法生成全书摘要")
         }
-        let lines = chapters.map { "- [\($0.heading)] \($0.summary)" }
+        let lines = chapters.map { "- [\($0.heading)] \(Self.sanitizeSummaryInput($0.summary))" }
         let budget = Self.segmentBudget(contextWindow: llm.contextWindow)
         let groups = Self.splitSegments(lines.joined(separator: "\n\n"),
                                         tokenBudget: budget)

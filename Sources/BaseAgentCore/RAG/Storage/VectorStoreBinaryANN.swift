@@ -361,16 +361,22 @@ extension VectorStore {
         guard binaryStorageEnabled, binaryDimension > 0 else {
             throw AgentError.storage("bin 表不可用，无法构建二值 ANN")
         }
-        guard binaryRows == count, binaryRows > 0 else {
+        func locked<T>(_ body: () throws -> T) rethrows -> T {
+            lock.lock(); defer { lock.unlock() }
+            return try body()
+        }
+        // 老库可能出现「bin 行齐全但 binary_rows 低报」：守卫前按影子表
+        // 校正计数，只写 meta，不触碰向量/签名数据，也不触发 embedding。
+        let chunkRows = count
+        try locked {
+            try reconcileBinaryCounterWithShadowLocked()
+        }
+        guard binaryRows == chunkRows, binaryRows > 0 else {
             throw AgentError.storage("二值签名覆盖不完整，请重新同步后再构建二值 ANN")
         }
         let clusterCount = min(max(2, clusters), 4096)
         let rowsPerCluster = min(max(1, clusterSize), 8192)
         let blockRows = clusterCount * rowsPerCluster
-        func locked<T>(_ body: () throws -> T) rethrows -> T {
-            lock.lock(); defer { lock.unlock() }
-            return try body()
-        }
         var meta = BANNStoredMeta()
         var stopRowID: Int64 = 0
         try locked {

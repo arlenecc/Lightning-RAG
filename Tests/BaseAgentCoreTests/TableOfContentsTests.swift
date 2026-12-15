@@ -38,6 +38,16 @@ final class TableOfContentsTests: XCTestCase {
         XCTAssertEqual(TableOfContents.outlineText(result.entries).split(separator: "\n").count, 4)
     }
 
+    /// 层级判定：「第X节」是 L2，章/卷/部/篇仍是 L1；「节奏」这类含「节」字
+    /// 的普通词不得因 contains("节") 被误判成节标题。
+    func testChineseStructuralLevelUsesMarkerNotContains() {
+        XCTAssertEqual(TableOfContents.level(for: "第三章 方法", indent: 0), 1)
+        XCTAssertEqual(TableOfContents.level(for: "第一卷 兴起", indent: 0), 1)
+        XCTAssertEqual(TableOfContents.level(for: "第二节 目标", indent: 0), 2)
+        XCTAssertEqual(TableOfContents.level(for: "第三章 节奏与韵律", indent: 0), 1,
+                       "含「节」字但不是「第X节」标记，应判章 L1")
+    }
+
     func testHardWrapJoinKeepsTOCLinesSeparate() {
         let text = """
         第一章 引言 .......... 1

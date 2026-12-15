@@ -173,6 +173,10 @@ extension VectorStore {
            let storedRows {
             binaryRows = max(0, storedRows)
             binaryStorageEnabled = true
+            // 老版本可能因删除/中断/位宽重建留下漂移的计数器：真实 bin 行
+            // 仍在，但 binary_rows 少记，ANN 守卫会误报覆盖不完整。按影子表
+            // 校正计数，绝不触碰向量/签名数据，也不触发 embedding。
+            try reconcileBinaryCounterWithShadowLocked()
             return
         }
 
@@ -190,6 +194,31 @@ extension VectorStore {
             try writeBinaryMetaLocked()
         }
         binaryStorageEnabled = true
+    }
+
+    /// 用 vec0 影子表校正 `binary_rows` 计数（调用方持有锁，或处于 init 单线程阶段）。
+    ///
+    /// 只在计数器与切片总数不一致时才做 rowid JOIN 审计，避免每次启动都扫全库；
+    /// 影子表不存在时（旧版扩展/非 vec0 存储）保持原计数器不动。校正只写 meta，
+    /// 不读向量、不改 bin 行，因此不会触发任何 embedding 或重算。
+    func reconcileBinaryCounterWithShadowLocked() throws {
+        guard binaryStorageEnabled else { return }
+        let shadow = "\(Self.binaryVectorTable)_rowids"
+        let shadowExists = !((try? db.query(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+            [.text(shadow)])) ?? []).isEmpty
+        guard shadowExists else { return }
+        let chunkTotal = Self.readStoredCount(db, key: Self.chunkCountKey) ?? 0
+        guard binaryRows != chunkTotal else { return }
+        let actual = Int(try db.scalar("""
+            SELECT COUNT(*) FROM \(Self.chunksTable) c
+            JOIN \(shadow) b ON b.rowid = c.rowid
+            """).intValue ?? 0)
+        guard actual != binaryRows else { return }
+        AgentLog.warning("VectorStore: 二值覆盖计数器 \(binaryRows) 与真实 bin 行 \(actual) 不一致，"
+            + "按真实行校正（不重算向量）")
+        binaryRows = actual
+        try persistBinaryCounterLocked()
     }
 
     // MARK: - Meta

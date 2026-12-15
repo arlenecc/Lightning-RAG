@@ -2783,25 +2783,54 @@ public final class RAGEngine {
                 let gate = Self.backfillEmbeddingGate
                 guard await gate.acquire() else { return 0 }
                 defer { gate.release() }
+                let requiresSignatures = store.binaryStorageEnabled
+                let expectedBinaryDimension = store.binaryDimension
+                let expectedBinarySource = store.binarySource
                 let vectors: [[Float]]
-                var signatures: [Data]? = nil
-                // 二值粗筛默认开启：回填也要生成签名，否则新切片永远缺 bin 行、
-                // binaryRows==chunkRows 守卫失败、二值粗筛被静默跳过。
-                // 调度器的签名接口返回可选（底层不支持时为 nil），需分别处理。
-                if store.binaryStorageEnabled,
-                   let output = try await embedding.embedDocumentsWithSignatures(texts) {
+                let signatures: [Data]?
+                // 硬约束：二值存储开启时，一次前向必须同时产出向量与签名。
+                // 绝不再降级成 embedDocuments 写 dense-only——那是「回填完成后
+                // 仍缺二值向量」的根源。签名接口不可用/数量不符时整批失败、
+                // pending 原样保留，等 provider 恢复后用同一批文本重算。
+                if requiresSignatures {
+                    guard let output = try await embedding.embedDocumentsWithSignatures(texts) else {
+                        throw AgentError.storage(
+                            "二值存储已开启，但当前 embedding 不提供签名接口；"
+                            + "本批保持 pending，禁止写入无签名的 dense 向量")
+                    }
                     vectors = output.vectors
                     signatures = output.signatures
                 } else {
                     vectors = try await embedding.embedDocuments(texts)
+                    signatures = nil
                 }
-                guard vectors.count == pending.count,
-                      signatures == nil || signatures?.count == pending.count else {
+                guard vectors.count == pending.count else {
                     throw AgentError.storage("回填 embedding 数量与待处理切片不一致")
+                }
+                if requiresSignatures {
+                    guard let signatures, signatures.count == pending.count else {
+                        throw AgentError.storage(
+                            "回填二值签名数量与待处理切片不一致："
+                            + "\(signatures?.count ?? 0) != \(pending.count)")
+                    }
                 }
                 // embedding 前向可能耗时数秒；期间同步结束的 closeIfPending 会关闭 store。
                 // 必须重新取一次连接，否则下面的 fill 全部报「数据库已关闭」。
-                guard let writeStore = try? self.ensureStore() else { return 0 }
+                guard let writeStore = try? self.ensureStore() else {
+                    if requiresSignatures {
+                        throw AgentError.storage("二值回填期间向量库不可用，本批保持 pending")
+                    }
+                    return 0
+                }
+                if requiresSignatures {
+                    guard writeStore.binaryStorageEnabled,
+                          writeStore.binaryDimension == expectedBinaryDimension,
+                          writeStore.binarySource == expectedBinarySource else {
+                        throw AgentError.storage(
+                            "回填期间二值存储能力变化（位宽/来源/可用性不一致）；"
+                            + "本批保持 pending，下次用当前配置重算")
+                    }
+                }
                 var done = 0
                 for (i, item) in pending.enumerated() {
                     if cancel() { break }
@@ -4631,6 +4660,14 @@ public final class RAGEngine {
         } catch {
             logFn("RAG: ANN 索引构建失败：\(error.localizedDescription)")
             AgentLog.warning("RAG: ANN 索引构建失败: \(error.localizedDescription)")
+            // 二值覆盖不完整是「签名缺口」而非索引算法失败：只把真实缺签名的
+            // 行重新入队，已完整切片的向量绝不重算。正常路径上空闲补扫已经
+            // 会审计签字覆盖；这里作为 ANN 显式构建失败时的兜底自愈。
+            if error.localizedDescription.contains("二值签名覆盖不完整") {
+                let enqueued = requestVectorBackfill()
+                logFn("RAG: 已按真实二值行审计并补入 \(enqueued) 条缺签名切片"
+                    + "（不重算已完整切片）")
+            }
             return nil
         }
     }

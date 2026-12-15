@@ -152,10 +152,12 @@ public enum TableOfContents {
     /// 目录条目层级：编号体系优先，其次按缩进。
     public static func level(for title: String, indent: Int) -> Int {
         let lowered = title.lowercased()
+        // 中文「第X章/卷/部/篇」判 L1、「第X节」判 L2（项目既有约定：章为顶层）。
+        // 用「第X」后的标记字判断，而非 contains("节")——后者会把「节奏」等
+        // 普通词误判成节标题。
+        if chineseStructuralMarker(title) == "节" { return 2 }
         if title.range(of: #"^第[一二三四五六七八九十百千零〇0-9]+[章节篇部卷]"#,
-                       options: .regularExpression) != nil {
-            return title.contains("节") ? 2 : 1
-        }
+                       options: .regularExpression) != nil { return 1 }
         if lowered.hasPrefix("chapter") || lowered.hasPrefix("part") { return 1 }
         if lowered.hasPrefix("section") { return 2 }
         if title.range(of: #"^[一二三四五六七八九十]+[、.．]"#,
@@ -167,6 +169,17 @@ public enum TableOfContents {
         }
         if title.range(of: #"^\d+[、.．]"#, options: .regularExpression) != nil { return 2 }
         return max(1, min(4, indent / 2 + 1))
+    }
+
+    /// 中文结构性标题的层级标记字（卷/部/篇/章/节），无则 nil。
+    /// 只认「第X」开头且紧跟标记字的形态，避免把含「节」的正文句当标题。
+    private static func chineseStructuralMarker(_ title: String) -> String? {
+        guard let match = title.range(
+            of: #"^第[一二三四五六七八九十百千零〇0-9]+([章节篇部卷])"#,
+            options: .regularExpression) else { return nil }
+        // marker 是该正则第 1 捕获组；用字符扫描取「第…」后的第一个结构字。
+        let prefix = String(title[..<match.upperBound])
+        return prefix.last.map { String($0) }
     }
 
     /// 从**已清洗并缓存**的 Markdown 里还原印刷目录。

@@ -290,6 +290,33 @@ public enum OutlineResolver {
 
     /// 目录页条目按顺序锚定到 Markdown；找不到正文标题时按前后锚点插值，
     /// 保证每个节点都有合法区间（章节切分需要 start < end）。
+    /// 目录条目锚不上正文时，在相邻锚点之间按目录顺序找一个尚未占用的
+    /// 标题行（`#` 开头或 DocumentOutline 识别的标题）回填。这样边界落在
+    /// 真实行首、body 取到该章正文，而不是插值出的行中间/文末 1 字符残片。
+    /// 只回填确实存在的标题行；找不到仍返回 nil 交给行首插值兜底。
+    private static func backfillTOCLineAnchors(_ anchors: [Int?],
+                                               lines: [LineEntry],
+                                               entries: [TOCEntry]) -> [Int?] {
+        var result = anchors
+        var used = Set(anchors.compactMap { $0 })
+        for index in entries.indices where result[index] == nil {
+            let previous = (0..<index).reversed().compactMap { result[$0] }.first
+            let next = ((index + 1)..<entries.count).compactMap { result[$0] }.first
+            let lower = (previous ?? -1) + 1
+            let upper = min(lines.count, next ?? lines.count)
+            guard upper > lower else { continue }
+            for lineIndex in lower..<upper where !used.contains(lineIndex) {
+                let line = lines[lineIndex]
+                let isHeading = line.text.hasPrefix("#") || line.headingTitle != nil
+                guard isHeading else { continue }
+                result[index] = lineIndex
+                used.insert(lineIndex)
+                break
+            }
+        }
+        return result
+    }
+
     private static func makeTOCCandidate(_ entries: [TOCEntry],
                                          markdown: String) -> Candidate {
         guard entries.count >= 3 else {
@@ -315,21 +342,37 @@ public enum OutlineResolver {
             anchors.append(found)
         }
 
+        // 锚不上正文的目录条目：先在相邻锚点之间按目录顺序回填真实标题行，
+        // 再把剩余插值点对齐到行首。旧实现直接用字符插值（且末条目钳到
+        // textLength-1），边界落在行中间甚至只剩 1 字符，导致 body 串页或
+        // 判空 → 摘要「（正文较短）」（实测《伊朗四千年》18% 章命中招）。
+        let resolvedLines = backfillTOCLineAnchors(anchors, lines: lines, entries: entries)
         var locations: [Int] = []
+        var lastLocation = -1
         for index in entries.indices {
-            if let anchor = anchors[index] {
-                locations.append(lines[anchor].location)
-                continue
+            let base: Int
+            if let lineIndex = resolvedLines[index] {
+                base = lines[lineIndex].location
+            } else {
+                let previous = (0..<index).reversed().compactMap { resolvedLines[$0] }.first
+                    .map { lines[$0].location } ?? 0
+                let next = ((index + 1)..<entries.count).compactMap { resolvedLines[$0] }.first
+                    .map { lines[$0].location } ?? textLength
+                let step = max(1, (next - previous) / max(1, entries.count - index))
+                let interpolated = min(max(0, textLength - 1), previous + step)
+                base = lines.first(where: { $0.location >= interpolated })?.location ?? previous
             }
-            let previous = (0..<index).reversed().compactMap { anchors[$0] }.first
-                .map { lines[$0].location } ?? 0
-            let next = ((index + 1)..<entries.count).compactMap { anchors[$0] }.first
-                .map { lines[$0].location } ?? textLength
-            let step = max(1, (next - previous) / max(1, entries.count - index))
-            locations.append(min(max(0, textLength - 1), previous + step))
-        }
-        for index in 1..<locations.count where locations[index] <= locations[index - 1] {
-            locations[index] = min(max(0, textLength - 1), locations[index - 1] + 1)
+            // 严格递增：冲突时跳到下一个真实行首，绝不退回 +1 的字符偏移。
+            let location: Int
+            if base > lastLocation {
+                location = base
+            } else if let nextLine = lines.first(where: { $0.location > lastLocation }) {
+                location = nextLine.location
+            } else {
+                location = lastLocation // 已到文末，末节点由下面 end=textLength 收口
+            }
+            locations.append(location)
+            lastLocation = location
         }
 
         // 目录条目数可能远多于可用正文（例如 OCR/VLM 不可用时只剩数百字，
@@ -628,6 +671,11 @@ public enum OutlineResolver {
 
     private static func makeSections(_ nodes: [OutlineNode],
                                      markdown: String) -> [BookSection] {
+        // 目录里「序言 / 第一卷 / 第一章」常指同一处黏行标题，锚定后挤在
+        // 几十字符内、body 空 → 摘要「（正文较短）」。这类别名节点的 end
+        // 延伸到后方第一个有实质正文的节点起点，共享该章正文；节点数与顺序
+        // 不变（检查点/摘要计数依赖它）。
+        let effectiveEnds = expandAliasRanges(nodes, markdown: markdown)
         var stack: [(level: Int, title: String)] = []
         return nodes.enumerated().map { index, node in
             while let last = stack.last, last.level >= node.level {
@@ -635,13 +683,53 @@ public enum OutlineResolver {
             }
             stack.append((node.level, node.title))
             let heading = stack.map(\.title).joined(separator: " > ")
-            let body = bodyAfterHeading(node, markdown: markdown)
+            let expanded = OutlineNode(level: node.level, title: node.title,
+                                       start: node.start, end: effectiveEnds[index],
+                                       page: node.page)
+            let body = bodyAfterHeading(expanded, markdown: markdown)
             return BookSection(
                 index: index, level: node.level, title: node.title,
                 heading: heading, body: body,
-                start: node.start, end: node.end,
+                start: node.start, end: effectiveEnds[index],
                 contentHash: contentHash(heading: heading, body: body))
         }
+    }
+
+    /// 把「区间极短且自身取不到正文」的别名节点，延伸到后方第一个有实质
+    /// 正文的节点起点。只向前延伸、不缩短正常节点。
+    private static func expandAliasRanges(_ nodes: [OutlineNode],
+                                          markdown: String) -> [Int] {
+        let ns = markdown as NSString
+        var ends = nodes.map { $0.end }
+        guard nodes.count >= 2 else { return ends }
+        // 反复迭代到稳定：别名链（序言→第一卷→第一章）里前一个的扩展
+        // 依赖后一个先被扩展，单遍会留下链首仍是空 body。
+        for _ in 0..<nodes.count {
+            var changed = false
+            let bodies = nodes.enumerated().map { index, node -> String in
+                bodyAfterHeading(
+                    OutlineNode(level: node.level, title: node.title,
+                                start: node.start, end: ends[index], page: node.page),
+                    markdown: markdown)
+            }
+            for index in nodes.indices where bodies[index].count < 40 {
+                let node = nodes[index]
+                var target = ends[index]
+                for next in (index + 1)..<nodes.count where bodies[next].count >= 80 {
+                    let start = nodes[next].start
+                    if start > ends[index] {
+                        target = start
+                        break
+                    }
+                }
+                if target > ends[index] {
+                    ends[index] = target
+                    changed = true
+                }
+            }
+            if !changed { break }
+        }
+        return ends
     }
 
     private static func bodyAfterHeading(_ node: OutlineNode, markdown: String) -> String {
@@ -649,9 +737,31 @@ public enum OutlineResolver {
         let length = max(0, min(node.end, ns.length) - node.start)
         guard length > 0 else { return "" }
         let chunk = ns.substring(with: NSRange(location: node.start, length: length))
-        guard let newline = chunk.firstIndex(of: "\n") else { return "" }
-        return String(chunk[chunk.index(after: newline)...])
+        // 真实锚定节点首行是标题，丢掉它；插值节点（start 落在行中间）没换行时
+        // 不能判空——整段就是正文，保留它，避免摘要退化成「（正文较短）」。
+        guard let newline = chunk.firstIndex(of: "\n") else {
+            return chunk.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let firstLine = String(chunk[..<newline])
+        // 融合标题：OCR 常把标题与首段正文黏成一行（「本地已知最早的文明对于…」），
+        // 首行就是正文而非独立标题，丢掉它等于丢整章。仅当首行确实像独立标题
+        // （# 开头、或以节点标题起头且剩余很短）时才丢弃。
+        let trimmedFirst = firstLine.trimmingCharacters(in: .whitespacesAndNewlines)
+        let titleKey = anchorKey(node.title)
+        let firstKey = anchorKey(trimmedFirst)
+        let looksLikeStandaloneHeading = trimmedFirst.hasPrefix("#")
+            || (!titleKey.isEmpty && firstKey == titleKey)
+            || (!titleKey.isEmpty && firstKey.hasPrefix(titleKey)
+                && firstKey.count <= titleKey.count + 4)
+        // 极小区间（别名节点，整段就是一行标题）丢首行会变空：保留整行，
+        // 让摘要用标题本身生成「标题：标题」而非无信息的「（正文较短）」。
+        let afterHeading = String(chunk[chunk.index(after: newline)...])
             .trimmingCharacters(in: .whitespacesAndNewlines)
+        if looksLikeStandaloneHeading, afterHeading.isEmpty, chunk.count <= 80 {
+            return chunk.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let body = looksLikeStandaloneHeading ? afterHeading : chunk
+        return body.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private static func contentHash(heading: String, body: String) -> String {

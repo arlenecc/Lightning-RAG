@@ -1,4 +1,5 @@
 import XCTest
+import Foundation
 @testable import BaseAgentCore
 
 private func fakeVector(_ text: String) -> [Float] {
@@ -29,8 +30,21 @@ final class RAGEngineBinaryTests: XCTestCase {
         let identifier = "binary-engine-fake"
         let dimension = 8
 
+        private let lock = NSLock()
+        private(set) var plainDocumentCalls = 0
+        private(set) var signingDocumentCalls = 0
+
         func embedDocuments(_ texts: [String]) async throws -> [[Float]] {
-            texts.map(fakeVector)
+            lock.lock(); plainDocumentCalls += 1; lock.unlock()
+            return texts.map(fakeVector)
+        }
+
+        func embedDocumentsWithSignatures(_ texts: [String]) async throws -> BinaryEmbeddingOutput {
+            lock.lock(); signingDocumentCalls += 1; lock.unlock()
+            let vectors = texts.map(fakeVector)
+            return BinaryEmbeddingOutput(
+                vectors: vectors,
+                signatures: vectors.map { VectorEncoder.encodeSignature($0, bitDimension: 8) })
         }
 
         func embedQuery(_ text: String) async throws -> [Float] {
@@ -99,10 +113,15 @@ final class RAGEngineBinaryTests: XCTestCase {
 
     func testIngestWritesBinarySignaturesAndStatusReady() async throws {
         try writeDocs(2)
-        let engine = makeEngine(makeConfig(), embedding: SigningEmbedding())
+        let embedding = SigningEmbedding()
+        let engine = makeEngine(makeConfig(), embedding: embedding)
         let stats = await engine.ingest()
         XCTAssertGreaterThan(stats.chunks, 0)
         await waitForBackfill(engine)
+
+        XCTAssertEqual(embedding.plainDocumentCalls, 0,
+                       "二值回填必须走签名接口，禁止退化为 dense-only 前向")
+        XCTAssertGreaterThan(embedding.signingDocumentCalls, 0)
 
         let status = engine.status(sourceLimit: 0, maxAge: 0)
         XCTAssertEqual(status["binary_coarse"]?.stringValue, "ready")

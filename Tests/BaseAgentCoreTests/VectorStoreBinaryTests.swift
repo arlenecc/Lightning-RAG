@@ -381,4 +381,40 @@ final class VectorStoreBinaryTests: XCTestCase {
                 "SELECT COUNT(*) FROM \(VectorStore.binaryVectorTable)").intValue, 0)
         store.close()
     }
+
+    /// 老库计数器漂移：真实 bin 行齐全但 meta.binary_rows 低报时，重开库
+    /// 应按影子表校正计数；不重算向量、不重新入队，ANN 守卫应直接通过。
+    func testDriftedBinaryCounterIsRepairedWithoutReembedding() throws {
+        let path = dbPath("counter-drift")
+        let makeStore = {
+            try VectorStore(dbPath: path, dimension: self.dimension,
+                            elementType: .int8, binaryDimension: self.binaryDimension,
+                            binarySource: "sig", indexFingerprint: "fp")
+        }
+        do {
+            let store = try makeStore()
+            _ = try store.add(chunks: chunks(3),
+                              vectors: [oneHot(0), oneHot(1), oneHot(2)],
+                              binarySignatures: [signature(0), signature(1), signature(2)])
+            XCTAssertEqual(store.binaryIndexStatus().rows, 3)
+            // 模拟老版本写错计数器：真实 bin 行仍是 3 条。
+            try store.db.execute("UPDATE meta SET value = '1' WHERE key = ?",
+                                 [.text(VectorStore.binaryRowsKey)])
+            store.close()
+        }
+
+        let reopened = try makeStore()
+        defer { reopened.close() }
+        let status = reopened.binaryIndexStatus()
+        XCTAssertEqual(status.rows, 3, "应按真实 bin 行校正计数器")
+        XCTAssertEqual(status.chunkRows, 3)
+        XCTAssertTrue(status.isComplete)
+        XCTAssertEqual(try reopened.db.scalar(
+            "SELECT value FROM meta WHERE key = ?",
+            [.text(VectorStore.binaryRowsKey)]).stringValue, "3")
+        XCTAssertEqual(reopened.enqueueMissingVectors(), 0, "不得重入队或重算任何切片")
+        XCTAssertEqual(reopened.pendingVectorCount(), 0)
+        XCTAssertNoThrow(try reopened.buildBinaryANNIndex(clusters: 2, clusterSize: 2,
+                                                          iterations: 1))
+    }
 }

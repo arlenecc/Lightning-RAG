@@ -165,4 +165,101 @@ final class VectorBackfillTests: XCTestCase {
         XCTAssertEqual(store.pendingVectorCount(), 1, "删除来源应同步清掉其 pending 行")
         XCTAssertEqual(store.nextPendingTexts(limit: 5).first?.text, "two")
     }
+
+    /// 硬约束：二值存储开启时缺签名必须整条失败，pending 保留且 dense 行不落库。
+    /// 绝不允许「先写向量、以后再补签名」造成回填完成却缺二值向量。
+    func testFillRejectsMissingSignatureWhenBinaryEnabled() throws {
+        let path = directory.appendingPathComponent("strict-sign.sqlite").path
+        let store = try VectorStore(dbPath: path, dimension: 4,
+                                    enableSQLiteVec: true, elementType: .int8,
+                                    binaryDimension: 8, binarySource: "strict-sign",
+                                    indexFingerprint: "fp-strict")
+        defer { store.close() }
+        try store.addTextsOnly(chunks: [
+            Chunk(text: "strict signature", source: "strict.md", chunkIndex: 0),
+        ])
+        let pending = store.nextPendingTexts(limit: 5)
+        XCTAssertEqual(pending.count, 1)
+
+        XCTAssertThrowsError(
+            try store.fillPendingVector(rowid: pending[0].rowid, vector: [1, 0, 0, 0])
+        ) { error in
+            XCTAssertTrue(error.localizedDescription.contains("签名缺失"),
+                          error.localizedDescription)
+        }
+        XCTAssertEqual(store.pendingVectorCount(), 1, "签名缺失时 pending 必须保留")
+        XCTAssertEqual(try store.countVectorRows(), 0, "不得先写入无签名的 dense 行")
+        XCTAssertEqual(store.binaryIndexStatus().rows, 0)
+
+        try store.fillPendingVector(rowid: pending[0].rowid, vector: [1, 0, 0, 0],
+                                    binarySignature: Data([0b1010_1010]))
+        XCTAssertEqual(store.pendingVectorCount(), 0)
+        XCTAssertEqual(store.binaryIndexStatus().rows, 1)
+    }
+
+    func testFillRejectsWrongSignatureWidthAndKeepsPending() throws {
+        let path = directory.appendingPathComponent("strict-width.sqlite").path
+        let store = try VectorStore(dbPath: path, dimension: 4,
+                                    enableSQLiteVec: true, elementType: .int8,
+                                    binaryDimension: 8, binarySource: "strict-width",
+                                    indexFingerprint: "fp-width")
+        defer { store.close() }
+        try store.addTextsOnly(chunks: [
+            Chunk(text: "width mismatch", source: "width.md", chunkIndex: 0),
+        ])
+        let pending = store.nextPendingTexts(limit: 5)
+        XCTAssertEqual(pending.count, 1)
+
+        XCTAssertThrowsError(
+            try store.fillPendingVector(rowid: pending[0].rowid, vector: [1, 0, 0, 0],
+                                        binarySignature: Data([0x0F, 0xF0]))
+        ) { error in
+            XCTAssertTrue(error is BinarySignatureWidthMismatchError,
+                          "\(type(of: error)): \(error.localizedDescription)")
+        }
+        XCTAssertEqual(store.pendingVectorCount(), 1)
+        XCTAssertEqual(try store.countVectorRows(), 0)
+    }
+
+    /// 计数器虚高但影子表真实缺行时，只补入缺签名的那一条；
+    /// 已完整的切片绝不重算（上百万分片时不能付出第二轮 embedding）。
+    func testEnqueueAuditsRealBinaryRowsWhenCounterInflated() throws {
+        let path = directory.appendingPathComponent("bin-audit.sqlite").path
+        let makeStore = {
+            try VectorStore(dbPath: path, dimension: 4,
+                            enableSQLiteVec: true, elementType: .int8,
+                            binaryDimension: 8, binarySource: "bin-audit",
+                            indexFingerprint: "fp-audit")
+        }
+        do {
+            let store = try makeStore()
+            let chunks = (0..<3).map {
+                Chunk(text: "audit doc \($0)", source: "audit.md", chunkIndex: $0)
+            }
+            let vectors = (0..<3).map { _ in [Float](repeating: 0.5, count: 4) }
+            let signatures = (0..<3).map { _ in Data([0b1010_1010]) }
+            try store.add(chunks: chunks, vectors: vectors, binarySignatures: signatures)
+            XCTAssertEqual(store.binaryIndexStatus().rows, 3)
+            let missingRowID = try XCTUnwrap(store.db.scalar(
+                "SELECT rowid FROM \(VectorStore.binaryVectorTable) LIMIT 1"
+            ).intValue)
+            try store.db.execute(
+                "DELETE FROM \(VectorStore.binaryVectorTable) WHERE rowid = ?",
+                [.int(missingRowID)])
+            store.close()
+        }
+
+        let reopened = try makeStore()
+        defer { reopened.close() }
+        // meta 仍记 3 行（虚高），但影子表只剩 2 行，必须以真实行为准。
+        XCTAssertEqual(reopened.binaryIndexStatus().rows, 3)
+        XCTAssertEqual(reopened.enqueueMissingVectors(limit: 100), 1,
+                       "只重入队真实缺签名的行，不重算已完整切片")
+        let pending = reopened.nextPendingTexts(limit: 10)
+        XCTAssertEqual(pending.count, 1)
+        try reopened.fillPendingVector(rowid: pending[0].rowid,
+                                       vector: [0.5, 0.5, 0.5, 0.5],
+                                       binarySignature: Data([0b1010_1010]))
+        XCTAssertEqual(reopened.pendingVectorCount(), 0)
+    }
 }

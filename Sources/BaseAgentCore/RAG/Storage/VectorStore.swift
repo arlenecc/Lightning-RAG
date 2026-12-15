@@ -84,7 +84,7 @@ public final class VectorStore: @unchecked Sendable {
     /// 热路径上执行 `COUNT(*)`：千万级切片的库上实测需要数分钟。
     /// 旧库没有该键时用 `MAX(rowid)` 作为基线（O(1)，可能略高但不阻塞）。
     private var cachedChunkCount: Int?
-    private static let chunkCountKey = "chunks_count"
+    static let chunkCountKey = "chunks_count"
     private static let dimensionKey = "embedding_dim"
     private static let elementTypeKey = "vector_element_type"
     private static let fingerprintKey = "vector_index_fingerprint"
@@ -759,17 +759,12 @@ public final class VectorStore: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         guard rebuildReason == nil else { return 0 }
         // 两类缺口都要补：① 缺向量；② 二值粗筛开启时缺 bin 签名（有向量但没签名）。
-        // 关键：vec0 二值表（bit 量化）不支持 `WHERE rowid = ?` 点查，也不支持
-        // `SELECT rowid FROM 表` 全表扫描（实测均返回空），只有 KNN MATCH 可用。
-        // 旧实现的 NOT EXISTS 点查会把已齐全的库全部误判为缺签名：启动即入队
-        // 1925 条回填，抢占 GPU 让主模型 tps 从 16 掉到 2~5。改用代码维护的
-        // binary_rows 计数器判定：>= chunks 即视为覆盖齐全，跳过签名扫描；
-        // 真缺签名时（dimension/source 变化）setupBinaryIndexLocked 会把
-        // binary_rows 归零，下面仍会正常入队补齐。
-        // 主向量的缺失检查同理：vec0 虚拟表的 rowid 点查不可靠（手动补做
-        // 曾把 1925 条已回填切片全部重新入队；二值表的点查同样如此）。vec0
-        // 为每张虚拟表自动维护影子表 `*_rowids`（普通表、可正常点查）：
-        // 存在时优先用它判定；不存在（旧版扩展/非 vec0 存储）时回退主表点查。
+        // 二值覆盖不再只信 binary_rows 计数器：历史上计数器虚高时，签名缺失的行
+        // 不会被重新入队，dense 回填跑完却留下空 bin 表。只要 vec0 影子表
+        // `<bin表>_rowids` 存在（普通表、可正常点查），就以真实 bin 行为准审计；
+        // 影子表不存在时（旧版扩展/非 vec0 存储）才回退计数器捷径，避免把本来就
+        // 不可点查的 bin 虚拟表误判为全库缺失、启动就全量抢 GPU。
+        // 主向量缺失检查同理：影子表存在时优先用它，不存在才回退主表点查。
         let missingVectorSQL = """
             SELECT c.rowid, c.source, c.chunk_index
             FROM \(Self.chunksTable) c
@@ -777,8 +772,9 @@ public final class VectorStore: @unchecked Sendable {
                 \(missingRowCheckLocked(virtualTable: Self.vectorTable))
             """
         let chunkTotal = cachedChunkCount ?? maxRowIDLocked
+        let binaryShadowExists = shadowTableExistsLocked(Self.binaryVectorTable)
         let signatureComplete = binaryStorageEnabled && chunkTotal > 0
-            && binaryRows >= chunkTotal
+            && !binaryShadowExists && binaryRows >= chunkTotal
         let missingSignatureSQL = (binaryStorageEnabled && !signatureComplete) ? """
                 OR \(missingRowCheckLocked(virtualTable: Self.binaryVectorTable))
             """ : ""
@@ -804,7 +800,7 @@ public final class VectorStore: @unchecked Sendable {
             }
         }
         if added > 0 {
-            AgentLog.info("VectorStore: 补入 \(added) 条缺失向量到回填队列")
+            AgentLog.info("VectorStore: 补入 \(added) 条缺失向量/二值签名到回填队列")
         }
         return added
     }
@@ -816,13 +812,17 @@ public final class VectorStore: @unchecked Sendable {
     /// 影子表存在时用 `NOT EXISTS 影子表` 判缺失；不存在（旧版扩展/非 vec0
     /// 存储的普通表）时回退主表点查——普通表的点查是可靠的。
     private func missingRowCheckLocked(virtualTable: String) -> String {
+        shadowTableExistsLocked(virtualTable)
+            ? "NOT EXISTS (SELECT 1 FROM \(virtualTable)_rowids v WHERE v.rowid = c.rowid)"
+            : "NOT EXISTS (SELECT 1 FROM \(virtualTable) v WHERE v.rowid = c.rowid)"
+    }
+
+    /// vec0 是否维护了可点查的 `<表名>_rowids` 影子表（须持锁调用）。
+    private func shadowTableExistsLocked(_ virtualTable: String) -> Bool {
         let shadow = "\(virtualTable)_rowids"
-        let shadowExists = !((try? db.query(
+        return !((try? db.query(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
             [.text(shadow)])) ?? []).isEmpty
-        return shadowExists
-            ? "NOT EXISTS (SELECT 1 FROM \(shadow) v WHERE v.rowid = c.rowid)"
-            : "NOT EXISTS (SELECT 1 FROM \(virtualTable) v WHERE v.rowid = c.rowid)"
     }
 
     /// 待回填的一批：rowid + 正文文本（供后台计算 embedding）。
@@ -852,21 +852,31 @@ public final class VectorStore: @unchecked Sendable {
                         [.double(retryAt), .int(rowid)])
     }
 
-    /// 回填单条向量：写向量表（幂等）+ 二值签名（可选），并从 pending 队列出队。
+    /// 回填单条向量：写向量表（幂等）+ 二值签名（必须），并从 pending 队列出队。
     /// `vector` 维度必须与库一致；不一致抛错且不出队，留待下次重试。
+    ///
+    /// 硬约束：二值存储开启时，签名必须与向量在同一次 embedding 前向中产出，
+    /// 并在这里原子落库。签名缺失/位宽不符时整条失败、pending 原样保留，
+    /// 绝不允许先写 dense 行再「以后补签名」——后者会造出回填完成但 bin 行为空的库。
     public func fillPendingVector(rowid: Int64, vector: [Float], binarySignature: Data? = nil) throws {
         guard vector.count == dimension else {
             throw AgentError.storage("回填向量维度 \(vector.count) != \(dimension)")
         }
         lock.lock(); defer { lock.unlock() }
-        // 签名位宽与库声明不一致（旧库 bin 表位宽 != 当前 provider 签名位宽）：
-        // 不降级停用——签名来自当前 provider，其位宽才是正确位宽。抛出专用
-        // 错误，由回填调度重建 store：重建时 setupBinaryIndexLocked 会按当前
-        // 位宽重建 bin 表并归零计数，随后回填把签名补齐，二值粗筛恢复完整。
         let signature = binarySignature
-        if let sig = signature, binaryStorageEnabled, sig.count != binaryDimension / 8 {
-            throw BinarySignatureWidthMismatchError(signatureBytes: sig.count,
-                                                    declaredBytes: binaryDimension / 8)
+        if binaryStorageEnabled {
+            guard let signature else {
+                throw AgentError.storage(
+                    "二值存储已开启但回填签名缺失：本条保持 pending，禁止写入无签名的 dense 向量")
+            }
+            // 签名位宽与库声明不一致（旧库 bin 表位宽 != 当前 provider 签名位宽）：
+            // 不降级停用——签名来自当前 provider，其位宽才是正确位宽。抛出专用
+            // 错误，由回填调度重建 store：重建时 setupBinaryIndexLocked 会按当前
+            // 位宽重建 bin 表并归零计数，随后回填把签名补齐，二值粗筛恢复完整。
+            guard signature.count == binaryDimension / 8 else {
+                throw BinarySignatureWidthMismatchError(signatureBytes: signature.count,
+                                                        declaredBytes: binaryDimension / 8)
+            }
         }
         try withChunkCounterRollback {
             try db.transaction {
