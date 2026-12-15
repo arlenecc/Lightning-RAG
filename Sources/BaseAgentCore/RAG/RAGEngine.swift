@@ -2933,8 +2933,10 @@ public final class RAGEngine {
     }
 
     /// 同步完成后启动/继续后台回填。幂等。
-    /// 向量模式下先扫描 chunks 中缺向量的行补入队列：从决策模式切回时，
+    /// 向量模式下按需扫描 chunks 中缺向量的行补入队列：从决策模式切回时，
     /// 决策入库跳过了 embedding（enqueuePending=false），这些切片需要在此补齐。
+    /// enqueueMissingVectors 会先比对分区库里的完备标记，已确认无缺失且状态未变
+    /// 时直接跳过扫描——启动时每个分区都全表扫一遍正是卡死数分钟的根源。
     public func kickBackfill() {
         if !config.colbertReaderEnabled && !config.isDecisionMode && !config.isWikiMode,
            let store = try? ensureStore() {
@@ -2985,7 +2987,9 @@ public final class RAGEngine {
             kickBackfill()
         } else if !config.isDecisionMode && !config.isWikiMode,
                   let store = try? ensureStore() {
-            enqueued = store.enqueueMissingVectors()
+            // 用户手动「补做向量」必须真扫一遍：启动用的完备标记只代表上次
+            // 自动补扫的结论，手动入口要能复核被外部改动/异常绕过的缺口。
+            enqueued = store.enqueueMissingVectors(force: true)
             kickBackfill()
         }
         return enqueued

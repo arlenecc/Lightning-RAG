@@ -49,6 +49,9 @@ public final class VectorStore: @unchecked Sendable {
     public let db: SQLiteDatabase
     /// 数据库路径；检索用独立的只读连接打开 WAL 快照，不阻塞写入。
     private let dbPath: String
+    /// 仅元数据连接（极速模式的目录/摘要路径）不得写回填标记：它的指纹与
+    /// 二值配置都来自库内旧值，与主连接签名不同，写进去会污染主连接的判断。
+    private let metadataOnly: Bool
     /// 只读连接与其锁。惰性创建，首次检索时打开。
     private let readLock = NSLock()
     private var readDB: SQLiteDatabase?
@@ -93,6 +96,11 @@ public final class VectorStore: @unchecked Sendable {
     static let binarySourceKey = "binary_source"
     static let binaryQuantizerVersionKey = "binary_quantizer_version"
     static let binaryQuantizerVersion = 1
+    /// 后台回填「已完备」标记。写在每个知识分区自己的 index.sqlite meta 表，
+    /// 值为一个由 O(1) 可读状态拼出的签名：签名一致即说明上次补扫确认过全库无
+    /// 缺失，启动 kick / 空闲补扫可直接跳过全表扫描。大库上该扫描要数分钟，
+    /// 且持 store.lock，会把 UI 状态栏与检索一起堵死。
+    private static let backfillCompleteKey = "vector_backfill_complete"
     /// ANN 簇心缓存（懒加载）。扩展无法新增存储属性，因此声明在这里，
     /// 由 `VectorStoreANN.swift` 读写。
     var annCentroidCache: ANNCentroidCache?
@@ -144,6 +152,7 @@ public final class VectorStore: @unchecked Sendable {
         self.elementType = elementType
         self.indexFingerprint = indexFingerprint
         self.dbPath = dbPath
+        self.metadataOnly = metadataOnly
         self.binaryDimension = resolvedBinaryDimension
         self.binarySource = binarySource
         try FileManager.default.createDirectory(
@@ -474,6 +483,7 @@ public final class VectorStore: @unchecked Sendable {
             try db.execute("DELETE FROM meta WHERE key IN (?, ?, ?)",
                            [.text(Self.dimensionKey), .text(Self.elementTypeKey),
                             .text(Self.fingerprintKey)])
+            clearBackfillCompleteLocked()
             // 空库也可能残留 documents/计数器（上次同步中断），一并归零。
             try db.execute("DELETE FROM \(Self.chunksTable)")
             try db.execute("DELETE FROM \(Self.ftsTable)")
@@ -681,6 +691,47 @@ public final class VectorStore: @unchecked Sendable {
         return Int((try? db.scalar("SELECT COUNT(*) FROM \(Self.pendingTable)").intValue) ?? 0)
     }
 
+    // MARK: - 回填完备标记（每分区库本地，启动跳扫）
+
+    /// 标记签名只用 O(1) 可读状态。任一项变化（新切片入库/删除、embedding 或
+    /// 二值配置变化）都会让旧签名失配，从而自动恢复扫描，无需逐个调用点记得失效。
+    /// 须持锁调用。
+    private func backfillCompleteSignatureLocked() -> String {
+        let total = cachedChunkCount ?? maxRowIDLocked
+        // binaryRows 也要进签名：位宽对齐重建会清空 bin 表但维度/来源/切片数
+        // 都可能不变，计数器归零才能让标记失配、重新扫描补签名。
+        let binary = binaryStorageEnabled
+            ? "\(binaryDimension)/\(binarySource)/v\(Self.binaryQuantizerVersion)/rows\(binaryRows)"
+            : "off"
+        return "v1|\(indexFingerprint)|\(total)|\(binary)"
+    }
+
+    /// 完备标记是否仍与当前库状态一致（须持锁调用）。
+    private func isBackfillCompleteLocked() -> Bool {
+        guard let stored = try? db.scalar(
+            "SELECT value FROM meta WHERE key = ?",
+            [.text(Self.backfillCompleteKey)]).stringValue else { return false }
+        return stored == backfillCompleteSignatureLocked()
+    }
+
+    /// 供诊断/测试读取：上次补扫是否确认过全库完备且状态未变。
+    public func isVectorBackfillComplete() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return isBackfillCompleteLocked()
+    }
+
+    private func markBackfillCompleteLocked() {
+        try? db.execute(
+            "INSERT INTO meta(key, value) VALUES(?, ?) "
+            + "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [.text(Self.backfillCompleteKey), .text(backfillCompleteSignatureLocked())])
+    }
+
+    private func clearBackfillCompleteLocked() {
+        try? db.execute("DELETE FROM meta WHERE key = ?",
+                        [.text(Self.backfillCompleteKey)])
+    }
+
     /// 只写切片正文 + FTS + pending 队列，不计算/写入向量。
     /// 用于同步时「文本入库即完成」：向量由后台服务随后异步补齐。
     /// 返回每个 chunk 对应的 rowid（与入队顺序一致），当前不对外使用但保留以便诊断。
@@ -745,6 +796,9 @@ public final class VectorStore: @unchecked Sendable {
                     self.cachedChunkCount = cachedChunkCount + inserted
                     try persistChunkCounterLocked()
                 }
+                // 新切片可能不入队（决策/wiki 模式），且按 source 替换时总数
+                // 可能不变、签名看不出变化。显式失效标记，切回向量模式必补扫。
+                clearBackfillCompleteLocked()
             }
         }
         AgentLog.info("VectorStore: 文本先行写入 \(inserted) 个切片（\(uniqueSources.count) 个来源），向量待后台回填")
@@ -754,10 +808,16 @@ public final class VectorStore: @unchecked Sendable {
     /// 扫描 chunks 表中「有正文、但向量尚未回填、且未入队」的切片，补入 pending。
     /// 用于从决策模式切回向量模式时补齐此前未计算的向量（决策模式入库不入队）。
     /// 分批 LIMIT 入队，避免大库一次性锁表；返回本次新入队条数。
+    ///
+    /// 启动 kick 与后台空闲补扫都走这里。上次补扫已确认全库无缺失、且 signatures
+    /// 与当前状态一致时直接返回 0：千万级切片库上这次全表扫描要数分钟，且全程
+    /// 持有 store.lock，会把状态栏和检索一起堵死。`force: true` 供用户手动
+    /// 「补做向量」绕过标记强制复核。
     @discardableResult
-    public func enqueueMissingVectors(limit: Int = 10_000) -> Int {
+    public func enqueueMissingVectors(limit: Int = 10_000, force: Bool = false) -> Int {
         lock.lock(); defer { lock.unlock() }
-        guard rebuildReason == nil else { return 0 }
+        guard rebuildReason == nil, !metadataOnly else { return 0 }
+        if !force && isBackfillCompleteLocked() { return 0 }
         // 两类缺口都要补：① 缺向量；② 二值粗筛开启时缺 bin 签名（有向量但没签名）。
         // 二值覆盖不再只信 binary_rows 计数器：历史上计数器虚高时，签名缺失的行
         // 不会被重新入队，dense 回填跑完却留下空 bin 表。只要 vec0 影子表
@@ -783,9 +843,32 @@ public final class VectorStore: @unchecked Sendable {
               AND NOT EXISTS (SELECT 1 FROM \(Self.pendingTable) p WHERE p.rowid = c.rowid)
             LIMIT ?
             """
-        let rows = (try? db.query(missingVectorSQL + missingSignatureSQL + tailSQL,
-                                  [.int(Int64(max(1, limit)))])) ?? []
-        guard !rows.isEmpty else { return 0 }
+        let rows: [[String: SQLValue]]
+        do {
+            rows = try db.query(missingVectorSQL + missingSignatureSQL + tailSQL,
+                                [.int(Int64(max(1, limit)))])
+        } catch {
+            // 查询失败不能当成「无缺失」落标记，否则启动跳过后缺口永远补不上。
+            AgentLog.warning("VectorStore: 缺失向量补扫失败，保持完备标记失效："
+                + error.localizedDescription)
+            clearBackfillCompleteLocked()
+            return 0
+        }
+        guard !rows.isEmpty else {
+            // 仅在 pending 也为空时才落标记：pending 中的项虽然被排除在扫描外，
+            // 但队列没排空就不算完备。LIMIT 1 探测，O(1)。
+            let hasPending = (try? db.scalar(
+                "SELECT 1 FROM \(Self.pendingTable) LIMIT 1").intValue) != nil
+            if hasPending {
+                clearBackfillCompleteLocked()
+            } else {
+                markBackfillCompleteLocked()
+                AgentLog.info("VectorStore: 向量回填已完备，标记落盘（下次启动跳过全表补扫）")
+            }
+            return 0
+        }
+        // 发现缺口：标记必须失效，否则后台空闲补扫会一直跳过。
+        clearBackfillCompleteLocked()
         var added = 0
         try? db.transaction {
             let now = Date().timeIntervalSince1970
@@ -925,6 +1008,7 @@ public final class VectorStore: @unchecked Sendable {
             try db.execute(
                 "INSERT INTO meta(key, value) VALUES('\(Self.chunkCountKey)', '0') "
                 + "ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+            clearBackfillCompleteLocked()
         }
         // 事务成功后再更新内存状态：失败时仍与磁盘上的旧维度一致。
         dimension = resolved
@@ -1157,6 +1241,7 @@ public final class VectorStore: @unchecked Sendable {
                 try? resetBANNIndexLocked()
                 self.cachedChunkCount = 0
                 try persistChunkCounterLocked()
+                clearBackfillCompleteLocked()
                 if needsRecreate {
                     enabled = try recreateVectorTableLocked()
                 }
@@ -1201,6 +1286,7 @@ public final class VectorStore: @unchecked Sendable {
                 enabled = try recreateVectorTableLocked()
                 self.cachedChunkCount = 0
                 try persistChunkCounterLocked()
+                clearBackfillCompleteLocked()
                 try writeVectorMetaLocked()
             }
         }

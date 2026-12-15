@@ -262,4 +262,90 @@ final class VectorBackfillTests: XCTestCase {
                                        binarySignature: Data([0b1010_1010]))
         XCTAssertEqual(reopened.pendingVectorCount(), 0)
     }
+
+    // MARK: - 启动跳扫标记（大库每次启动全表扫描卡死数分钟的回归）
+
+    /// 补扫确认无缺失后落盘标记；重开库（模拟 App 启动）标记仍在，
+    /// 且默认扫描会直接跳过，手动 force 才复核真实缺口。
+    func testCompleteMarkerPersistsAndSkipsRescan() throws {
+        do {
+            let store = try makeStore()
+            try store.addTextsOnly(chunks: [
+                Chunk(text: "marker apple", source: "marker.md", chunkIndex: 0),
+            ])
+            let pending = store.nextPendingTexts(limit: 5)
+            try store.fillPendingVector(rowid: pending[0].rowid, vector: [1, 0, 0])
+            XCTAssertFalse(store.isVectorBackfillComplete(),
+                           "回填队列刚排空时尚未补扫确认，不应提前落标记")
+            XCTAssertEqual(store.enqueueMissingVectors(), 0)
+            XCTAssertTrue(store.isVectorBackfillComplete(), "补扫确认无缺失后应落盘标记")
+            store.close()
+        }
+
+        let reopened = try makeStore()
+        defer { reopened.close() }
+        XCTAssertTrue(reopened.isVectorBackfillComplete(),
+                      "标记应随分区库持久化到下次启动")
+
+        // 模拟外部改动绕过正常入库路径抹掉一条向量：切片数与配置都没变，
+        // 标记仍有效 → 默认启动扫描跳过（这正是「不再每次启动全表扫」的行为）。
+        let rowid = try XCTUnwrap(reopened.db.scalar(
+            "SELECT rowid FROM chunks LIMIT 1").intValue)
+        try reopened.db.execute(
+            "DELETE FROM \(VectorStore.vectorTable) WHERE rowid = ?", [.int(rowid)])
+        XCTAssertEqual(reopened.enqueueMissingVectors(), 0,
+                       "标记有效时启动/空闲补扫跳过全表扫描")
+        XCTAssertEqual(reopened.pendingVectorCount(), 0)
+
+        // 用户手动「补做向量」必须真扫一遍，把绕过标记的缺口补回来。
+        XCTAssertEqual(reopened.enqueueMissingVectors(force: true), 1,
+                       "force 应绕过标记复核真实缺口")
+        let pending = reopened.nextPendingTexts(limit: 5)
+        XCTAssertEqual(pending.count, 1)
+        try reopened.fillPendingVector(rowid: pending[0].rowid, vector: [0, 1, 0])
+        XCTAssertEqual(reopened.enqueueMissingVectors(), 0)
+        XCTAssertTrue(reopened.isVectorBackfillComplete(), "补齐后标记重新落盘")
+    }
+
+    /// 决策模式按 source 替换入库时切片总数可能不变；显式失效标记，
+    /// 切回向量模式后仍能扫描补齐这些没有向量、也不在队列里的切片。
+    func testMarkerInvalidatedByTextsOnlyIngest() throws {
+        let store = try makeStore()
+        defer { store.close() }
+        try store.addTextsOnly(chunks: [
+            Chunk(text: "before replace", source: "same.md", chunkIndex: 0),
+        ])
+        let pending = store.nextPendingTexts(limit: 5)
+        try store.fillPendingVector(rowid: pending[0].rowid, vector: [1, 0, 0])
+        XCTAssertEqual(store.enqueueMissingVectors(), 0)
+        XCTAssertTrue(store.isVectorBackfillComplete())
+
+        // 同 source 同数量替换、且不入队（决策/wiki 模式）。
+        try store.addTextsOnly(chunks: [
+            Chunk(text: "after replace", source: "same.md", chunkIndex: 0),
+        ], enqueuePending: false)
+        XCTAssertFalse(store.isVectorBackfillComplete(), "文本入库必须失效标记")
+        XCTAssertEqual(store.enqueueMissingVectors(), 1,
+                       "切回向量模式应扫描补入新切片的缺失向量")
+        XCTAssertEqual(store.pendingVectorCount(), 1)
+    }
+
+    /// 还有 pending 时不得落标记；显式重建/清空必须清掉标记。
+    func testMarkerWithheldWhilePendingAndClearedOnRebuild() throws {
+        let store = try makeStore()
+        defer { store.close() }
+        try store.addTextsOnly(chunks: [
+            Chunk(text: "still pending", source: "pending.md", chunkIndex: 0),
+        ])
+        XCTAssertEqual(store.enqueueMissingVectors(), 0)
+        XCTAssertFalse(store.isVectorBackfillComplete(), "队列未排空不算完备")
+
+        let pending = store.nextPendingTexts(limit: 5)
+        try store.fillPendingVector(rowid: pending[0].rowid, vector: [0, 0, 1])
+        XCTAssertEqual(store.enqueueMissingVectors(), 0)
+        XCTAssertTrue(store.isVectorBackfillComplete())
+
+        try store.rebuildForCurrentConfiguration()
+        XCTAssertFalse(store.isVectorBackfillComplete(), "重建后旧标记必须失效")
+    }
 }
