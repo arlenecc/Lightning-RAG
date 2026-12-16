@@ -88,9 +88,9 @@ public final class VectorStore: @unchecked Sendable {
     /// 旧库没有该键时用 `MAX(rowid)` 作为基线（O(1)，可能略高但不阻塞）。
     private var cachedChunkCount: Int?
     static let chunkCountKey = "chunks_count"
-    private static let dimensionKey = "embedding_dim"
-    private static let elementTypeKey = "vector_element_type"
-    private static let fingerprintKey = "vector_index_fingerprint"
+    static let dimensionKey = "embedding_dim"
+    static let elementTypeKey = "vector_element_type"
+    static let fingerprintKey = "vector_index_fingerprint"
     static let binaryRowsKey = "binary_rows"
     static let binaryDimensionKey = "binary_dimension"
     static let binarySourceKey = "binary_source"

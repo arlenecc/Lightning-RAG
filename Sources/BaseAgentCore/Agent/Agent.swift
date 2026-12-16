@@ -650,6 +650,9 @@ public final class Agent: @unchecked Sendable {
     /// 多知识分区：默认分区即 ragEngine；其余挂载分区各一个独立 engine（共享模型）。
     /// key = zone.id，value 为对应分区的 engine；默认分区的 id 也在此表中指向 ragEngine。
     public let zoneEngines: [String: RAGEngine]
+    /// 自动发现的附加参考索引：由 App 侧扫描 rag_data 目录后注入，
+    /// 不写入 config.knowledgeZones，也不参与同步/回填/图谱构建。
+    public let referenceRegistry = ReferenceIndexRegistry()
     public let session: Session
     /// 协议主体（BASE）system prompt。默认内置常量；应用启动时可由
     /// `<workspace>/assets/system_prompt.txt` 替换，见 `SystemPromptFile`。
@@ -820,6 +823,7 @@ public final class Agent: @unchecked Sendable {
             var multiZoneSearchForward: RagSearchTool.SearchHandler?
             let defaultEngine = self.ragEngine
             let zoneEngineMap = self.zoneEngines
+            let referenceRegistry = self.referenceRegistry
             let capturedSession = self.session
             let skillJudge = self.skillJudge
             let skillContextProvider: (() -> (question: String, state: String))? = skillJudge == nil
@@ -848,10 +852,8 @@ public final class Agent: @unchecked Sendable {
                     .compactMap { zoneEngineMap[$0.id] }
                     .filter { $0 !== defaultEngine },
                 zoneSummaryProvider: {
-                    let zones = config.knowledgeZones.filter { $0.enabled }
-                    guard zones.count > 1 else { return [] }
-                    return zones.compactMap { zone in
-                        guard let e = zoneEngineMap[zone.id] else { return nil }
+                    func summary(of zone: KnowledgeZone, _ e: RAGEngine)
+                        -> (name: String, chunks: Int, sourceCount: Int, sources: [String]) {
                         // 直接查真实状态而非缓存：缓存只在 AppModel 刷新后才有，
                         // 若某分区从未被刷新（新配置/刚启动），cachedStatus 为 nil
                         // 会让该分区从总览中静默消失，模型就会编造分区名与文档数。
@@ -871,6 +873,18 @@ public final class Agent: @unchecked Sendable {
                                 sourceCount: max(reportedDocs, manifest.documents, sources.count),
                                 sources: sources)
                     }
+                    var mounted: [(KnowledgeZone, RAGEngine)] = config.knowledgeZones
+                        .filter { $0.enabled }
+                        .compactMap { zone in
+                            guard let engine = zoneEngineMap[zone.id] else { return nil }
+                            return (zone, engine)
+                        }
+                    // 附加参考索引也要让模型知道，否则它会以为知识库只有配置里的分区。
+                    for entry in referenceRegistry.snapshot() {
+                        mounted.append((entry.zone, entry.engine))
+                    }
+                    guard mounted.count > 1 else { return [] }
+                    return mounted.map { summary(of: $0.0, $0.1) }
                 },
                 skillJudge: skillJudge,
                 skillContextProvider: skillContextProvider,
@@ -1099,12 +1113,27 @@ public final class Agent: @unchecked Sendable {
         return hadPersisted
     }
 
+    /// 参与检索的全部分区：用户配置的挂载分区 + 自动发现的附加参考分区。
+    /// 参考分区只在这里出现，绝不写回 config，也不参与同步/回填。
+    private func allSearchZones() -> [KnowledgeZone] {
+        config.mountedZones + referenceRegistry.zones()
+    }
+
+    /// 分区引擎查找：参考分区优先，其余仍走配置分区表。
+    private func searchEngine(for zoneID: String) -> RAGEngine? {
+        referenceRegistry.engine(for: zoneID) ?? zoneEngines[zoneID]
+    }
+
     /// 多分区联合检索：并行检索所有挂载分区，RRF 融合后返回单一 outcome。
-    /// 只挂一个分区（或无多分区配置）时直接走默认 engine，保持既有行为。
+    /// 只挂一个分区（或无多分区配置）时直接走该 engine，保持既有行为。
     public func multiZoneSearch(query: String, topK: Int,
                                 source: String? = nil) async throws -> RAGRetrievalOutcome {
-        let zones = config.mountedZones
-        guard zones.count > 1, zoneEngines.count > 1 else {
+        let zones = allSearchZones()
+        guard zones.count > 1 else {
+            if let only = zones.first, let engine = searchEngine(for: only.id) {
+                return try await engine.searchWithCitations(query: query,
+                                                            topK: topK, source: source)
+            }
             return try await ragEngine.searchWithCitations(query: query,
                                                            topK: topK, source: source)
         }
@@ -1131,7 +1160,7 @@ public final class Agent: @unchecked Sendable {
             let results = await withTaskGroup(
                 of: (String, String, RAGRetrievalOutcome)?.self) { group in
                 for zone in wikiZones {
-                    guard let engine = zoneEngines[zone.id] else { continue }
+                    guard let engine = searchEngine(for: zone.id) else { continue }
                     group.addTask {
                         do {
                             let outcome = try await engine.searchWithCitations(
@@ -1199,7 +1228,7 @@ public final class Agent: @unchecked Sendable {
         var selectedZones = searchZones
         if targetedZoneID == nil {
             let hits = Dictionary(uniqueKeysWithValues: searchZones.map { zone in
-                (zone.id, (zoneEngines[zone.id]?.probeRelevance(query: query) ?? 0) > 0)
+                (zone.id, (searchEngine(for: zone.id)?.probeRelevance(query: query) ?? 0) > 0)
             })
             let probed = searchZones.filter { hits[$0.id] == true }
             if !probed.isEmpty { selectedZones = probed }
@@ -1221,7 +1250,7 @@ public final class Agent: @unchecked Sendable {
                     ? Double.greatestFiniteMagnitude : max(30, config.ragQueryTimeoutSeconds * 3)
                 let descriptions = searchZones.map { z in
                     "知识分区【\(z.name)】：" +
-                        ((try? zoneEngines[z.id]?.listDocuments(limit: 6).names) ?? []).joined(separator: "、")
+                        ((try? searchEngine(for: z.id)?.listDocuments(limit: 6).names) ?? []).joined(separator: "、")
                 }
                 let scores = try await RAGEngine.withTimeout(budget) {
                     try await scorer.score(query: "用户问句：\(query)", passages: descriptions,
@@ -1254,7 +1283,7 @@ public final class Agent: @unchecked Sendable {
         let groups: [MultiZoneRetrieval.CandidateGroup] = await withTaskGroup(
             of: MultiZoneRetrieval.CandidateGroup?.self) { group in
             for zone in selectedZones {
-                guard let engine = zoneEngines[zone.id] else { continue }
+                guard let engine = searchEngine(for: zone.id) else { continue }
                 group.addTask {
                     do {
                         var candidates: [MultiZoneRetrieval.ZoneCandidate] = []
@@ -1398,7 +1427,7 @@ public final class Agent: @unchecked Sendable {
         var scored: [Scored] = []
         let byZone = Dictionary(grouping: fused, by: \.zoneID)
         for (zoneID, group) in byZone {
-            guard let engine = zoneEngines[zoneID] else {
+            guard let engine = searchEngine(for: zoneID) else {
                 scored += group.map { Scored(c: $0, score: $0.baseScore, text: $0.text) }
                 continue
             }
@@ -1436,8 +1465,11 @@ public final class Agent: @unchecked Sendable {
     /// 按判定分加权 RRF 融合取前 20 → 判定模型按核心句评判 → 取 Top3。
     public func decisionMultiZoneSearch(query: String, topK: Int,
                                         source: String? = nil) async throws -> RAGRetrievalOutcome {
-        let zones = config.mountedZones
-        guard zones.count > 1, zoneEngines.count > 1 else {
+        let zones = allSearchZones()
+        guard zones.count > 1 else {
+            if let only = zones.first, let engine = searchEngine(for: only.id) {
+                return try await engine.searchWithCitations(query: query, topK: topK, source: source)
+            }
             return try await ragEngine.searchWithCitations(query: query, topK: topK, source: source)
         }
         let started = Date()
@@ -1452,7 +1484,7 @@ public final class Agent: @unchecked Sendable {
         let stateText = "用户问句：\(query)"
         // ① 第一次判定：为每个分区构造「领域名 + 代表文档名」描述，模型打分选库。
         let zoneDescriptions = zones.map { zone -> String in
-            let docs = (try? zoneEngines[zone.id]?.listDocuments(limit: 8).names) ?? []
+            let docs = (try? searchEngine(for: zone.id)?.listDocuments(limit: 8).names) ?? []
             return "知识分区【\(zone.name)】：代表文档 \(docs.joined(separator: "、"))"
         }
         if Task.isCancelled { throw CancellationError() }
@@ -1503,7 +1535,7 @@ public final class Agent: @unchecked Sendable {
         let perZone = config.decisionCoarseCandidates
         let coarseResults: [(zone: KnowledgeZone, weight: Double, hits: [SearchHit])] =
             selected.compactMap { item in
-                guard let engine = zoneEngines[item.zone.id] else { return nil }
+                guard let engine = searchEngine(for: item.zone.id) else { return nil }
                 let hits = (try? engine.decisionCoarseFTS(query: query, topK: perZone,
                                                           source: source)) ?? []
                 return hits.isEmpty ? nil : (item.zone, item.weight, hits)
@@ -1584,6 +1616,7 @@ public final class Agent: @unchecked Sendable {
         ragEngine.close()
         // 额外分区 engine 也要关闭；跳过 ragEngine 本身避免重复 close。
         for engine in zoneEngines.values where engine !== ragEngine { engine.close() }
+        referenceRegistry.closeAll()
         GraphMemoryStore.flushShared()
         GraphMemoryStore.releaseShared(workspace: config.workspace)
         if closeLLM {
@@ -1620,6 +1653,7 @@ public final class Agent: @unchecked Sendable {
         skillRetriever.close()
         ragEngine.close()
         for engine in zoneEngines.values where engine !== ragEngine { engine.close() }
+        referenceRegistry.closeAll()
         if let service = llm as? AsyncUnloadableLLMService {
             await service.unloadAndWait()
         } else {
@@ -1715,7 +1749,7 @@ public final class Agent: @unchecked Sendable {
         var out: [KnowledgeGraphStore.ChunkListItem] = []
         var seen = Set<String>()
         for zone in config.mountedZones {
-            guard let engine = zoneEngines[zone.id] else { continue }
+            guard let engine = searchEngine(for: zone.id) else { continue }
             for chunk in engine.knowledgeGraphSourceChunks() {
                 let taggedID = "\(zone.id)|\(chunk.id)"
                 guard seen.insert(taggedID).inserted else { continue }
@@ -1734,7 +1768,7 @@ public final class Agent: @unchecked Sendable {
         var out: [KnowledgeGraphStore.ChunkListItem] = []
         var seen = Set<String>()
         for zone in config.mountedZones {
-            guard let engine = zoneEngines[zone.id] else { continue }
+            guard let engine = searchEngine(for: zone.id) else { continue }
             for chunk in engine.wikiDraftChunks() {
                 let taggedID = "\(zone.id)|\(chunk.id)"
                 guard seen.insert(taggedID).inserted else { continue }
@@ -1751,7 +1785,7 @@ public final class Agent: @unchecked Sendable {
     public func allZonesWikiDocOutlines() -> [String: String] {
         var out: [String: String] = [:]
         for zone in config.mountedZones {
-            guard let engine = zoneEngines[zone.id] else { continue }
+            guard let engine = searchEngine(for: zone.id) else { continue }
             for (docName, outline) in engine.wikiDocOutlines() {
                 out["\(zone.name)/\(docName)"] = outline
             }
@@ -1769,7 +1803,7 @@ public final class Agent: @unchecked Sendable {
         var out: [String] = []
         var seen = Set<String>()
         for zone in config.mountedZones {
-            guard let engine = zoneEngines[zone.id] else { continue }
+            guard let engine = searchEngine(for: zone.id) else { continue }
             for source in engine.pendingWikiHotSources(limit: limit) {
                 // 各 zone 库里记录的 source 可能已带本分区名前缀（构建期词条
                 // 溯源的 "zoneName/相对路径"），先剥掉再统一加一次，避免双前缀
@@ -1818,7 +1852,7 @@ public final class Agent: @unchecked Sendable {
     public func allZonesWikiSourceFingerprint() -> String {
         var parts: [String] = []
         for zone in config.mountedZones.sorted(by: { $0.id < $1.id }) {
-            guard let engine = zoneEngines[zone.id] else { continue }
+            guard let engine = searchEngine(for: zone.id) else { continue }
             parts.append("\(zone.id)→\(engine.wikiSourceFingerprint())")
         }
         return parts.joined(separator: "\n")
@@ -2386,12 +2420,14 @@ public final class Agent: @unchecked Sendable {
         // 千万级切片的库上 COUNT(*) 需要数分钟，会把首轮 LLM 调用卡住。
         // 多分区时汇总所有启用分区，明确引导模型做跨库联合检索、不要按单一
         // 文档名限定 source（否则只有默认库命中，其它库被过滤空）。
-        let mounted = config.mountedZones
+        var mounted = config.mountedZones
+        let referenceEntries = referenceRegistry.snapshot()
+        mounted.append(contentsOf: referenceEntries.map(\.zone))
         if mounted.count > 1 {
-            var lines: [String] = ["# Knowledge base（\(mounted.count) 个已挂载知识分区，检索默认覆盖全部分区）"]
+            var lines: [String] = ["# Knowledge base（\(mounted.count) 个分区，含 \(referenceEntries.count) 个附加参考索引，检索默认覆盖全部分区）"]
             var totalChunks = 0
             for zone in mounted {
-                guard let engine = zoneEngines[zone.id],
+                guard let engine = searchEngine(for: zone.id),
                       let st = engine.cachedStatus(maxAge: .infinity) else { continue }
                 let chunks = Int(st["chunks_stored"]?.intValue ?? 0)
                 let sources = st["sources"]?.arrayValue?.compactMap(\.stringValue) ?? []
@@ -2399,13 +2435,18 @@ public final class Agent: @unchecked Sendable {
                 totalChunks += chunks
                 // 只给分区名与规模，不列文档名：文档名由 status 工具按需提供。
                 // 两处都列完整清单时，模型会把「知识库里有什么」复述两遍。
-                lines.append("- 分区【\(zone.name)】：\(chunks) 切片 / \(cnt) 文档")
+                let referenceTag = zone.id.hasPrefix("ref:") ? "附加参考 " : ""
+                lines.append("- 分区【\(referenceTag)\(zone.name)】：\(chunks) 切片 / \(cnt) 文档")
             }
             if totalChunks == 0 {
                 lines.append("（各分区尚无已索引内容，请先同步）")
             }
             lines.append(KNOWLEDGE_BASE_HINT)
             lines.append("多分区默认跨全部分区联合检索，不要传 source 限定到单个文档名。")
+            if !referenceEntries.isEmpty {
+                lines.append("带【附加参考】的分区来自工作目录 rag_data 中自动发现的已有索引，"
+                    + "仅作检索参考，不参与同步与写入。")
+            }
             lines.append("本段是内部检索上下文，勿复述给用户；用户问知识库清单时用 "
                 + "rag_tools(op=\"status\") 查真实数据并只回答一次。")
             sections.append(lines.joined(separator: "\n"))

@@ -541,6 +541,9 @@ public enum RAGCondenseStage: Sendable, Equatable {
 public final class RAGEngine {
     public let config: AgentConfig
     public let ragDir: String
+    /// 自动发现的附加参考索引：路径由文件夹本身给出，与用户配置的源目录无关。
+    /// 只参与检索，不参与同步/回填/图谱构建。
+    public let isReferenceIndex: Bool
     public let markdownDir: String
     /// 图谱抽取限额（来自配置，构建/增量都使用同一套参数）。
     private var kgExtractionLimits: KGExtractionLimits {
@@ -679,8 +682,10 @@ public final class RAGEngine {
                 knowledgeBase: String? = nil,
                 embedding: EmbeddingProvider? = nil,
                 reranker: RerankProvider? = nil,
-                parserRegistry: DocumentParserRegistry? = nil) {
+                parserRegistry: DocumentParserRegistry? = nil,
+                ragDirOverride: String? = nil) {
         self.config = config
+        self.isReferenceIndex = ragDirOverride != nil
         // Vision OCR 全局闸门：rag_vision_concurrency > 0 时覆盖默认（CPU 核数）。
         // 须在首次 OCR 前设置——闸门信号量在首次访问时才惰性初始化。
         if config.ragVisionConcurrency > 0 {
@@ -693,11 +698,21 @@ public final class RAGEngine {
         // 知识库目录只读（原始文件）；索引、markdown 产物、manifest 全部
         // 放在工作目录下按知识库隔离的 rag_data 子目录，不对原文件目录做任何改动。
         // 传入的 knowledgeBase 参数优先于 config（测试/多库场景）。
-        self.ragDir = AgentConfig.ragIndexDirectory(forKB: self.knowledgeBase, workspace: config.workspace)
-        Self.migrateLegacyIndex(base: (self.ragDir as NSString).deletingLastPathComponent,
-                                target: self.ragDir,
-                                workspace: config.workspace,
-                                currentKB: self.knowledgeBase)
+        // ragDirOverride 用于「从其它机器拷来的索引分区」：目录名里的源路径哈希
+        // 在新机器上不再成立，直接按文件夹本身定位，不依赖任何源目录配置。
+        if let override = ragDirOverride {
+            self.ragDir = URL(fileURLWithPath: override).standardizedFileURL.path
+        } else {
+            self.ragDir = AgentConfig.ragIndexDirectory(
+                forKB: self.knowledgeBase, workspace: config.workspace)
+        }
+        // 参考分区是现成索引，绝不能触发旧版索引搬移（会改动导入目录）。
+        if ragDirOverride == nil {
+            Self.migrateLegacyIndex(base: (self.ragDir as NSString).deletingLastPathComponent,
+                                    target: self.ragDir,
+                                    workspace: config.workspace,
+                                    currentKB: self.knowledgeBase)
+        }
         self.markdownDir = (self.ragDir as NSString).appendingPathComponent("documents")
         // manifest 按「切片存储归属」分组，而非按模式逐个拆：
         // - 向量检索 / 决策判定共用 index.sqlite 的 chunks，签名相同 → 共用 manifest.json；

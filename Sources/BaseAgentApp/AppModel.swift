@@ -936,9 +936,68 @@ final class AppViewModel: ObservableObject {
         syncDreamingCoordinator()
         refreshRAGStatus()
         refreshKnowledgeGraphStatus()
+        scheduleReferenceIndexScan()
         Task { [weak newAgent] in
             await newAgent?.connectMCP()
         }
+    }
+
+    /// 周期性扫描 `<workspace>/rag_data` 下新出现的文件夹。完整索引分区会被
+    /// 导入为「附加参考索引」：只进联合检索，不写入配置、不参与同步/回填，
+    /// 也不要求其目录名与本机源目录路径哈希一致（拷机迁移场景）。
+    private func scheduleReferenceIndexScan() {
+        guard let agent else { return }
+        let generation = configGeneration
+        let cfg = config
+        let workspace = cfg.workspace
+        let colbertMode = cfg.colbertReaderEnabled
+        // 只排除应用自己正在用的分区；参考分区本身要留在扫描结果里，
+        // 否则下一次轮询会误判为「已移除」而反复重建引擎。
+        let excluded = Set([agent.ragEngine.ragDir]
+            + agent.zoneEngines.values.map(\.ragDir))
+        let registry = agent.referenceRegistry
+        let task = Task.detached(priority: .utility) { [weak self] in
+            var firstPass = true
+            while !Task.isCancelled {
+                if !firstPass {
+                    // 大库同步/对话期间不做目录 IO，空闲后再看变化。
+                    let allowed = await MainActor.run { [weak self] in
+                        self?.canStartIdleWork ?? false
+                    }
+                    if !allowed {
+                        try? await Task.sleep(nanoseconds: 5_000_000_000)
+                        continue
+                    }
+                }
+                firstPass = false
+                let descriptors = ReferenceIndexDiscovery
+                    .scan(workspace: workspace, excluding: excluded)
+                    .filter { $0.isColbert == colbertMode }
+                let wanted = Set(descriptors.map(\.ragDir))
+                if wanted != registry.ragDirs() {
+                    let embedding = LocalModelFactory.shared.makeEmbedding(config: cfg)
+                    let reranker = LocalModelFactory.shared.makeReranker(config: cfg)
+                    let entries = descriptors.map { descriptor in
+                        ReferenceIndexRegistry.Entry(
+                            zone: KnowledgeZone(id: descriptor.id, name: descriptor.name,
+                                                source: descriptor.ragDir,
+                                                enabled: true, isDefault: false),
+                            engine: RAGEngine(config: cfg, knowledgeBase: descriptor.ragDir,
+                                              embedding: embedding, reranker: reranker,
+                                              ragDirOverride: descriptor.ragDir))
+                    }
+                    registry.replace(with: entries)
+                    AgentLog.info("[reference-index] 已导入 \(entries.count) 个附加参考索引："
+                        + descriptors.map(\.name).joined(separator: "、"))
+                    await MainActor.run { [weak self] in
+                        guard let self, self.configGeneration == generation else { return }
+                        self.refreshRAGStatus()
+                    }
+                }
+                try? await Task.sleep(nanoseconds: 15_000_000_000)
+            }
+        }
+        maintenanceTasks.register("reference-index-scan", task)
     }
 
     /// 备用提供方配置：local ↔ api 互换；api 未配置凭据时返回 nil（不启用降级）。
@@ -1001,6 +1060,10 @@ final class AppViewModel: ObservableObject {
         for engine in agent.zoneEngines.values {
             engine.cancel()
             engine.requestStopBackfill()
+        }
+        for entry in agent.referenceRegistry.snapshot() {
+            entry.engine.cancel()
+            entry.engine.requestStopBackfill()
         }
     }
 
@@ -4116,9 +4179,13 @@ final class AppViewModel: ObservableObject {
             guard let ze = agent.zoneEngines[zone.id], ze !== engine else { return nil }
             return (zone.name, ze)
         }
+        // 附加参考索引也计入状态栏规模；用 ref: 前缀与用户分区区分。
+        let referenceEngines = agent.referenceRegistry.snapshot().map {
+            ($0.zone.name, $0.engine)
+        }
         Task.detached(priority: .utility) { [weak self] in
             // 填充各分区快照（status 内部有缓存，重复调用不会反复查库）。
-            let zoneSummaries = zoneEngines.compactMap { item -> (chunks: Int, sources: Int)? in
+            let zoneSummaries = (zoneEngines + referenceEngines).compactMap { item -> (chunks: Int, sources: Int)? in
                 let st = item.engine.status()
                 return (st["chunks_stored"]?.intValue ?? 0,
                         st["source_count"]?.intValue ?? 0)
@@ -4130,7 +4197,15 @@ final class AppViewModel: ObservableObject {
                 ?? status["sources"]?.arrayValue?.count ?? 0
             let totalChunks = chunks + zoneSummaries.reduce(0) { $0 + $1.chunks }
             let totalSources = sources + zoneSummaries.reduce(0) { $0 + $1.sources }
-            let zoneSuffix = zoneSummaries.isEmpty ? "" : L("（含 \(zoneSummaries.count) 个其它分区）")
+            let zoneSuffix: String
+            if zoneSummaries.isEmpty {
+                zoneSuffix = ""
+            } else if referenceEngines.isEmpty {
+                zoneSuffix = L("（含 \(zoneSummaries.count) 个其它分区）")
+            } else {
+                zoneSuffix = L("（含 \(zoneSummaries.count) 个其它分区，"
+                    + "其中 \(referenceEngines.count) 个附加参考）")
+            }
             let ann = status["ann_index"]?.stringValue ?? ""
             let binaryANN = status["binary_ann_index"]?.stringValue ?? ""
             let colbertANN = engine.colbertANNStatus()
