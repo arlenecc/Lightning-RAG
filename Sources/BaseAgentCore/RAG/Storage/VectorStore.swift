@@ -745,6 +745,11 @@ public final class VectorStore: @unchecked Sendable {
             throw AgentError.storage("向量库需要重建（\(rebuildReason)）；请先重建向量库")
         }
         ensureChunkCounterLocked()
+        // 完备标记的含义是「全库不存在既有正文、又既无向量也不在 pending 的切片」。
+        // enqueuePending=true 的新切片都在队列里，不破坏这个不变量；若进来前标记
+        // 有效，写完只需把签名刷新到新的切片数，避免同步末尾再做一次数分钟的全表
+        // 补扫。enqueuePending=false（决策/wiki 入库）才会制造真正的缺口。
+        let wasBackfillComplete = isBackfillCompleteLocked()
         let uniqueSources = Set(chunks.map(\.source))
         var rowids: [Int64] = []
         var inserted = 0
@@ -796,9 +801,15 @@ public final class VectorStore: @unchecked Sendable {
                     self.cachedChunkCount = cachedChunkCount + inserted
                     try persistChunkCounterLocked()
                 }
-                // 新切片可能不入队（决策/wiki 模式），且按 source 替换时总数
-                // 可能不变、签名看不出变化。显式失效标记，切回向量模式必补扫。
-                clearBackfillCompleteLocked()
+                if enqueuePending {
+                    // 新切片已在 pending，标记继续有效；切片数变了要重写签名，
+                    // 否则下次启动会因计数失配而误以为需要重新全表补扫。
+                    if wasBackfillComplete { markBackfillCompleteLocked() }
+                } else {
+                    // 按 source 替换时总数可能不变、签名看不出变化，
+                    // 但这些切片既没向量也不在队列里，必须显式失效以便切回向量模式补扫。
+                    clearBackfillCompleteLocked()
+                }
             }
         }
         AgentLog.info("VectorStore: 文本先行写入 \(inserted) 个切片（\(uniqueSources.count) 个来源），向量待后台回填")
@@ -843,6 +854,7 @@ public final class VectorStore: @unchecked Sendable {
               AND NOT EXISTS (SELECT 1 FROM \(Self.pendingTable) p WHERE p.rowid = c.rowid)
             LIMIT ?
             """
+        let scanStarted = Date()
         let rows: [[String: SQLValue]]
         do {
             rows = try db.query(missingVectorSQL + missingSignatureSQL + tailSQL,
@@ -854,17 +866,17 @@ public final class VectorStore: @unchecked Sendable {
             clearBackfillCompleteLocked()
             return 0
         }
+        let scanSeconds = Date().timeIntervalSince(scanStarted)
+        if scanSeconds >= 1 {
+            AgentLog.warning("VectorStore: 缺失向量补扫耗时 "
+                + String(format: "%.1f", scanSeconds) + "s，命中 \(rows.count) 条")
+        }
         guard !rows.isEmpty else {
-            // 仅在 pending 也为空时才落标记：pending 中的项虽然被排除在扫描外，
-            // 但队列没排空就不算完备。LIMIT 1 探测，O(1)。
-            let hasPending = (try? db.scalar(
-                "SELECT 1 FROM \(Self.pendingTable) LIMIT 1").intValue) != nil
-            if hasPending {
-                clearBackfillCompleteLocked()
-            } else {
-                markBackfillCompleteLocked()
-                AgentLog.info("VectorStore: 向量回填已完备，标记落盘（下次启动跳过全表补扫）")
-            }
+            // 扫描把「有正文但既无向量也不在 pending」的缺口都排除了；pending 里
+            // 的项由后台回填按队列消费，不需要每次空闲再全表扫一遍。所以这里
+            // 无条件落标记，否则大库回填期间每轮空闲都会重复数分钟的扫描。
+            markBackfillCompleteLocked()
+            AgentLog.info("VectorStore: 向量回填已完备，标记落盘（下次启动跳过全表补扫）")
             return 0
         }
         // 发现缺口：标记必须失效，否则后台空闲补扫会一直跳过。

@@ -3,6 +3,28 @@ import AppKit
 import UniformTypeIdentifiers
 import BaseAgentCore
 
+/// SwiftUI `Window(id:"settings")` 的标题不保证等于实际 NSWindow.title，
+/// 按标题反查父窗容易把 NSOpenPanel 的 sheet 挂到主对话窗上，用户就看到
+/// 「点了选择没反应」。在视图树里直接捕获承载本视图的窗口最可靠。
+private final class SettingsWindowBox {
+    static let shared = SettingsWindowBox()
+    weak var window: NSWindow?
+}
+
+private struct SettingsWindowCapture: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView(frame: .zero)
+        let capture = { [weak view] in
+            SettingsWindowBox.shared.window = view?.window
+        }
+        capture()
+        // makeNSView 时视图可能还没进窗口层级，下一轮再取一次。
+        DispatchQueue.main.async(execute: capture)
+        return view
+    }
+    func updateNSView(_ nsView: NSView, context: Context) {}
+}
+
 struct SettingsView: View {
     @ObservedObject var model: AppViewModel
     @Environment(\.dismissWindow) private var dismissWindow
@@ -232,6 +254,7 @@ struct SettingsView: View {
             .padding(12)
         }
         .frame(minWidth: 880, minHeight: 760)
+        .background(SettingsWindowCapture())
         .onAppear(perform: load)
         .onChange(of: embeddingBackend) { refreshEmbeddingLimit() }
         .onChange(of: embeddingPath) { refreshEmbeddingLimit() }
@@ -2449,14 +2472,25 @@ struct SettingsView: View {
         let panel = NSOpenPanel()
         configure(panel)
         NSApp.activate(ignoringOtherApps: true)
-        // SwiftUI `Window(id: "settings")` 的标题即本地化的「配置」。找不到时
-        // 退回 keyWindow —— 不能只靠 keyWindow，配置窗口非前台时它可能是主对话窗，
-        // sheet 挂错父窗会表现为「点击选择没反应」。
+        // 优先用视图树捕获到的本窗口；其次是用户刚刚点击所在的窗口。按标题
+        // 反查只是兜底：SwiftUI Window scene 的标题与实际 NSWindow.title 未必
+        // 一致，挂错父窗 sheet 会落到别的窗口后面，表现为「点击选择没反应」。
         let settingsTitle = L("配置")
-        let window = NSApp.windows.first { $0.title == settingsTitle }
-            ?? NSApp.keyWindow
-            ?? NSApp.mainWindow
-        window?.makeKeyAndOrderFront(nil)
+        var parent: NSWindow?
+        if let captured = SettingsWindowBox.shared.window, captured.isVisible {
+            parent = captured
+        } else if let clicked = NSApp.currentEvent?.window, clicked.isVisible {
+            parent = clicked
+        } else if let titled = NSApp.windows.first(where: {
+            $0.title == settingsTitle || $0.title.hasPrefix(settingsTitle)
+        }), titled.isVisible {
+            parent = titled
+        } else if let key = NSApp.keyWindow, key.isVisible {
+            parent = key
+        } else {
+            parent = NSApp.mainWindow
+        }
+        parent?.makeKeyAndOrderFront(nil)
         let finish: (NSApplication.ModalResponse) -> Void = { response in
             let url = response == .OK ? panel.url : nil
             // AppKit 的 completionHandler 不保证主线程，Binding 写入必须在主线程。
@@ -2466,12 +2500,17 @@ struct SettingsView: View {
                 DispatchQueue.main.async { completion(url) }
             }
         }
-        if let window {
-            panel.beginSheetModal(for: window, completionHandler: finish)
+        let canSheet = parent?.sheets.isEmpty == true
+        AgentLog.info("[settings] 目录选择面板 parent=\(parent?.title ?? "无") "
+            + "方式=\(canSheet ? "sheet" : "独立面板")")
+        if let parent, canSheet {
+            panel.beginSheetModal(for: parent, completionHandler: finish)
         } else {
             panel.begin(completionHandler: finish)
+            panel.makeKeyAndOrderFront(nil)
+            panel.orderFrontRegardless()
         }
-        return window != nil
+        return parent != nil
     }
 
     private func chooseDirectory(_ binding: Binding<String>, title: String) {

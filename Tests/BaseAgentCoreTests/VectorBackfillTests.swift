@@ -330,15 +330,18 @@ final class VectorBackfillTests: XCTestCase {
         XCTAssertEqual(store.pendingVectorCount(), 1)
     }
 
-    /// 还有 pending 时不得落标记；显式重建/清空必须清掉标记。
-    func testMarkerWithheldWhilePendingAndClearedOnRebuild() throws {
+    /// pending 里的项由后台按队列消费，不需要每轮空闲全表重扫；
+    /// 扫描确认无「未入队的缺口」即可落标记。显式重建仍必须清掉标记。
+    func testMarkerSetWhilePendingAndClearedOnRebuild() throws {
         let store = try makeStore()
         defer { store.close() }
         try store.addTextsOnly(chunks: [
             Chunk(text: "still pending", source: "pending.md", chunkIndex: 0),
         ])
         XCTAssertEqual(store.enqueueMissingVectors(), 0)
-        XCTAssertFalse(store.isVectorBackfillComplete(), "队列未排空不算完备")
+        XCTAssertTrue(store.isVectorBackfillComplete(),
+                      "新切片都在 pending，无需重复全表扫描")
+        XCTAssertEqual(store.pendingVectorCount(), 1, "标记不影响 pending 消费")
 
         let pending = store.nextPendingTexts(limit: 5)
         try store.fillPendingVector(rowid: pending[0].rowid, vector: [0, 0, 1])
@@ -347,5 +350,35 @@ final class VectorBackfillTests: XCTestCase {
 
         try store.rebuildForCurrentConfiguration()
         XCTAssertFalse(store.isVectorBackfillComplete(), "重建后旧标记必须失效")
+    }
+
+    /// 常规同步写入（自动入队）不应失效标记：否则每本书同步末尾都会
+    /// 触发一次数分钟的全表补扫。签名需随切片数刷新，重开库后仍有效。
+    func testMarkerSurvivesEnqueuedIngest() throws {
+        do {
+            let store = try makeStore()
+            try store.addTextsOnly(chunks: [
+                Chunk(text: "seeded apple", source: "seed.md", chunkIndex: 0),
+            ])
+            let seeded = store.nextPendingTexts(limit: 5)
+            try store.fillPendingVector(rowid: seeded[0].rowid, vector: [1, 0, 0])
+            XCTAssertEqual(store.enqueueMissingVectors(), 0)
+            XCTAssertTrue(store.isVectorBackfillComplete())
+
+            try store.addTextsOnly(chunks: [
+                Chunk(text: "newly ingested banana", source: "new.md", chunkIndex: 0),
+            ])
+            XCTAssertTrue(store.isVectorBackfillComplete(),
+                          "入队写入不应失效标记，否则同步末尾又全表扫描")
+            XCTAssertEqual(store.pendingVectorCount(), 1)
+            XCTAssertEqual(store.enqueueMissingVectors(), 0,
+                           "标记有效时应跳扫，pending 交给后台回填")
+            store.close()
+        }
+        // 模拟重启：签名已按新切片数刷新，不应因计数失配重新扫描。
+        let reopened = try makeStore()
+        defer { reopened.close() }
+        XCTAssertTrue(reopened.isVectorBackfillComplete())
+        XCTAssertEqual(reopened.enqueueMissingVectors(), 0)
     }
 }
