@@ -11,6 +11,13 @@ public enum ChunkVariant: String, Sendable {
     case hybrid
 }
 
+/// 切片长度计数模式。char 模式纯按字符数切，不调用任何 tokenizer；
+/// tokens 模式全程用 embedding 精确 tokenizer（慢，但按真实 token 计长）。
+public enum ChunkCountingMode: String, Sendable {
+    case characters
+    case tokens
+}
+
 public struct ChunkingOptions: Sendable {
     /// 单片 token 预算（含 overlap）。配置默认 800/40（jina-v3 推理前统一压到
     /// 1024 token）；这里的 500/50 只是无配置时的保守回退，实际生效值由
@@ -23,26 +30,39 @@ public struct ChunkingOptions: Sendable {
     /// 语义切分阈值：相邻句子相似度低于该值时断开。
     public var semanticThreshold: Double
     public var enableSemantic: Bool
-    /// token 估算器；测试可注入 1 字 = 1 token 的确定性实现。
+    /// 长度计数器：char 模式为 `String.count`，tokens 模式为 embedding tokenizer。
     public var tokenCounter: @Sendable (String) -> Int
+    /// 计数模式（默认按字符）。
+    public var countingMode: ChunkCountingMode
 
     public init(chunkSizeTokens: Int = 500, overlapTokens: Int = 25,
                 minChunkTokens: Int = 60,
                 semanticThreshold: Double = 0.55, enableSemantic: Bool = true,
-                tokenCounter: @escaping @Sendable (String) -> Int = { EmbeddingTokenEstimator.count($0) }) {
+                tokenCounter: @escaping @Sendable (String) -> Int = { (text: String) -> Int in text.count },
+                countingMode: ChunkCountingMode = .characters) {
         self.chunkSizeTokens = chunkSizeTokens
         self.overlapTokens = overlapTokens
         self.minChunkTokens = minChunkTokens
         self.semanticThreshold = semanticThreshold
         self.enableSemantic = enableSemantic
         self.tokenCounter = tokenCounter
+        self.countingMode = countingMode
     }
 
     public init(config: AgentConfig) {
+        let mode = ChunkCountingMode(rawValue: config.ragChunkCountingMode) ?? .characters
+        let counter: @Sendable (String) -> Int
+        if mode == .characters {
+            counter = { (text: String) -> Int in text.count }
+        } else {
+            counter = { EmbeddingTokenEstimator.count($0) }
+        }
         self.init(chunkSizeTokens: config.ragChunkSize,
                   overlapTokens: config.ragChunkOverlap,
                   semanticThreshold: 0.55,
-                  enableSemantic: config.ragSemanticChunking)
+                  enableSemantic: config.ragSemanticChunking,
+                  tokenCounter: counter,
+                  countingMode: mode)
     }
 
     /// 递归片段最终要与 overlap 拼在同一片，正文预算先扣除 overlap

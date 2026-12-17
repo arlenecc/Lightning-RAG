@@ -4124,9 +4124,16 @@ public final class RAGEngine {
             // 某个环节仍按短切片处理」。收口情况在同步开头统一打印一次。
             var chunkOptions = Self.resolvedChunkingOptions(config: config,
                                                             embedding: embedding).options
-            // 模型分词器可用时改用精确 token 计数：整块（含 overlap）不超过
-            // 上下文窗口，避免尾部被 embedding 的 prefix(maxLength) 静默截断。
-            if let provider = embedding as? EmbeddingTokenCounting,
+            // char 模式：中文 1 字约 0.65~0.8 token，把设置预算 ×1.2 作为
+            // 字符数，片数与 token 模式更接近；仍按字符切、不调用 tokenizer。
+            if chunkOptions.countingMode == .characters {
+                chunkOptions.chunkSizeTokens = Int((Double(chunkOptions.chunkSizeTokens) * 1.2).rounded())
+                chunkOptions.overlapTokens = Int((Double(chunkOptions.overlapTokens) * 1.2).rounded())
+            }
+            // tokens 模式：用精确 tokenizer 按真实 token 切；char 模式保持
+            // 纯字符计数，不调用 tokenizer。
+            if chunkOptions.countingMode == .tokens,
+               let provider = embedding as? EmbeddingTokenCounting,
                let counter = await provider.makeTokenCounter() {
                 chunkOptions.tokenCounter = counter
             }

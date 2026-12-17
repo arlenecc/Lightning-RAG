@@ -385,6 +385,9 @@ public struct AgentConfig: Sendable {
     /// 每个候选句嵌入一遍，显著慢于纯结构切片）；关闭时按标题结构 +
     /// 字符边界递归切片，速度快一个数量级，检索质量损失有限。
     public var ragSemanticChunking: Bool = true
+    /// 切片长度计数模式：`characters`（默认，按字符数切，零 tokenizer 调用）
+    /// 或 `tokens`（调用 embedding 精确 tokenizer 按真实 token 切）。
+    public var ragChunkCountingMode: String = "characters"
     /// 默认 jina-embeddings-v5-text-nano（MLX int4）：768 原生维，
     /// 业务固定取前 128 维并重新归一化；查询 / 切片分别使用
     /// `Query: ` / `Document: ` 前缀，8192 上下文。
@@ -951,6 +954,9 @@ public struct AgentConfig: Sendable {
         if let v = int("rag_chunk_size") { ragChunkSize = v }
         if let v = int("rag_chunk_overlap") { ragChunkOverlap = v }
         if let v = bool("rag_semantic_chunking") { ragSemanticChunking = v }
+        if let v = string("rag_chunk_counting_mode"), ["characters", "tokens"].contains(v) {
+            ragChunkCountingMode = v
+        }
         if let v = int("rag_ingest_concurrency") {
             ragIngestConcurrency = min(max(1, v), 10)
         }
@@ -1549,6 +1555,7 @@ public struct AgentConfig: Sendable {
             "kernel_max_digest_lines": kernelMaxDigestLines,
             "rag_chunk_size": ragChunkSize, "rag_chunk_overlap": ragChunkOverlap,
             "rag_semantic_chunking": ragSemanticChunking,
+            "rag_chunk_counting_mode": ragChunkCountingMode,
             "rag_ingest_concurrency": ragIngestConcurrency,
             "rag_verify_fingerprint": ragVerifyFingerprint,
             "rag_mode": ragMode,
