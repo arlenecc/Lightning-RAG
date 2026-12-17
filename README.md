@@ -14,6 +14,8 @@ macOS 原生自主 Agent。控制流是**三态自动机 + 五级上下文压缩
 
 前三种模式同步时都先把切片正文落库（FTS 立即可检索），向量/编码由后台补齐；完备状态与「补做向量」按钮在配置区可见。manifest 按切片存储归属分组（向量/决策共用 `index.sqlite`，极速用 `colbert.db`），模式切换互不触发全量重建，只有源目录切换才重建、内容变化走增量。Wiki 模式不参与同步管线与 manifest 分组：词条由显式构建生成，源内容变化后需重新构建 Wiki。
 
+**回填完备标记与参考索引分区**（v1.5.11 / v1.5.12）：每个分区的 `index.sqlite` 在补扫确认「无有正文却既无向量也不在 pending 的切片」后，于 `meta` 写入 `vector_backfill_complete`，值为索引指纹 + 切片数 + 二值状态的签名；下次启动或同步末尾签名一致时直接跳过全表补扫，大库不再卡几分钟。签名随配置/切片数变化自动失效，重建/清空显式清除；正常同步写入（新切片已入队）保留并刷新标记，决策/wiki 模式的不入队写入才清除，扫描无缺口但 pending 未排空也照常落标记，避免回填期间每秒重复全扫。**自动参考索引分区**（v1.5.12）：启动时扫描 `<workspace>/rag_data/` 下的文件夹，只读校验 manifest、`index.sqlite`、表结构和切片数完整后，作为「附加参考索引」经 `ragDirOverride` 直接绑定目录导入——**不依赖本机源目录路径哈希**，不改 `config.knowledgeZones`、不参与同步/回填/图谱/Wiki 构建。参考分区并入多库联合检索，结果 id 带 `ref:` 前缀；文件夹消失自动移除。目录每 15 秒轮询一次、忙时等空闲；只导入与当前 RAG 模式一致的分区，大纲工具暂不覆盖参考分区。
+
 中文 FTS5 已改为 cppjieba 预分词：入库走 QuerySegment（`CutForSearch`）展开长词提升召回，查询走 MixSegment（`Cut`）保留短语语义；cppjieba 词典约 13MB，随 App 内置，资源缺失时自动回退 `NLTokenizer` + CJK bigram。实测短文本分词吞吐从约 4.2k 句/s 提升到 205k～233k 句/s；2,000 文档基准下 FTS 库体积从 2.82MB 增至 3.49MB（+23.5%），未出现翻倍。
 
 新增 RSI（Recursive Self-Improvement）自改进基础设施：SPAR 九阶段周期覆盖探针设计、基线评测、失败挖掘、有界提案、确定性门、非回归验收、回验回滚、合并、反思与经验库；状态留在 Application Support 的 `Lightning-RAG/RSI/`，不污染用户工作区。`rsi_enabled` 默认关闭，`rsi_canary_stage` 默认 0（仅观察：固定探针评测 + 失败挖掘 + 周期报告）；阶段 1 才允许探针设计与提案 dryRun，阶段 2 才允许验收通过后合并 harness，阶段 3 另允许经验晋升。合并后的 harness 在下次重建 Agent（重启 / 换模型 / 应用配置）后才对用户会话生效。确定性门前置泛化守卫与 manifest 归一化，防止为单个探针打特例补丁。
@@ -65,9 +67,11 @@ scripts/package-app.sh release && scripts/package-dmg.sh
 只产出单一形态：应用本体不含任何内置模型，potion 语义切片 / jina embedding /
 jina reranker 均在首次启动时从 hf-mirror 自动下载；cppjieba 词典（约 13MB）随 App
 内置，不参与下载。主模型、辅助模型与 OCR 需在配置中指定本地模型路径。按「打包 App
-→ 打包 DMG」顺序构建，当前发布标签 `v1.5.10` 对应的验证产物为
-`dist/Lightning-RAG-1.5.10.dmg`（约 44MB）。两个脚本的默认 `VERSION` 仍是 `1.4.17`，
-发布时建议显式传 `VERSION=1.5.10`，也可通过 `package-dmg.sh` 的参数覆盖。
+→ 打包 DMG」顺序构建，当前发布标签 `v1.5.12` 对应的验证产物为
+`dist/Lightning-RAG-1.5.12.dmg`（约 44MB）。两个脚本的默认 `VERSION` 仍是 `1.4.17`，
+发布时建议显式传 `VERSION=1.5.12`，也可通过 `package-dmg.sh` 的参数覆盖。
+本地 ORT checkout 构建还需 `ORT_POD_LOCAL_PATH=onnxruntime.xcframework` 与
+`ORT_EXTENSIONS_POD_LOCAL_PATH=onnxruntime_extensions.xcframework`。
 
 测试覆盖（当前约 1800 个 XCTest；真实模型 E2E 在本地权重存在时随每次测试自动运行，缺少权重或需要外网/GGUF 等环境的用例会跳过）：sqlite-vec 事务写入/回滚、两段式 KNN、二值签名编码与 LSB-first 位打包、
     bin 表同 rowid 写入与覆盖率计数器、两阶段粗筛精排与 ANN 旁路、
@@ -142,7 +146,15 @@ HTML 与 Office 解析另有专项覆盖：HTML 保存页的本地 iframe / fram
 
 **自定义 system prompt**：首次启动会在 `<workspace>/assets/system_prompt.txt` 写出内置的 `BASE_SYSTEM_PROMPT`；之后每次启动读取该文件并替换内置提示词，可直接用文本编辑器调整模型行为规则，**重启（或重新应用配置）后生效**（会话期间保持不变，以免 system 前缀抖动使 KV cache 反复重建）。文件内容空白或不可读时本次回退内置提示词，且不会覆盖文件。它替换的是协议主体，L0 META-SOP 与 L1 全局索引仍按多级记忆机制追加在其后；轻量轮（纯寒暄/能力问询）使用内核的极简提示，不受该文件影响。内置提示词中的 `<summary>` 标签、`rag_tools(op="outline")` 起手式、工具状态词等是内核回注与测试的硬依赖，建议在原文基础上调整，不要整段删除。
 
-**v1.5.10（当前）**：Wiki 模式成熟 + 章节摘要四项修复 + 预热超时修复 + 跨 slug 护栏 + 切片级溯源 + 质检闭环 + 多轮补抽 + 格式恢复重试。
+**v1.5.12（当前）**：回填完备标记消除启动/同步全表补扫 + 参考索引分区自动发现 + 设置窗口路径选择修复。
+- **回填完备标记**（v1.5.11 引入，v1.5.12 加固）：分区库 `meta.vector_backfill_complete` 用「索引指纹 | 切片数 | 二值状态」签名表达「无未入队的向量缺口」；启动 `kickBackfill()`、后台空闲补扫与同步末尾命中签名即跳扫。写入常规切片（`enqueuePending=true`）时保留并刷新签名，决策/wiki 的无入队写入才清标记，扫描无缺口即落标记（pending 未排空也不再重复扫）；慢扫描输出耗时日志便于诊断。大库不再每次启动卡数分钟。
+- **参考索引分区自动发现**（v1.5.12）：`ReferenceIndexDiscovery` 扫描 `<workspace>/rag_data` 子目录，只读校验后经 `ReferenceIndexRegistry` 注入 `Agent`；`RAGEngine.ragDirOverride` 让导入分区脱离源目录路径哈希。参考分区只进 `multiZoneSearch` / `decisionMultiZoneSearch` 与分区总览，citation id 带 `ref:` 前缀；不写用户配置、不参与同步/回填/图谱/Wiki，忙时不做目录 IO，目录消失自动移除并关闭引擎。
+- **设置窗口路径选择**（v1.5.12）：`NSOpenPanel` 改为视图树捕获的真实窗口挂 sheet，优先捕获窗口/点击所在窗口，标题匹配与 keyWindow 仅兜底，父窗已有 sheet 时退化为独立面板并主动前置；日志输出父窗标题与展示方式。修复「点击选择…没反应」再次复发。
+- **同步性能**：`addTextsOnly` 不再无条件清除完备标记，避免每本书同步末尾都触发数分钟全表补扫。
+
+**v1.5.11**：向量回填完备标记 + 启动跳过全表扫描（上述机制的首版）。
+
+**v1.5.10**：Wiki 模式成熟 + 章节摘要四项修复 + 预热超时修复 + 跨 slug 护栏 + 切片级溯源 + 质检闭环 + 多轮补抽 + 格式恢复重试。
 - **Wiki 构建全链路收敛**：批次预算从 20000 细化到 **6000 字符 ±20%** 自适应（`WikiBuilder.batchCharBudget=6_000`），`maxOutputChars=8_000` 防小模型复读循环；每批 **最多 2 轮补抽**（`maxRoundsPerBatch=2`）——首轮覆盖塌缩时附「只写新主题」约束追加；首轮输出无法解析时附格式约束再试一次；构建后自动跑 `WikiVerifier` 质检闭环（分层抽样 → 疑点聚合 ≤6 条/页 + 同事实去重 → **逐句机械修复**（correct/annotate/keep 指令，不再倾倒切片原文）→ 写回），再跑归并 pass 并新增段落级去重（同标题 ≥85% / 逐字 ≥95%）与同主题散页（`-extended`/`-N` 变体）收敛；**切片级溯源**（v1.5.7）：frontmatter 不再内联 source_chunks，词条→来源切片映射改经 `wiki.db` 查；**跨 slug 近复写护栏**：`titleIndex` 归一化锚定同主题散页，避免重复抽取；构建完成产出 `build-report.json`，新增只读排查脚本 `scripts/wiki-quality-report.py <wiki目录>`（覆盖/空壳/复读残留/悬空双链/sources 污染/FTS 索引）。
 - **章节摘要四项修复**（commit `3bbaab7`）：① 章节摘要串页（`OutlineResolver` 新增 `anchorKey` 四形态匹配：相等 / 行⊇条目 / 条目⊇行 / 行包含条目黏行；编号连续性检测自动补缺失章节点）；② 脚注混入（`CoreOpinionExtractor` 入口过滤 CJK 占比 <15% 的 ≥30 字长句，拦截文献条目）；③ 目录缺章（目录页 OCR 漏印章节号时，通过编号连续性检测自动在前后锚点区间补插节标题节点）；④ 全书摘要重复句（`BookSummaryEngine` 小写化精确键 + 字符 2-gram 包含率 ≥0.85 判重，同句跨章只留最早）。
 - **预热超时修复**（v1.5.8）：`MLXLLMService.preload()` 原来每次都等满 120s 墙钟上限；修复后正常路径快速返回，仅在 GPU 工作异常时才真正等待超时。
@@ -365,6 +377,8 @@ manifest 条目同时记录 `chunkCount` 与 `complete`：增量跳过前会校�
 
 知识同步配置区的「向量去重」可随时手动排查向量库：按切片正文 SHA256 分组，每组只保留入库时间最早的一份，单事务删除重复的 `chunks` / `chunks_fts` / `chunk_vectors`；整篇被清空的来源写 `duplicateOf` tombstone 并删除 documents/Markdown 缓存，后续增量同步直接跳过，避免重复向量继续制造检索噪声。去重期间与同步、模型加载/卸载、对话发送互斥，结束后自动刷新 RAG 统计。
 
+向量回填与参考索引另有 `VectorBackfillTests`（文本先行入库/FTS 立即可搜、pending 重启续做、决策模式补扫、**完备标记落盘与命中跳扫、入队写入保留标记、pending 期间不重复全扫、重建清标记**）与 `ReferenceIndexDiscoveryTests`（完整分区识别/残缺目录跳过、拷机索引脱离源路径检索、Agent 联合检索归因、导入不写用户配置且不影响既有分区）。
+
 ### 5.1 极速检索模式（ColBERT 多向量大分片）
 
 配置中 `rag_mode="colbert"`（设置窗口「RAG模式配置」选「极速检索模式」，兼容旧键 `colbert_reader_enabled`）后，解析之后的**切片、embedding、入库、检索、精排**整条链路被 ColBERT 多向量检索旁路接管，与普通 embedding / 向量库**完全解耦**：
@@ -412,6 +426,12 @@ swift run RAGBenchmark --corpus <语料目录> --no-embedding
 - **与向量模式共用切片**：复用向量模式的 `TextChunker` 800/80 token 切片与 `index.sqlite` chunks 表、共享 `manifest.json`；两模式间切换不触发重建，切回向量模式时 `enqueueMissingVectors()` 自动把决策期间欠下的向量入队补齐。
 - **模型后端**：配置提供 MLX-LM / MLX-VLM / GGUF 下拉，当前实现统一走 MLX-VLM 加载（只有它能正确加载该 Qwen3.5-VL 模型并取得 hidden），选其它项界面会提示并回退。
 - **端到端验证**：`DecisionModeE2E`（门控真实模型）跑通「2 文档同步 → 合同问句检索 → Top1 命中合同文档」全链路。
+
+### 5.3 回填完备标记与参考索引分区（v1.5.11 / v1.5.12）
+
+`VectorStore` 在 `meta` 中持久化 `vector_backfill_complete`，签名 = `v1 | 索引指纹 | chunks_count | 二值位宽/来源/版本/行数`，全部 O(1) 可读。语义是「全库不存在有正文却既无向量、也不在 pending 的切片」，不等价于「pending 为空」——pending 里的项由后台按队列消费，无需每次空闲再全表重扫。命中签名时 `enqueueMissingVectors(limit:force:)` 直接返回 0；`force: true`（用户手动「补做向量」）绕过标记真扫一遍。查询失败、发现缺口、配置重建/清空、决策模式不入队写入都会清标记；常规入队写入保留并重写签名（切片数变了）。大库的全表扫描需数分钟且全程持有 `store.lock`，该标记同时保护启动、同步收尾和 UI 状态/检索不被堵住。
+
+`ReferenceIndexRegistry` 持有自动发现的分区引擎（与 `config.knowledgeZones` 完全分离），`Agent.allSearchZones()` = 用户挂载分区 + 参考分区，引擎查找参考优先；参考分区不参与 `ingest` / `kickAllRAGBackfills` / 图谱与 Wiki 汇总，只在 `close()` / 终止时释放。`AppModel.scheduleReferenceIndexScan()` 首轮立即执行、之后每 15 秒轮询（非首轮受 `canStartIdleWork` 门控），按 `ragDir` 差异整体替换引擎、保留未变化实例，避免轮询期间关闭正在检索的库。
 
 ### 6. 本地模型
 
@@ -582,6 +602,7 @@ docs/软件设计文档.md
 - EPUB 以 spine 文件为章节单位，未按 TOC 锚点二次切章。扫描版 EPUB 仅在「章节文字层低于阈值且含图片」时对该章图片逐页 OCR；纯 CSS 背景图、SVG 矢量图（非 `<image>` 引用）和加密字体渲染的文字不在识别范围内。
 - 子进程未使用 `setsid`，超时/取消通过递归进程树终止实现；极端的双重 fork 守护进程仍可能逃逸。
 - 本地 MLX/ONNX/GGUF 权重未随仓库提供；首次使用需自行下载到 `<workspace>/models/<name>` 或 `~/base-agent/models/<name>`。真实模型推理需在目标机器验证。
+- 自动参考索引分区只导入与当前 ColBERT 模式一致的目录，只参与检索（大纲工具不覆盖），以可写连接打开而非只读挂载；检测为 15 秒轮询而非文件系统事件。完备标记跳扫意味着绕过正常入库直改库造成的缺口不会被自动发现，用「补做向量」强制复核。
 - 定时任务由 App 进程内的 `DispatchSourceTimer` 驱动：应用退出后不会继续执行，系统睡眠期间不触发（唤醒后补跑一次）；规则支持「每 N 分钟」「每天 HH:mm」「每周 X HH:mm」「指定日期 HH:mm」与「N 分钟/小时后一次性」，不支持 cron / 每月 / 农历表达式。无人值守执行时高风险工具按用户创建任务时批准的指令自动放行，请只创建可信任务。
 - 主/辅 LLM 支持 MLX-LM / MLX-VLM / GGUF / ONNX；OCR VLM 支持 MLX / GGUF+mmproj（ONNX VLM 暂无通用图适配）；Embedding / Reranker 支持 ONNX / FastEmbed / MLX / GGUF。FastEmbed 复用 ONNX 运行时及其缓存目录。GGUF 与 ONNX 均在进程内运行，不需要外部 server 或 Python。
 - ONNX LLM 的空 KV 按 float32 + `config.json` 的层数/KV 头数/head_dim 初始化；fp16 past 或非标准 KV 布局的导出会给出明确错误，需要针对性适配。

@@ -15,6 +15,10 @@ struct PotionSentenceSimilarity {
     static let resourceBundleName = "BaseAgent_BaseAgentCore.bundle"
     static let modelFileName = "model.onnx"
     static let dimension = 256
+    /// 单批句数。模型是 model2vec 静态词向量 + attention_mask mean-pool，
+    /// 每句向量与批内其它句子无关。句子按 token 数排序后切批，实测 32 与
+    /// 128 的耗时相当（CPU 推理 + padding 开销抵消了减少 run 次数的收益），
+    /// 保留 32 以降低峰值内存。
     static let batchSize = 32
     static let intraOpThreads = 4
     /// `tokenizer.json` 的 unk id；官方 model2vec 会直接丢弃这些 token。

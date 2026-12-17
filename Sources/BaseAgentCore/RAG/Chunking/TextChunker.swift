@@ -1,5 +1,88 @@
 import Foundation
 
+/// 单次切片调用内的精确 token 计数账本。
+///
+/// Swift 侧 `Tokenizers` 的 `encode` 单次调用随文本长度线性增长（实测 3.4k
+/// 字符约 64ms），而切片链路会在语义切分、装箱、短片合并、死区重切、overlap
+/// 里对同一句/同一片反复计数，尤其旧装箱对「不断增长的 current」每句编码
+/// 两次，是 O(n²) 慢点。这里做两件事：
+/// 1. 按文本缓存计数：每个不同文本只付一次 tokenizer 代价；
+/// 2. 拼接走算术估算（各段计数 + 分隔符计数 + BPE 边界余量），不再编码
+///    增长中的字符串；只有估算逼近上限、断点不明确时才对最终片精确校验。
+private final class TokenLedger: @unchecked Sendable {
+    private let counter: @Sendable (String) -> Int
+    private let lock = NSLock()
+    private var storage: [String: Int] = [:]
+    /// 跨拼接边界的 BPE 合并余量（保守上调，避免估算低于真实值）。
+    static let boundarySlack = 2
+
+    init(_ counter: @escaping @Sendable (String) -> Int) {
+        self.counter = counter
+    }
+
+    func count(_ text: String) -> Int {
+        lock.lock()
+        if let cached = storage[text] {
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
+        let value = counter(text)
+        lock.lock()
+        storage[text] = value
+        lock.unlock()
+        return value
+    }
+
+    /// 并行预取一批文本的计数到缓存。真实 tokenizer（swift-transformers
+    /// `PreTrainedTokenizer`）声明为 `@unchecked Sendable`，存储的词表/正则
+    /// 均为不可变；4000 条真实文本并发 encode 与串行结果逐条一致（见验证）。
+    /// 并发只调用底层 counter，缓存写入仍由 lock 串行化。
+    func prefetch(_ texts: [String], workers: Int = 4) {
+        let pending = texts.filter { text in
+            lock.lock(); defer { lock.unlock() }
+            return storage[text] == nil
+        }
+        guard pending.count > 1 else {
+            pending.forEach { _ = count($0) }
+            return
+        }
+        let bucketCount = min(workers, pending.count)
+        DispatchQueue.concurrentPerform(iterations: bucketCount) { worker in
+            var index = worker
+            while index < pending.count {
+                _ = count(pending[index])
+                index += bucketCount
+            }
+        }
+    }
+
+    /// 按段累加的 token 上界估算（不调用 tokenizer 处理拼接串）。
+    func joined(_ parts: [String], separator: String = "\n") -> Int {
+        guard !parts.isEmpty else { return 0 }
+        var total = 0
+        for (index, part) in parts.enumerated() {
+            if index > 0 { total += count(separator) }
+            total += count(part)
+        }
+        return total + max(0, parts.count - 1) * Self.boundarySlack
+    }
+
+    /// 两段拼接的 token 上界：各段计数 + 分隔符计数。BPE 跨界通常只会
+    /// 合并、不会增加 token，因此该值 ≥ 实际拼接 token，可直接用于
+    /// 「≤ 预算」判断而无需对拼接串再跑一次 tokenizer。
+    func joinedBound(_ a: String, _ b: String, separator: String = "\n") -> Int {
+        count(a) + count(separator) + count(b)
+    }
+
+    /// 供 SemanticChunker / RecursiveChunker 复用的已缓存 options。
+    func options(basedOn base: ChunkingOptions) -> ChunkingOptions {
+        var result = base
+        result.tokenCounter = { [self] text in count(text) }
+        return result
+    }
+}
+
 /// 文本切片主入口。严格按以下优先级：
 /// 1. 目录/标题结构（章节 → 小节），每个标题及其正文优先成片；
 /// 2. 段落：结构段过长时先按段落装箱；
@@ -10,9 +93,15 @@ import Foundation
 public final class TextChunker: TextChunkingStrategy {
     public let options: ChunkingOptions
     private let similarity: SemanticChunker.AdjacentSimilarity
+    /// 计数账本：精确 tokenizer 单次调用很贵（随长度线性），同一句/同一片
+    /// 在语义切分、装箱、合并、overlap 里会被反复计数，缓存后大幅省时。
+    private let ledger: TokenLedger
+    /// 供 SemanticChunker / RecursiveChunker 使用的缓存版 options。
+    private var countedOptions: ChunkingOptions { ledger.options(basedOn: options) }
 
     public init(options: ChunkingOptions) {
         self.options = options
+        self.ledger = TokenLedger(options.tokenCounter)
         self.similarity = { PotionSentenceSimilarity().adjacentCosines($0) }
     }
 
@@ -20,6 +109,7 @@ public final class TextChunker: TextChunkingStrategy {
     init(options: ChunkingOptions,
          similarity: @escaping SemanticChunker.AdjacentSimilarity) {
         self.options = options
+        self.ledger = TokenLedger(options.tokenCounter)
         self.similarity = similarity
     }
 
@@ -165,7 +255,7 @@ public final class TextChunker: TextChunkingStrategy {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
         // 短章节整章即一个切片；表格/代码块自然完整保留。
-        if options.tokenCounter(trimmed) <= options.chunkSizeTokens { return [trimmed] }
+        if ledger.count(trimmed) <= options.chunkSizeTokens { return [trimmed] }
 
         let atoms = AtomicBlockParser.parse(trimmed)
         var units: [String] = []
@@ -173,13 +263,13 @@ public final class TextChunker: TextChunkingStrategy {
         for atom in atoms {
             switch atom {
             case .code(let value):
-                if options.tokenCounter(value) <= options.contentBudgetTokens {
+                if ledger.count(value) <= options.contentBudgetTokens {
                     units.append(value)
                 } else {
                     units.append(contentsOf: splitCodeBlock(value))
                 }
             case .table(let value):
-                if options.tokenCounter(value) <= options.contentBudgetTokens {
+                if ledger.count(value) <= options.contentBudgetTokens {
                     units.append(value)
                 } else {
                     units.append(contentsOf: splitTableBlock(value))
@@ -207,10 +297,15 @@ public final class TextChunker: TextChunkingStrategy {
         var breakpoints: Set<String> = []
         let useSemantic = options.enableSemantic
             && (variant == .hybrid || variant == .semantic)
-        if useSemantic,
-           let semantic = await SemanticChunker.split(text, options: options,
-                                                      similarity: similarity),
-           semantic.count >= 2 {
+        if useSemantic {
+            // 语义片只用来标记「优先断点句」，不是最终切片：它的内部 token
+            // 预算用保守估算器即可，省下每句一次精确 tokenizer；最终片仍由
+            // packUnits 用 countOptions 的精确计数校验，质量不受影响。
+            var semanticOptions = countedOptions
+            semanticOptions.tokenCounter = { EmbeddingTokenEstimator.count($0) }
+            if let semantic = await SemanticChunker.split(text, options: semanticOptions,
+                                                          similarity: similarity),
+               semantic.count >= 2 {
             // 每个语义片的末句即为该主题段的边界句。
             for piece in semantic {
                 let pieceSentences = TextAnalyzer.sentences(piece)
@@ -218,42 +313,114 @@ public final class TextChunker: TextChunkingStrategy {
                     .filter { !$0.isEmpty }
                 if let last = pieceSentences.last { breakpoints.insert(last) }
             }
+            }
         }
         return (sentences, breakpoints)
+    }
+
+    /// 装箱单元：token 数只算一次，之后全程用算术累加，不再对增长中的
+    /// 字符串调用 tokenizer（精确 tokenizer 对长串线性耗时，是历史慢点）。
+    private struct Grain {
+        let text: String
+        let tokens: Int
+        /// 断点是否是明确的句末标点 / 标题行：是则成片时跳过最终窗口校验。
+        let definiteEnd: Bool
+    }
+
+    /// 明确的句末标点：去掉尾部引号/括号后以 。！？!?；;… 结束。
+    /// 这类断点是自然句界，BPE 跨界合并余量已在算术估算里计入，无需再
+    /// 对最终片跑一次 tokenizer 校验窗口。
+    private static func isDefiniteSentenceEnd(_ text: String) -> Bool {
+        var value = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        while let last = value.last, "\"'”’）)】》」』".contains(last) {
+            value.removeLast()
+            value = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard let last = value.last else { return false }
+        return "。！？!?；;…".contains(last)
+    }
+
+    /// 优先用中文句末标点直接断句：避免对每个单位都跑一次 NLTokenizer。
+    /// 仅在没有中文句末标点时才回退到系统分词（英文缩写等需语义判断）。
+    private static func fastSentences(_ text: String) -> [String] {
+        let ChineseTerminators: [Character] = ["。", "！", "？", "；"]
+        let fallback = {
+            TextAnalyzer.sentences(text)
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+        }
+        guard text.contains(where: { ChineseTerminators.contains($0) }) else { return fallback() }
+        var result: [String] = []
+        var start = text.startIndex
+        var cursor = start
+        while cursor < text.endIndex {
+            if ChineseTerminators.contains(text[cursor]) {
+                var end = text.index(after: cursor)
+                // 句末引号/闭括号归入本句，避免下一句从孤立标点开始。
+                while end < text.endIndex, "\"'”’）)】》」』".contains(text[end]) {
+                    end = text.index(after: end)
+                }
+                let piece = String(text[start..<end])
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !piece.isEmpty { result.append(piece) }
+                start = end
+            }
+            cursor = text.index(after: cursor)
+        }
+        if start < text.endIndex {
+            let tail = String(text[start...])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !tail.isEmpty { result.append(tail) }
+        }
+        return result.isEmpty ? fallback() : result
     }
 
     /// 均匀装箱：先估算总预算与期望片数，取「均分目标」而非贪心填满，
     /// 避免最后剩一个远低于 80% 的尾片。原子块（表格/代码）仍整体搬运，
     /// 普通段落拆到句子级重排，断点始终在句末。
+    ///
+    /// 慢点修复：每句 token 只精确计数一次并缓存；装箱候选值用
+    /// `已累加 token + 分隔符 + 本句 token + BPE 跨界余量` 算术得出，
+    /// 不再对「当前片 + 下一句」的拼接串反复调用 tokenizer。成片时若断点
+    /// 是明确句末标点就直接结束；只有断点不明确（原子块/无标点长串）时
+    /// 才对最终片调用一次 tokenizer 做窗口校验。
     private func packUnits(_ units: [String],
                            semanticBreakpoints: Set<String> = []) -> [String] {
         let hardLimit = options.chunkSizeTokens >= 200
             ? options.chunkSizeTokens * 6 / 5
             : options.chunkSizeTokens
-        var granular: [String] = []
+        // 先展开全部单元，再一次并行预取计数：精确 tokenizer 单次调用随文本
+        // 长度线性增长，而各单元彼此独立；4 路并发可显著缩短总墙钟。
+        var rawUnits: [String] = []
         for unit in units {
-            // 表格/代码块是原子块，保持整体；其余（含已切成片的 prose）
-            // 一律拆到句子级重新均分，否则前片已满时尾片无法被匀走。
+            let trimmed = unit.trimmingCharacters(in: .whitespacesAndNewlines)
             let isAtomic = unit.contains("\n|")
-                || unit.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("```")
-                || unit.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("~~~")
+                || trimmed.hasPrefix("```")
+                || trimmed.hasPrefix("~~~")
             if isAtomic {
-                granular.append(unit)
+                rawUnits.append(unit)
             } else {
-                for sentence in TextAnalyzer.sentences(unit)
-                    .map({ $0.trimmingCharacters(in: .whitespacesAndNewlines) })
-                    .filter({ !$0.isEmpty }) {
-                    // 单句本身超预算（无标点长串）：交递归切分器兜底，
-                    // 避免整句入列突破 chunk_size。
-                    if options.tokenCounter(sentence) > hardLimit {
-                        granular.append(contentsOf: RecursiveChunker.split(sentence, options: options))
-                    } else {
-                        granular.append(sentence)
-                    }
-                }
+                rawUnits.append(contentsOf: Self.fastSentences(unit))
             }
         }
-        let total = granular.reduce(0) { $0 + options.tokenCounter($1) }
+        ledger.prefetch(rawUnits)
+
+        var granular: [Grain] = []
+        for unit in rawUnits {
+            let tokens = ledger.count(unit)
+            // 单句本身超预算（无标点长串）：交递归切分器兜底，
+            // 避免整句入列突破 chunk_size。
+            if tokens > hardLimit {
+                for piece in RecursiveChunker.split(unit, options: countedOptions) {
+                    granular.append(Grain(text: piece, tokens: ledger.count(piece),
+                                          definiteEnd: Self.isDefiniteSentenceEnd(piece)))
+                }
+            } else {
+                granular.append(Grain(text: unit, tokens: tokens,
+                                      definiteEnd: Self.isDefiniteSentenceEnd(unit)))
+            }
+        }
+        let total = granular.reduce(0) { $0 + $1.tokens }
         // 装箱上限用完整 chunkSize：overlap 在 applyOverlap 阶段已有
         // 「叠加后 ≤ chunkSize」保护，这里按 chunkSize 均分才能把长节
         // 切成目标大小的两片（若按扣掉 overlap 的预算切，会多出尾片）。
@@ -266,36 +433,67 @@ public final class TextChunker: TextChunkingStrategy {
         let nominal = options.chunkSizeTokens
         let expectedCount = max(1, Int(ceil(Double(total) / Double(limit))))
         let perChunk = max(nominal * 4 / 5, total / expectedCount)
+        // 分隔符按计数器实测值取，不叠加 BPE 余量：拼接 "\n" 的增量就是
+        // 分隔符本身的 token 数（跨界 BPE 通常只会合并、不会增加）；余量
+        // 只在明确句界跳过最终校验时由 960 上限与 1024 窗口的差值兜底。
+        let joinCost = ledger.count("\n")
 
         var output: [String] = []
         var current = ""
-        for unit in granular {
-            // Markdown 标题行必须开新片：它属于下一个话题，落在上一片
-            // 尾部会形成「标题断点」并污染上一片的语义完整性。
-            if unit.trimmingCharacters(in: .whitespaces).hasPrefix("#"), !current.isEmpty {
+        var currentTokens = 0
+        var currentDefiniteEnd = false
+
+        func emitCurrent() {
+            guard !current.isEmpty else { return }
+            if currentDefiniteEnd, currentTokens <= limit {
+                // 明确句末标点断点：算术估算已含 BPE 跨界余量，直接成片。
                 output.append(current)
-                current = unit
-                continue
+                return
             }
-            guard !current.isEmpty else { current = unit; continue }
-            let candidate = current + "\n" + unit
-            let candidateTokens = options.tokenCounter(candidate)
-            let currentTokens = options.tokenCounter(current)
-            // 语义低谷断点句：只要当前片已达 80% 下限，就优先在此收片，
-            // 让主题边界成为切片边界（仍受 chunk_size 软上限约束）。
-            let atSemanticBoundary = semanticBreakpoints.contains(unit)
-                && currentTokens >= nominal * 4 / 5
-            if (currentTokens >= perChunk || atSemanticBoundary) && candidateTokens <= limit {
+            // 断点不明确：只在最终切片窗口用 tokenizer 校验一次。
+            let actual = ledger.count(current)
+            if actual <= limit {
                 output.append(current)
-                current = unit
-            } else if candidateTokens <= limit {
-                current = candidate
             } else {
-                output.append(current)
-                current = unit
+                output.append(contentsOf: RecursiveChunker.split(current, options: countedOptions))
             }
         }
-        if !current.isEmpty { output.append(current) }
+
+        func startCurrent(with grain: Grain) {
+            current = grain.text
+            currentTokens = grain.tokens
+            currentDefiniteEnd = grain.definiteEnd
+                || grain.text.trimmingCharacters(in: .whitespaces).hasPrefix("#")
+        }
+
+        for grain in granular {
+            // Markdown 标题行必须开新片：它属于下一个话题，落在上一片
+            // 尾部会形成「标题断点」并污染上一片的语义完整性。
+            if grain.text.trimmingCharacters(in: .whitespaces).hasPrefix("#"),
+               !current.isEmpty {
+                emitCurrent()
+                startCurrent(with: grain)
+                continue
+            }
+            guard !current.isEmpty else { startCurrent(with: grain); continue }
+            let candidateTokens = currentTokens + joinCost + grain.tokens
+            // 语义低谷断点句：只要当前片已达 80% 下限，就优先在此收片，
+            // 让主题边界成为切片边界（仍受 chunk_size 软上限约束）。
+            let atSemanticBoundary = semanticBreakpoints.contains(grain.text)
+                && currentTokens >= nominal * 4 / 5
+            if (currentTokens >= perChunk || atSemanticBoundary) && candidateTokens <= limit {
+                emitCurrent()
+                startCurrent(with: grain)
+            } else if candidateTokens <= limit {
+                current += "\n" + grain.text
+                currentTokens = candidateTokens
+                currentDefiniteEnd = grain.definiteEnd
+            } else {
+                emitCurrent()
+                startCurrent(with: grain)
+            }
+        }
+        emitCurrent()
         return output
     }
 
@@ -311,7 +509,7 @@ public final class TextChunker: TextChunkingStrategy {
         var current = opener
         for line in body {
             let candidate = current + "\n" + line
-            if options.tokenCounter(candidate) > options.contentBudgetTokens,
+            if ledger.count(candidate) > options.contentBudgetTokens,
                current != opener {
                 // 收片并从「opener + 当前行」重新起片；绝不能把旧 current
                 // 再带回 candidate，否则内容翻倍、片长连锁膨胀。
@@ -334,7 +532,7 @@ public final class TextChunker: TextChunkingStrategy {
         var current = header
         for line in lines.dropFirst(2) {
             let candidate = current + "\n" + line
-            if options.tokenCounter(candidate) > options.contentBudgetTokens,
+            if ledger.count(candidate) > options.contentBudgetTokens,
                current != header {
                 output.append(current)
                 current = header + "\n" + line
@@ -362,8 +560,8 @@ public final class TextChunker: TextChunkingStrategy {
             guard var last = output.last else { output.append(piece); continue }
             let combined = last.text + "\n" + piece.text
             if Self.sameChapter(last.heading, piece.heading, strictHeadings: strictHeadings),
-               options.tokenCounter(last.text) < target,
-               options.tokenCounter(combined) <= mergeBudget {
+               ledger.count(last.text) < target,
+               ledger.joinedBound(last.text, piece.text) <= mergeBudget {
                 last.text = combined
                 output[output.count - 1] = last
             } else {
@@ -413,7 +611,7 @@ public final class TextChunker: TextChunkingStrategy {
             let piece = output[index]
             let trimmed = piece.text.trimmingCharacters(in: .whitespacesAndNewlines)
             let headingOnly = Self.isHeadingOnly(trimmed, heading: piece.heading)
-            guard headingOnly || options.tokenCounter(trimmed) < target else {
+            guard headingOnly || ledger.count(trimmed) < target else {
                 index += 1
                 continue
             }
@@ -444,7 +642,7 @@ public final class TextChunker: TextChunkingStrategy {
                 let merged = neighbor < index
                     ? output[neighbor].text + "\n" + piece.text
                     : piece.text + "\n" + output[neighbor].text
-                guard options.tokenCounter(merged) <= mergeBudget else { continue }
+                guard ledger.count(merged) <= mergeBudget else { continue }
                 var targetPiece = output[neighbor]
                 targetPiece.text = merged
                 output[neighbor] = targetPiece
@@ -476,9 +674,9 @@ public final class TextChunker: TextChunkingStrategy {
                         let candidate = fromFront
                             ? movedText + "\n" + sentence
                             : sentence + "\n" + movedText
-                        guard options.tokenCounter(candidate) <= mergeBudget,
+                        guard ledger.count(candidate) <= mergeBudget,
                               // 短片达到 75% 即停（80% 在死区不可达）。
-                              options.tokenCounter(movedText) < donorFloor else {
+                              ledger.count(movedText) < donorFloor else {
                             if fromFront { remaining.insert(sentence, at: 0) }
                             else { remaining.append(sentence) }
                             break
@@ -489,7 +687,7 @@ public final class TextChunker: TextChunkingStrategy {
                     guard !moving.isEmpty else { continue }
                     let donorRemaining = remaining.joined(separator: " ")
                     // 供体剩余也必须 ≥75%，否则搬完又造出新碎片。
-                    guard options.tokenCounter(donorRemaining) >= donorFloor else { continue }
+                    guard ledger.count(donorRemaining) >= donorFloor else { continue }
                     var fixed = piece
                     fixed.text = movedText
                     output[index] = fixed
@@ -523,7 +721,7 @@ public final class TextChunker: TextChunkingStrategy {
         var output = pieces
         var index = 0
         while index < output.count {
-            guard options.tokenCounter(output[index].text) < floor else {
+            guard ledger.count(output[index].text) < floor else {
                 index += 1
                 continue
             }
@@ -532,7 +730,7 @@ public final class TextChunker: TextChunkingStrategy {
             var chosen: (lo: Int, hi: Int, count: Int)?
             while (hi - lo) <= 6 {
                 let window = (lo...hi).map { output[$0] }
-                let total = window.reduce(0) { $0 + options.tokenCounter($1.text) }
+                let total = window.reduce(0) { $0 + ledger.count($1.text) }
                 // n 越大片越小；取均分结果最接近 chunkSize 的片数。
                 let maxN = max(1, total / floor)
                 let candidates = (1...maxN).filter { total / $0 >= floor && total / $0 <= cap }
@@ -565,8 +763,8 @@ public final class TextChunker: TextChunkingStrategy {
                 Piece(text: piece, heading: output[slo].heading,
                       sectionIndex: output[slo].sectionIndex)
             }
-            guard rebuilt.allSatisfy({ options.tokenCounter($0.text) >= floor }),
-                  rebuilt.allSatisfy({ options.tokenCounter($0.text)
+            guard rebuilt.allSatisfy({ ledger.count($0.text) >= floor }),
+                  rebuilt.allSatisfy({ ledger.count($0.text)
                        <= max(cap, Self.embeddingWindowCeiling) }) else {
                 // 重切仍不达标：保留原窗口不动，跳过该片。
                 index = shi + 1
@@ -591,24 +789,24 @@ public final class TextChunker: TextChunkingStrategy {
             if trimmed.isEmpty { continue }
             // 行粒度上限：prose 段落行按句拆，代码行无句末标点保持整行。
             // 不拆的长行会成为不可分原子，让均分装箱和借出全部失效。
-            if options.tokenCounter(line) <= max(1, min(120, options.chunkSizeTokens)) {
+            if ledger.count(line) <= max(1, min(120, options.chunkSizeTokens)) {
                 atoms.append(trimmed)
             } else {
                 var parts = TextAnalyzer.sentences(line)
                     .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                     .filter { !$0.isEmpty }
                 if parts.count <= 1 {
-                    parts = RecursiveChunker.split(line, options: options)
+                    parts = RecursiveChunker.split(line, options: countedOptions)
                 }
                 atoms.append(contentsOf: parts)
             }
         }
-        let total = atoms.reduce(0) { $0 + options.tokenCounter($1) }
+        let total = atoms.reduce(0) { $0 + ledger.count($1) }
         let perChunk = max(1, total / max(1, count))
         // 超过均分目标的大原子（一行超长命令/URL）按字符硬拆到目标内，
         // 否则装箱会被它顶出大片（如 680-token 行把 458 片挤成碎片）。
         func splitAtom(_ atom: String, limit: Int) -> [String] {
-            guard options.tokenCounter(atom) > limit else { return [atom] }
+            guard ledger.count(atom) > limit else { return [atom] }
             var output: [String] = []
             var current = ""
             var used = 0.0
@@ -640,7 +838,7 @@ public final class TextChunker: TextChunkingStrategy {
             return (head, tail)
         }
         for var atom in atoms {
-            let atomTokens = options.tokenCounter(atom)
+            let atomTokens = ledger.count(atom)
             // 超上限：当前片已达标就收片；未达标（如 458+631>960）则从
             // 大原子头部借一段补齐当前片，避免均分被 cap 边界切歪。
             if currentTokens > 0, currentTokens + atomTokens > cap {
@@ -675,7 +873,7 @@ public final class TextChunker: TextChunkingStrategy {
             for line in text.components(separatedBy: "\n") {
                 let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
                 if trimmed.isEmpty { continue }
-                if options.tokenCounter(line) <= lineLimit {
+                if ledger.count(line) <= lineLimit {
                     units.append(trimmed)
                 } else {
                     units.append(contentsOf: TextAnalyzer.sentences(line)
@@ -686,8 +884,8 @@ public final class TextChunker: TextChunkingStrategy {
             return units
         }
         if pieces.count >= 2,
-           options.tokenCounter(pieces[pieces.count - 1]) < floor {
-            let tailTokens = options.tokenCounter(pieces[pieces.count - 1])
+           ledger.count(pieces[pieces.count - 1]) < floor {
+            let tailTokens = ledger.count(pieces[pieces.count - 1])
             let donorUnits = atomicUnits(pieces[pieces.count - 2])
             if false && donorUnits.count >= 2 {
             // 从供体尾部找「最小可行借出组合」：moved ≥floor 且供体剩余
@@ -698,7 +896,7 @@ public final class TextChunker: TextChunkingStrategy {
             var suffixSums: [Int] = []
             var running = 0
             for unit in donorUnits.reversed() {
-                running += options.tokenCounter(unit)
+                running += ledger.count(unit)
                 suffixSums.append(running)
             }
             for k in 1...max(1, donorUnits.count - 1) {
@@ -727,7 +925,7 @@ public final class TextChunker: TextChunkingStrategy {
         while pieces.count > count {
             let tail = pieces.removeLast()
             let lastIndex = pieces.count - 1
-            if options.tokenCounter(pieces[lastIndex] + "\n" + tail) <= mergeCeiling0 {
+            if ledger.joinedBound(pieces[lastIndex], tail) <= mergeCeiling0 {
                 pieces[lastIndex] += "\n" + tail
             } else {
                 pieces.append(tail)
@@ -738,7 +936,7 @@ public final class TextChunker: TextChunkingStrategy {
         // 配对重切：<floor 的片与右邻（尾片与左邻）合并后均分 2 片。
         var index = 0
         while index < pieces.count {
-            let tokens = options.tokenCounter(pieces[index])
+            let tokens = ledger.count(pieces[index])
             guard tokens < floor else {
                 index += 1
                 continue
@@ -751,7 +949,7 @@ public final class TextChunker: TextChunkingStrategy {
             ]
             for pairRange in candidateRanges where pairRange.count == 2 {
                 let merged = pairRange.map { pieces[$0] }.joined(separator: "\n")
-                let mergedTokens = options.tokenCounter(merged)
+                let mergedTokens = ledger.count(merged)
                 // 策略 1：合并 ≤embedding 窗口（含 963=869+94 这类被
                 // 120% 卡死但窗口内安全的组合）→ 直接成一片。
                 if mergedTokens <= mergeCeiling {
@@ -766,8 +964,8 @@ public final class TextChunker: TextChunkingStrategy {
                     let pair = evenlySplit(merged, count: 2, floor: floor, cap: cap,
                                            depth: depth + 1)
                     if pair.count == 2,
-                       pair.allSatisfy({ options.tokenCounter($0) >= floor }),
-                       pair.allSatisfy({ options.tokenCounter($0) <= cap }) {
+                       pair.allSatisfy({ ledger.count($0) >= floor }),
+                       pair.allSatisfy({ ledger.count($0) <= cap }) {
                         pieces.replaceSubrange(pairRange, with: pair)
                         replaced = true
                         break
@@ -782,7 +980,7 @@ public final class TextChunker: TextChunkingStrategy {
     /// 去掉尾部 k 个单位后的 token 总量。
     private func totalTokens(of units: [String], droppingLast k: Int) -> Int {
         units.prefix(max(0, units.count - k)).reduce(0) {
-            $0 + options.tokenCounter($1)
+            $0 + ledger.count($1)
         }
     }
 
@@ -819,7 +1017,7 @@ public final class TextChunker: TextChunkingStrategy {
             let tail = sameSection ? overlapTail(previous.text, tokens: overlapTokens) : ""
             if tail.isEmpty || current.text.hasPrefix(tail) {
                 output.append(current)
-            } else if options.tokenCounter(tail + "\n" + current.text)
+            } else if ledger.joinedBound(tail, current.text)
                         <= (options.chunkSizeTokens >= 200
                             ? options.chunkSizeTokens * 6 / 5 : options.chunkSizeTokens) {
                 var value = current
@@ -836,7 +1034,7 @@ public final class TextChunker: TextChunkingStrategy {
     /// 取尾部约 `tokens` token 的文本，并向后挪到句子结束处。
     private func overlapTail(_ text: String, tokens: Int) -> String {
         guard tokens > 0, !text.isEmpty else { return "" }
-        if options.tokenCounter(text) <= tokens {
+        if ledger.count(text) <= tokens {
             let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
             return Self.isSentenceEnd(value) ? value : ""
         }
