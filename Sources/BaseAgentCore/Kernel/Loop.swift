@@ -282,6 +282,11 @@ public final class KernelLoop {
     /// 与严格 callSig 体系并存——改分页细节绕过不了这里。
     private var goalSuccessSigs: Set<String> = []
     private var goalSpillNotes: [String: String] = [:]
+    /// 同一「计划签名」的 update_plan(create) 次数：模型会把
+    /// 「create→patch→clear→create」反复当推进（实测同一任务 4 次）。
+    /// 签名 = goal + steps 全文，只有一字不差的重建才算空转；模型根据决策门
+    /// 评审建议删减/补充步骤后签名不同，放行（避免误伤合理的计划修订）。
+    private var planCreateGoals: [String: Int] = [:]
     // ---- 确定性验收门（收尾前）----
     /// 验收断言规格。nil = 未启用：内核行为与接入前完全一致（零 prompt 变化、
     /// 零额外 IO）。由上层按请求注入，不写进配置默认值。
@@ -416,6 +421,7 @@ public final class KernelLoop {
         spillNotesBySig.removeAll()
         goalSuccessSigs.removeAll()
         goalSpillNotes.removeAll()
+        planCreateGoals.removeAll()
         reviewRounds = 0
         reviewCandidate = ""
         ragSearchCount = 0
@@ -1101,7 +1107,17 @@ public final class KernelLoop {
                     session.finishTurn(rec, assistantText: resp.content,
                                        summary: l2Summary(resp.content),
                                        rawContent: resp.rawContent)
-                    log("[kernel] 任务未起步且模型在向用户追问必要信息 → 收下提问，交给用户回答")
+                    // 追问收尾也是一次任务结束：磁盘上的旧计划必须一起清掉，
+                    // 否则下一轮 Agent 从 PlanStore 恢复，用户回答后第一刀
+                    // update_plan(patch) 撞上上个任务的计划（实测 2026-12-18
+                    // 日志：追问书名后回答「病毒星球」，patch 报 no step matched）。
+                    PlanStore.clear(config)
+                    session.appendDigest(
+                        "[边界] 以上摘要均属**已结束的上一任务**背景，且上一轮只是向用户追问信息"
+                        + "（未执行任务）；本条用户消息是回答，请按回答内容开启新任务，"
+                        + "不要沿用旧计划的书名/关键词/目标。")
+                    log("[kernel] 任务未起步且模型在向用户追问必要信息 → 收下提问，"
+                        + "已清旧计划并交下一轮按回答重新规划")
                     exitReason = .done
                     break
                 }
@@ -1413,6 +1429,22 @@ public final class KernelLoop {
                         + "外部网站与本地文件任务请改用 web_scan / file_tools / shell_run 等对应工具。")
                     continue
                 }
+                // 同一「计划签名」反复 create：create→patch→clear→create 是空转，
+                // 不是推进（实测同一任务循环 4 次、2 分钟没给出答案）。patch /
+                // clear 是正常推进不拦；只拦「goal + steps 一字不差的重建」。
+                // 若模型按决策门评审建议修订了步骤，签名不同 → 放行。
+                if let planSig = Self.planCreateSignature(tc),
+                   (planCreateGoals[planSig] ?? 0) >= 1 {
+                    let goal = tc.arguments["goal"]?.stringValue ?? ""
+                    preset[i] = .fail(
+                        "该计划（goal=\(String(goal.prefix(60)))）本次请求已经原样创建过。"
+                        + "反复 create→patch→clear→create 不会推进任务——"
+                        + "要么直接用 update_plan(patch) 在现有计划上推进并给出最终答复，"
+                        + "要么修订步骤（删除复述性步骤、补关键步骤）后重建。"
+                        + "不要一字不差地重建同一个计划。")
+                    log("[kernel] 拦截重复建计划：同一签名已 create 过（\(String(goal.prefix(40)))）")
+                    continue
+                }
                 // 成功过的调用原样重发：结果已在上一轮返回、不会再变。模型常
                 // 「拿到 web_scan 结果却反复重发相同 URL 刷屏」，旧逻辑只给软
                 // 提示，模型无视后连刷 4~5 次才被终止。这里直接拦截，逼它基于
@@ -1578,6 +1610,9 @@ public final class KernelLoop {
                 if i < rawResults.count, rawResults[i].success {
                     successSigs.insert(callSig(tc))
                     if let gs = goalSig(tc) { goalSuccessSigs.insert(gs) }
+                    if let planSig = Self.planCreateSignature(tc) {
+                        planCreateGoals[planSig, default: 0] += 1
+                    }
                 }
             }
             // 验收轨迹：成功标记只在这里拿得到（Session 的 ToolResultRecord 不带），
@@ -2703,6 +2738,24 @@ public final class KernelLoop {
 
     /// 重复/空转判定用的签名：有目标归一用 goalSig，否则退回严格 callSig。
     private func dedupSig(_ tc: ToolCall) -> String { goalSig(tc) ?? callSig(tc) }
+
+    /// update_plan(create) 的「计划签名」：goal + steps 全文（标题/状态/备注）。
+    /// 只有签名完全一致才算「重建同一个计划」；模型按决策门建议修订了步骤
+    /// 则签名不同，放行，避免误伤合理的计划修订。
+    static func planCreateSignature(_ tc: ToolCall) -> String? {
+        guard tc.name == "update_plan",
+              tc.arguments["op"]?.stringValue == "create",
+              let goal = tc.arguments["goal"]?.stringValue, !goal.isEmpty else { return nil }
+        let steps = tc.arguments["steps"]?.arrayValue ?? []
+        let body = steps.map { step -> String in
+            guard let obj = step.objectValue else { return step.jsonString() }
+            let title = obj["title"]?.stringValue ?? ""
+            let status = obj["status"]?.stringValue ?? ""
+            let note = obj["note"]?.stringValue ?? ""
+            return "\(title)|\(status)|\(note)"
+        }.joined(separator: ";;")
+        return "goal=\(goal);steps=\(body)"
+    }
 
     private func trackFailures(_ toolCalls: [ToolCall],
                                _ rawResults: [ToolResult]) -> FailureBatch {

@@ -520,6 +520,70 @@ final class IntentStallLoopTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(state.executed.count, 1)
     }
 
+    /// 同一 goal 反复 create→patch→clear→create 是空转：第 2 次 create 必须被
+    /// 拦截，逼模型在现有计划上推进或直接作答（实测 2026-12-18 日志循环 4 次）。
+    func testSameGoalPlanCreateIsBlocked() async {
+        let state = State()
+        let planCreate = ToolCall(id: "plan-create", name: "update_plan",
+                                  arguments: [
+                                    "op": .string("create"),
+                                    "goal": .string("列出《病毒星球》的所有章节标题"),
+                                    "steps": .array([.object([
+                                        "title": .string("获取目录树"),
+                                        "status": .string("done")])]),
+                                  ])
+        let loop = makeLoop(state, reply: { _ in self.callStream(planCreate) },
+                            maxTurns: 6)
+        _ = await loop.run("列出病毒星球章节", toolsEnabled: true)
+
+        let turns = loop.session.turns
+        let createResults = turns.compactMap { turn -> ToolResultRecord? in
+            turn.toolResults.first { $0.name == "update_plan" }
+        }
+        XCTAssertGreaterThanOrEqual(createResults.count, 2, "应有至少两次 create 调用")
+        let second = createResults[1]
+        XCTAssertTrue(second.content.hasPrefix("ERROR:"),
+                      "同一 goal 第 2 次 create 应被拦截：\(second.content)")
+        XCTAssertTrue(second.content.contains("原样创建过"),
+                      "应提示计划已原样创建过：\(second.content)")
+    }
+
+    /// 计划被判不完整后按评审建议修订步骤再 create：goal 相同但 steps 不同，
+    /// 属于合理重建，不能被「重复建计划」护栏误拦。
+    func testRevisedPlanCreateIsNotBlocked() async {
+        let state = State()
+        let first = ToolCall(id: "plan-1", name: "update_plan",
+                             arguments: [
+                                "op": .string("create"),
+                                "goal": .string("列出《病毒星球》的所有章节标题"),
+                                "steps": .array([.object([
+                                    "title": .string("获取目录树"),
+                                    "status": .string("done")])]),
+                             ])
+        let revised = ToolCall(id: "plan-2", name: "update_plan",
+                               arguments: [
+                                "op": .string("create"),
+                                "goal": .string("列出《病毒星球》的所有章节标题"),
+                                "steps": .array([
+                                    .object(["title": .string("获取目录树"),
+                                             "status": .string("done")]),
+                                    .object(["title": .string("核对章节数量"),
+                                             "status": .string("pending")]),
+                                ]),
+                               ])
+        let loop = makeLoop(state, reply: { index in
+            index == 1 ? self.callStream(first) : self.callStream(revised)
+        }, maxTurns: 6)
+        _ = await loop.run("列出病毒星球章节", toolsEnabled: true)
+
+        let createResults = loop.session.turns.compactMap { turn -> ToolResultRecord? in
+            turn.toolResults.first { $0.name == "update_plan" }
+        }
+        XCTAssertGreaterThanOrEqual(createResults.count, 2, "应有两次 create 调用")
+        XCTAssertFalse(createResults[1].content.hasPrefix("ERROR:"),
+                       "修订了步骤的重建不应被拦截：\(createResults[1].content)")
+    }
+
     /// 动态上下文一次请求只注入首个 THINK 轮：旧实现每个工具循环轮都把
     /// 同一份 ~7.5k 字符重复写进历史，快速吃满 raw 窗口触发提前折叠。
     /// 已注入的轮原样保留（KV 对齐），因此断言的是「每轮当前 user 消息」。

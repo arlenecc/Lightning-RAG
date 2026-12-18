@@ -5703,13 +5703,17 @@ public final class RAGEngine {
                 + (judgeError?.localizedDescription ?? "决策模型未加载"))
         }
 
-        // 二元判定：>= 0.5 即「相关」，不设额外阈值。
+        // 二元判定：>= 0.4 即「相关」（0.8B 判定模型对解释型问句偏保守，
+        // 0.5 容易把能拼出答案的切片全判不相关；先降到 0.4 观察）。
+        let relevanceThreshold = 0.4
+        let scoreList = scores.map { String(format: "%.3f", $0) }.joined(separator: ", ")
         let kept = citations.enumerated().compactMap { offset, citation -> RAGCitation? in
-            if judged && scores[offset] < 0.5 { return nil }
+            if judged && scores[offset] < relevanceThreshold { return nil }
             return citation
         }
         guard !kept.isEmpty else {
-            AgentLog.info("[rag] 相关度过滤：\(citations.count) 条全部不相关，返回未找到")
+            AgentLog.info("[rag] 相关度过滤：\(citations.count) 条全部不相关"
+                + "（阈值 \(relevanceThreshold)，判定分数=[\(scoreList)]），返回未找到")
             // 关键：maxScore 是「过滤前」的向量/重排分数，全部被判不相关时必须
             // 归零。否则内核 Loop 读到 maxScore > 0.5 会置 ragHighConfidence，
             // 认为「检索已找到材料」而放行收尾——模型拿着"未找到"的空结果
