@@ -388,6 +388,16 @@ public struct AgentConfig: Sendable {
     /// 切片长度计数模式：`characters`（默认，按字符数切，零 tokenizer 调用）
     /// 或 `tokens`（调用 embedding 精确 tokenizer 按真实 token 切）。
     public var ragChunkCountingMode: String = "characters"
+    /// 语义分片用的句子相似度模型：`blink`（默认，blink-multilingual-64M
+    /// ONNX int8）或 `potion`（potion-multilingual-128M int4）。两者都是
+    /// model2vec 静态词向量；blink 相邻句相似度整体更低，其阈值下限用 0.05。
+    public var ragSemanticModel: String = "blink"
+    /// 稀疏离线检索通道开关（shimmer-multilingual ONNX int8）。默认关闭，
+    /// 不影响现有 FTS5 + 向量 RRF 检索；开启后可由 RAGEngine 构建/查询
+    /// shimmer 稀疏切片索引，供后续应用内离线检索与证据检索使用。
+    public var ragShimmerEnabled: Bool = false
+    /// shimmer 模型目录。为空时按环境变量 / 应用 models 目录 / 配置目录解析。
+    public var ragShimmerModelPath: String = ""
     /// 默认 jina-embeddings-v5-text-nano（MLX int4）：768 原生维，
     /// 业务固定取前 128 维并重新归一化；查询 / 切片分别使用
     /// `Query: ` / `Document: ` 前缀，8192 上下文。
@@ -957,6 +967,11 @@ public struct AgentConfig: Sendable {
         if let v = string("rag_chunk_counting_mode"), ["characters", "tokens"].contains(v) {
             ragChunkCountingMode = v
         }
+        if let v = string("rag_semantic_model"), ["blink", "potion"].contains(v) {
+            ragSemanticModel = v
+        }
+        if let v = bool("rag_shimmer_enabled") { ragShimmerEnabled = v }
+        if let v = string("rag_shimmer_model_path") { ragShimmerModelPath = v }
         if let v = int("rag_ingest_concurrency") {
             ragIngestConcurrency = min(max(1, v), 10)
         }
@@ -1556,6 +1571,9 @@ public struct AgentConfig: Sendable {
             "rag_chunk_size": ragChunkSize, "rag_chunk_overlap": ragChunkOverlap,
             "rag_semantic_chunking": ragSemanticChunking,
             "rag_chunk_counting_mode": ragChunkCountingMode,
+            "rag_semantic_model": ragSemanticModel,
+            "rag_shimmer_enabled": ragShimmerEnabled,
+            "rag_shimmer_model_path": ragShimmerModelPath,
             "rag_ingest_concurrency": ragIngestConcurrency,
             "rag_verify_fingerprint": ragVerifyFingerprint,
             "rag_mode": ragMode,

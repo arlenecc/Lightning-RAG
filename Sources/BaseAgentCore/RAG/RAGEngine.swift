@@ -586,6 +586,9 @@ public final class RAGEngine {
     /// wiki 模式（ragMode == "wiki"）的检索与构建都走它，与向量库完全解耦。
     private var wikiStore: WikiStore?
     private let wikiLock = NSLock()
+    /// shimmer 稀疏离线检索通道（惰性，默认配置关闭）。
+    private var shimmerRetriever: ShimmerSparseRetriever?
+    private let shimmerLock = NSLock()
 
     /// wiki 数据目录（词条 markdown、_index.md、wiki.db 都在其中）。
     public var wikiDirectory: String {
@@ -3665,8 +3668,10 @@ public final class RAGEngine {
         // 9：语义切片改为 CJK 无空格拼接 + 弱边界短片合并。
         // 10：语义切片相似度改用内置 ONNX 模型（CPU）。
         // 11：语义切片模型更换为 potion-multilingual-128M int4（无 512 token 上限）。
+        // 12：语义切片模型可配置（blink / potion）；切换必须触发逐文件重建，
+        //     否则旧模型的切片会被当作「文件未变化」继续沿用。
         var fields: [(String, String)] = [
-            ("pipeline_version", "11"),
+            ("pipeline_version", "12"),
             ("pdf_engine", config.ragPDFEngine.rawValue),
             ("epub_ocr_engine", config.ragEPUBOCREngine.rawValue),
             ("ocr_engine", config.ragOCREngine),
@@ -3686,6 +3691,8 @@ public final class RAGEngine {
                 // 文档侧 token 剪枝改变了 token 序列与量化残差；v1 起旧库必须
                 // 重建，避免新旧编码混用导致 MaxSim 分数不可比。
                 ("colbert_token_prune", "1"),
+                // 极速模式同样用语义模型切大分片，模型切换必须重建。
+                ("semantic_model", config.ragSemanticModel.lowercased()),
             ])
             return fields.map { "\($0.0)=\($0.1)" }.joined(separator: "\n")
         }
@@ -3697,6 +3704,9 @@ public final class RAGEngine {
             // 语义切片开关会改变切片边界：不进签名的话，切换后旧切片会被
             // 当作「文件未变化」继续沿用，设置等于没生效。
             ("semantic_chunking", String(config.ragSemanticChunking)),
+            // 语义模型切换会改变断点：blink 与 potion 的相似度尺度不同，
+            // 不进签名会让切换设置后旧切片继续沿用。
+            ("semantic_model", config.ragSemanticModel.lowercased()),
             // embedding 后端 / 权重目录决定向量语义与可用窗口（切片收口上限），
             // 换后端后旧向量必须重算。
             ("embedding_backend", AgentConfig.normalizeEmbeddingBackend(
@@ -4970,6 +4980,49 @@ public final class RAGEngine {
         guard let hashIndex = docID.lastIndex(of: "#") else { return fallback }
         let suffix = docID[docID.index(after: hashIndex)...]
         return Int(suffix) ?? fallback
+    }
+
+    // MARK: - Shimmer sparse retrieval (opt-in)
+
+    private func makeShimmerRetriever() throws -> ShimmerSparseRetriever {
+        guard config.ragShimmerEnabled else {
+            throw AgentError.storage("shimmer 检索未启用（rag_shimmer_enabled=false）")
+        }
+        shimmerLock.lock()
+        defer { shimmerLock.unlock() }
+        if let shimmerRetriever { return shimmerRetriever }
+        let retriever = try ShimmerSparseRetriever(config: config, indexPath: indexDBPath)
+        shimmerRetriever = retriever
+        return retriever
+    }
+
+    /// Number of indexed shimmer document vectors for the current model.
+    public func shimmerIndexedCount() throws -> Int {
+        try makeShimmerRetriever().indexedCount()
+    }
+
+    /// Build/refresh the offline shimmer sparse index from the `chunks` table.
+    /// Explicit call: ingestion does not silently pay this cost.
+    @discardableResult
+    public func rebuildShimmerIndex(
+        progress: ((Int, Int) -> Bool)? = nil
+    ) throws -> Int {
+        try makeShimmerRetriever().rebuildIndex { done, total in
+            progress?(done, total) == true
+        }
+    }
+
+    /// Remove stored shimmer vectors for the current model.
+    public func clearShimmerIndex() throws {
+        try makeShimmerRetriever().clearIndex()
+    }
+
+    /// Offline evidence retrieval via shimmer. Returns hydrated chunks with
+    /// `score` set to the sparse query/document dot product.
+    public func shimmerSearch(query: String, topK: Int = 3,
+                              sourceContains: String? = nil) throws -> [SearchHit] {
+        try makeShimmerRetriever().search(query: query, topK: topK,
+                                      sourceContains: sourceContains)
     }
 
     public func search(query: String, topK: Int = 3,

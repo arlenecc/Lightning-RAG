@@ -102,7 +102,10 @@ public final class TextChunker: TextChunkingStrategy {
     public init(options: ChunkingOptions) {
         self.options = options
         self.ledger = TokenLedger(options.tokenCounter)
-        self.similarity = { PotionSentenceSimilarity().adjacentCosines($0) }
+        // 语义模型由配置决定（blink / potion）；测试注入的 init 不受影响。
+        var config = AgentConfig()
+        config.ragSemanticModel = options.semanticModel
+        self.similarity = SemanticSimilarity.make(config: config)
     }
 
     /// 测试注入相似度实现，避免依赖内置模型。

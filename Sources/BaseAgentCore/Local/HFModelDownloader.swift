@@ -528,15 +528,39 @@ public enum RequiredModelCatalog {
             add(kind: "OCR", registryKind: .vlm, value: value)
         }
         if config.ragSemanticChunking {
-            // 语义切片模型：发布包不带，从仓库 int4/ 子目录下载并剥前缀，
-            // 落点与加载查找保持一致。
-            let dir = PotionSentenceSimilarity.modelDirectory()
-                ?? PotionSentenceSimilarity.downloadDirectory()
+            // 语义切片模型：默认 blink（单文件 ONNX int8），仅显式配置
+            // potion 时才下载旧的 potion int4 模型。落点与运行时查找同源。
+            if config.ragSemanticModel.lowercased() == "potion" {
+                let dir = PotionSentenceSimilarity.modelDirectory()
+                    ?? PotionSentenceSimilarity.downloadDirectory()
+                out.append(RequiredModel(
+                    kind: "语义切片",
+                    repo: "\(HFModelDownloader.repoOwner)/potion-multilingual-128M-onnx",
+                    directory: dir,
+                    subpath: "int4"))
+            } else {
+                let dir = BlinkStaticEmbedding.modelDirectory()
+                    ?? BlinkStaticEmbedding.downloadDirectory()
+                out.append(RequiredModel(
+                    kind: "语义切片",
+                    repo: "\(HFModelDownloader.repoOwner)/blink-multilingual-64M-onnx-int8",
+                    directory: dir,
+                    // 只下载运行时真正读取的 model.onnx（64MB）与 tokenizer.json；
+                    // 仓库里的 README / config / python 示例不需要。
+                    allowedWeightNames: ["model.onnx"]))
+            }
+        }
+        if config.ragShimmerEnabled {
+            // 稀疏离线检索模型：只在用户启用该能力时下载。落点与运行时解析同源，
+            // 只拉 model.onnx + tokenizer.json（config.json 等小 json 随清单放行），
+            // 不拉仓库里的原版 safetensors / 脚本。
+            let dir = ShimmerSparseEmbedding.resolveDirectory(config: config)
+                ?? ShimmerSparseEmbedding.downloadDirectory(config: config)
             out.append(RequiredModel(
-                kind: "语义切片",
-                repo: "\(HFModelDownloader.repoOwner)/potion-multilingual-128M-onnx",
+                kind: "稀疏检索",
+                repo: "\(HFModelDownloader.repoOwner)/shimmer-multilingual-onnx-int8",
                 directory: dir,
-                subpath: "int4"))
+                allowedWeightNames: ["model.onnx"]))
         }
         if config.colbertReaderEnabled {
             // 检索阅读模式：ColBERT 多向量模型，运行时只加载 model_int8.onnx。

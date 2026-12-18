@@ -36,7 +36,8 @@ struct SemanticChunker {
             }
         }
 
-        let threshold = adaptiveThreshold(similarities, fallback: options.semanticThreshold)
+        let threshold = adaptiveThreshold(similarities, fallback: options.semanticThreshold,
+                                          floor: options.semanticThresholdFloor)
         let budget = max(1, options.chunkSizeTokens)
         var pieces: [Piece] = []
         var current: [String] = []
@@ -190,13 +191,15 @@ struct SemanticChunker {
 
     /// 用相似度分布的低分位作为断点阈值：语义切分关心「相对低谷」，
     /// 固定阈值在长文档/短句上会要么切得过碎、要么完全不断。
-    /// 取样本 25 分位（下标按 n-1 计）；floor 0.15 避免低相似度模型
-    /// （如 potion 的余弦整体偏低）把普通相邻句也当作主题边界。
-    private static func adaptiveThreshold(_ values: [Double], fallback: Double) -> Double {
+    /// 取样本 25 分位（下标按 n-1 计）；floor 由 options 提供：
+    /// potion 等整体偏低的模型用 0.15 兜底，blink 等相似度尺度更低的模型
+    /// 应用更低值（如 0.05），否则大量句子被误判为主题边界。
+    private static func adaptiveThreshold(_ values: [Double], fallback: Double,
+                                          floor: Double) -> Double {
         guard values.count >= 4 else { return fallback }
         let sorted = values.sorted()
         let index = max(0, min(sorted.count - 1,
                               Int(Double(sorted.count - 1) * 0.25)))
-        return max(0.15, min(fallback, sorted[index]))
+        return max(floor, min(fallback, sorted[index]))
     }
 }

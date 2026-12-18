@@ -225,6 +225,7 @@ final class SearchEngine {
     func addMarkdown(_ text: String, source: String, title: String? = nil, bits: Int = 4,
                      sourceKey: String? = nil,
                      similarity: (([String]) -> [Double]?)? = nil,
+                     similarityFloor: Double = 0.15,
                      shouldCancel: (() -> Bool)? = nil,
                      progress: ((Int, Int) -> Void)? = nil,
                      timing: ((String, Double) -> Void)? = nil) throws -> Int {
@@ -238,8 +239,10 @@ final class SearchEngine {
         let addStarted = Date()
         // 边界优先落在语义低谷（相邻句向量余弦最低处），模型不可用时
         // 自动回退词法相似度；切片边界始终在句子/原子边界上。
+        var chunkOptions = options
+        chunkOptions.similarityFloor = similarityFloor
         let chunks = try Chunker.split(text, sourceName: docTitle,
-                                       similarity: similarity, options: options)
+                                       similarity: similarity, options: chunkOptions)
         let chunkingTime = Date().timeIntervalSince(addStarted)
         timing?("chunking", chunkingTime)
         guard !chunks.isEmpty else { throw DocSearchError.chunking("没有产生任何切片") }

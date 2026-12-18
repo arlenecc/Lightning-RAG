@@ -64,12 +64,13 @@ swift test --disable-sandbox
 scripts/package-app.sh release && scripts/package-dmg.sh
 ```
 
-只产出单一形态：应用本体不含任何内置模型，potion 语义切片 / jina embedding /
-jina reranker 均在首次启动时从 hf-mirror 自动下载；cppjieba 词典（约 13MB）随 App
+只产出单一形态：应用本体不含任何内置模型，语义切片（blink / potion）、jina embedding /
+jina reranker 均在首次启动时从 hf-mirror 自动下载；启用 shimmer 稀疏检索时再从
+`arlenecc/shimmer-multilingual-onnx-int8` 下载其 ONNX int8 模型。cppjieba 词典（约 13MB）随 App
 内置，不参与下载。主模型、辅助模型与 OCR 需在配置中指定本地模型路径。按「打包 App
-→ 打包 DMG」顺序构建，当前发布标签 `v1.5.12` 对应的验证产物为
-`dist/Lightning-RAG-1.5.12.dmg`（约 44MB）。两个脚本的默认 `VERSION` 仍是 `1.4.17`，
-发布时建议显式传 `VERSION=1.5.12`，也可通过 `package-dmg.sh` 的参数覆盖。
+→ 打包 DMG」顺序构建，当前发布标签 `v1.5.14` 对应的验证产物为
+`dist/Lightning-RAG-1.5.14.dmg`（约 44MB）。两个脚本的默认 `VERSION` 仍是 `1.4.17`，
+发布时建议显式传 `VERSION=1.5.14`，也可通过 `package-dmg.sh` 的参数覆盖。
 本地 ORT checkout 构建还需 `ORT_POD_LOCAL_PATH=onnxruntime.xcframework` 与
 `ORT_EXTENSIONS_POD_LOCAL_PATH=onnxruntime_extensions.xcframework`。
 
@@ -146,7 +147,12 @@ HTML 与 Office 解析另有专项覆盖：HTML 保存页的本地 iframe / fram
 
 **自定义 system prompt**：首次启动会在 `<workspace>/assets/system_prompt.txt` 写出内置的 `BASE_SYSTEM_PROMPT`；之后每次启动读取该文件并替换内置提示词，可直接用文本编辑器调整模型行为规则，**重启（或重新应用配置）后生效**（会话期间保持不变，以免 system 前缀抖动使 KV cache 反复重建）。文件内容空白或不可读时本次回退内置提示词，且不会覆盖文件。它替换的是协议主体，L0 META-SOP 与 L1 全局索引仍按多级记忆机制追加在其后；轻量轮（纯寒暄/能力问询）使用内核的极简提示，不受该文件影响。内置提示词中的 `<summary>` 标签、`rag_tools(op="outline")` 起手式、工具状态词等是内核回注与测试的硬依赖，建议在原文基础上调整，不要整段删除。
 
-**v1.5.12（当前）**：回填完备标记消除启动/同步全表补扫 + 参考索引分区自动发现 + 设置窗口路径选择修复。
+**v1.5.14（当前）**：blink 语义切片默认化 + shimmer 稀疏离线检索通道 + 条件模型自动下载。
+- **blink 语义切片**：语义分片模型可配置为 `blink`（默认，单文件 ONNX int8）或 `potion`；相似度阈值下限按模型区分（blink 0.05 / potion 0.15），模型切换进入切片签名，避免旧切片被沿用。
+- **shimmer 稀疏检索**：新增 `ShimmerSparseEmbedding` / `ShimmerSparseRetriever`，支持 query/document 非对称稀疏编码、按 rowid 持久化 CSR 稀疏向量、离线点积检索与来源过滤。`rag_shimmer_enabled` 默认关闭，不改变现有 FTS5 BM25 / 向量 RRF / rerank 路径；启用后由 `RAGEngine.rebuildShimmerIndex()` 与 `RAGEngine.shimmerSearch()` 显式调用。
+- **shimmer 自动下载**：`rag_shimmer_enabled=true` 时从 `arlenecc/shimmer-multilingual-onnx-int8` 下载 `model.onnx` + `tokenizer.json` + 小 JSON；显式 `rag_shimmer_model_path` 或 `BASE_AGENT_SHIMMER_MODEL` 决定落点与运行时解析。
+
+**v1.5.12**：回填完备标记消除启动/同步全表补扫 + 参考索引分区自动发现 + 设置窗口路径选择修复。
 - **回填完备标记**（v1.5.11 引入，v1.5.12 加固）：分区库 `meta.vector_backfill_complete` 用「索引指纹 | 切片数 | 二值状态」签名表达「无未入队的向量缺口」；启动 `kickBackfill()`、后台空闲补扫与同步末尾命中签名即跳扫。写入常规切片（`enqueuePending=true`）时保留并刷新签名，决策/wiki 的无入队写入才清标记，扫描无缺口即落标记（pending 未排空也不再重复扫）；慢扫描输出耗时日志便于诊断。大库不再每次启动卡数分钟。
 - **参考索引分区自动发现**（v1.5.12）：`ReferenceIndexDiscovery` 扫描 `<workspace>/rag_data` 子目录，只读校验后经 `ReferenceIndexRegistry` 注入 `Agent`；`RAGEngine.ragDirOverride` 让导入分区脱离源目录路径哈希。参考分区只进 `multiZoneSearch` / `decisionMultiZoneSearch` 与分区总览，citation id 带 `ref:` 前缀；不写用户配置、不参与同步/回填/图谱/Wiki，忙时不做目录 IO，目录消失自动移除并关闭引擎。
 - **设置窗口路径选择**（v1.5.12）：`NSOpenPanel` 改为视图树捕获的真实窗口挂 sheet，优先捕获窗口/点击所在窗口，标题匹配与 keyWindow 仅兜底，父窗已有 sheet 时退化为独立面板并主动前置；日志输出父窗标题与展示方式。修复「点击选择…没反应」再次复发。

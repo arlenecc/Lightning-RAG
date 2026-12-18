@@ -205,13 +205,14 @@ public final class ColBERTReaderService: @unchecked Sendable {
         let encoded = markdown.count
         let started = Date()
         var lastLogAt = Date.distantPast
-        // 语义切片：与普通 RAG 共用 potion-multilingual-128M（int4 ONNX）静态词向量，
+        // 语义切片：与普通 RAG 共用配置选定的语义模型（默认 blink），
         // 在相邻句相似度低谷处断开；模型不可用时切片器自动回退词法相似度。
-        let similarity = PotionSentenceSimilarity().adjacentCosines
+        let similarity = SemanticSimilarity.make(config: config)
         return try engine.ingest(
             markdown: markdown, source: source, title: title,
             sourceKey: sourceKey(source), options: options,
             similarity: similarity,
+            similarityFloor: SemanticSimilarity.thresholdFloor(config),
             shouldCancel: shouldCancel,
             progress: { done, total in
                 let now = Date()
@@ -282,7 +283,7 @@ public final class ColBERTReaderService: @unchecked Sendable {
         let engine = try ensureEngineInstance()
         opLock.lock()
         defer { opLock.unlock() }
-        let similarity = PotionSentenceSimilarity().adjacentCosines
+        let similarity = SemanticSimilarity.make(config: config)
         // doc_id 前缀必须与 delete/chunkCount 的 sourceKey(source) 一致（SHA256 前 8 字节），
         // 否则按来源删除/计数永远匹配不到，孤儿残留 + 未变化文件反复重做。
         let key = sourceKey(source)
@@ -290,6 +291,7 @@ public final class ColBERTReaderService: @unchecked Sendable {
                                           title: title, sourceKey: key,
                                           bits: config.colbertQuantBits,
                                           similarity: similarity,
+                                          similarityFloor: SemanticSimilarity.thresholdFloor(config),
                                           shouldCancel: shouldCancel)
     }
 

@@ -142,12 +142,13 @@ public final class ColBERTReaderEngine {
                        sourceKey: String? = nil,
                        options: ColBERTReaderOptions,
                        similarity: (([String]) -> [Double]?)? = nil,
+                       similarityFloor: Double = 0.15,
                        shouldCancel: (() -> Bool)? = nil,
                        progress: ((Int, Int) -> Void)? = nil) throws -> Int {
         try engine().addMarkdown(markdown, source: source, title: title,
                                  bits: options.quantBits, sourceKey: sourceKey,
-                                 similarity: similarity, shouldCancel: shouldCancel,
-                                 progress: progress)
+                                 similarity: similarity, similarityFloor: similarityFloor,
+                                 shouldCancel: shouldCancel, progress: progress)
     }
 
     /// 只写正文 + FTS + pending，不编码、不依赖模型。供同步时「文本入库即完成」。
@@ -156,11 +157,14 @@ public final class ColBERTReaderEngine {
     public func ingestTextsOnly(markdown: String, source: String, title: String? = nil,
                                 sourceKey: String? = nil, bits: Int = 4,
                                 similarity: (([String]) -> [Double]?)? = nil,
+                                similarityFloor: Double = 0.15,
                                 shouldCancel: (() -> Bool)? = nil) throws -> Int {
-        try SearchEngine.addMarkdownTextsOnly(
+        var chunkOptions = ChunkOptions()
+        chunkOptions.similarityFloor = similarityFloor
+        return try SearchEngine.addMarkdownTextsOnly(
             db, text: markdown, source: source, title: title,
-            bits: bits, sourceKey: sourceKey, similarity: similarity,
-            shouldCancel: shouldCancel)
+            bits: bits, sourceKey: sourceKey, options: chunkOptions,
+            similarity: similarity, shouldCancel: shouldCancel)
     }
 
     /// 后台回填一批待编码切片：取 pending → 编码 → 量化 → 写向量表并出队。

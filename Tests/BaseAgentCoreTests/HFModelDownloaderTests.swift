@@ -115,9 +115,11 @@ final class HFModelDownloaderTests: XCTestCase {
         // 命中源码资源 bundle（视为就绪），按其就绪状态折算期望值。
         let all = RequiredModelCatalog.models(for: config)
         let missing = RequiredModelCatalog.missingModels(for: config)
-        let potion = try! XCTUnwrap(all.first { $0.kind == "语义切片" })
-        XCTAssertEqual(potion.repo, "arlenecc/potion-multilingual-128M-onnx")
-        XCTAssertEqual(potion.subpath, "int4")
+        let semantic = try! XCTUnwrap(all.first { $0.kind == "语义切片" })
+        // 默认语义切片模型已切换为 blink 单文件 ONNX int8；potion 仍可显式配置。
+        XCTAssertEqual(semantic.repo, "arlenecc/blink-multilingual-64M-onnx-int8")
+        XCTAssertNil(semantic.subpath)
+        XCTAssertEqual(semantic.allowedWeightNames, ["model.onnx"])
         let readyCount = all.filter { RequiredModelCatalog.isComplete($0) }.count
         XCTAssertEqual(missing.count, all.count - readyCount)
 
@@ -139,6 +141,42 @@ final class HFModelDownloaderTests: XCTestCase {
         let after = RequiredModelCatalog.missingModels(for: config)
         XCTAssertFalse(after.contains { $0.kind == "Embedding" })
         XCTAssertEqual(after.count, missing.count - 1)
+    }
+
+    /// shimmer 稀疏检索模型：只有启用该能力时才进入自动下载清单；
+    /// 显式配置路径既是运行时查找路径，也是下载落点。
+    func testShimmerCatalogRequiresOptIn() throws {
+        var config = AgentConfig()
+        config.workspace = NSTemporaryDirectory()
+            + "/hf-shimmer-\(UUID().uuidString)"
+        defer { try? FileManager.default.removeItem(atPath: config.workspace) }
+        let repo = "arlenecc/shimmer-multilingual-onnx-int8"
+        XCTAssertFalse(RequiredModelCatalog.models(for: config)
+            .contains { $0.repo == repo })
+
+        config.ragShimmerEnabled = true
+        let target = URL(fileURLWithPath: config.workspace)
+            .appendingPathComponent("shimmer", isDirectory: true)
+        config.ragShimmerModelPath = target.path
+
+        let model = try XCTUnwrap(RequiredModelCatalog.models(for: config)
+            .first { $0.repo == repo })
+        XCTAssertEqual(model.kind, "稀疏检索")
+        XCTAssertEqual(model.directory.standardizedFileURL.path,
+                       target.standardizedFileURL.path)
+        XCTAssertNil(model.subpath)
+        XCTAssertEqual(model.allowedWeightNames, ["model.onnx"])
+        XCTAssertTrue(model.requiresTokenizer)
+
+        let files: [HFModelDownloader.FileEntry] = [
+            .init(path: "model.onnx", size: 31_438_076),
+            .init(path: "model.safetensors", size: 26_162_584),
+            .init(path: "tokenizer.json", size: 7_417_392),
+            .init(path: "config.json", size: 342),
+            .init(path: "README.md", size: 4_500),
+        ]
+        let scoped = RequiredModelCatalog.scopedFiles(for: model, in: files)
+        XCTAssertEqual(scoped.map(\.path), ["model.onnx", "tokenizer.json", "config.json"])
     }
 
     /// lite 打包把模型放进 App bundle 的 `Contents/Resources/models`：
