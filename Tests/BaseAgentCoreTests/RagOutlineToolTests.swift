@@ -119,6 +119,8 @@ final class RagOutlineToolTests: XCTestCase {
         XCTAssertTrue(result.output.contains("全书内容概括。"))
         XCTAssertTrue(result.output.contains("摘要1：本节介绍主题1。"))
         XCTAssertTrue(result.output.contains("章节摘要进度: 3/3"))
+        XCTAssertTrue(result.output.contains("目录树:"), "纯目录树应始终输出")
+        XCTAssertTrue(result.output.contains("\"title\""), "目录树应为 JSON 纯标题结构")
     }
 
     /// 结构化格式应信任解析器标题，避免把 HTML/Word 的有序列表项当成章节；
@@ -181,7 +183,7 @@ final class RagOutlineToolTests: XCTestCase {
         XCTAssertTrue(result.success, result.error)
         XCTAssertTrue(result.output.contains("章节摘要进度: 2/3"))
         XCTAssertTrue(result.output.contains("后台仍在补充"))
-        XCTAssertTrue(result.output.contains("内容概览"))
+        XCTAssertTrue(result.output.contains("目录树:"), "无全书摘要时仍应输出纯目录树")
         XCTAssertFalse(result.output.contains("全书摘要:"))
     }
 
@@ -261,7 +263,7 @@ final class RagOutlineToolTests: XCTestCase {
         let tool = RagOutlineTool(config: config, engine: engine)
         let result = try await tool.run(["book_name": .string("book.md")])
         XCTAssertTrue(result.success, result.error)
-        XCTAssertTrue(result.output.contains("内容摘要:"), result.output)
+        XCTAssertTrue(result.output.contains("目录树:"), result.output)
         XCTAssertTrue(result.output.contains("第一章"), result.output)
         XCTAssertTrue(result.output.contains("第二章"), result.output)
     }

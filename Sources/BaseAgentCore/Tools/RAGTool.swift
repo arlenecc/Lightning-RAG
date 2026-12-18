@@ -244,29 +244,25 @@ public final class RagOutlineTool: AgentTool {
         var lines = ["文档: \(record.docName)", "文档 ID: \(record.docID)"]
         lines.append("章节摘要进度: \(completed)/\(total)（\(state)）")
 
+        // ① 干净完整的纯目录树（JSON，只有 level/title，无章节摘要）。
+        // 无论全书摘要/章节摘要是否就绪都始终输出，且排在最前——回答
+        // 「有哪些章节」只需要它，不应依赖混排了大段摘要的章节结构树。
+        let catalog = record.chapters.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !catalog.isEmpty {
+            lines.append("")
+            lines.append("目录树:")
+            lines.append(String(catalog.prefix(20_000)))
+        }
+
+        // ② 全书摘要：有则输出原文。没有时不再用「内容概览/内容摘要」顶替
+        // 摘要位——那些内容是章节摘要的拼贴，会和 ③ 的章节结构树重复。
         if let book = enriched.bookSummary, !book.summary.isEmpty {
             lines.append("")
             lines.append("全书摘要:")
             lines.append(book.summary)
-        } else if !summaries.isEmpty {
-            lines.append("")
-            lines.append("内容概览（基于已完成章节摘要）:")
-            for summary in summaries.prefix(20) where !summary.summary.isEmpty {
-                lines.append("- [\(summary.heading)] \(summary.summary)")
-            }
-            if summaries.count > 20 {
-                lines.append("…（仅显示前 20 章摘要）")
-            }
-        } else {
-            let digest = enriched.repairedTOC
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            if !digest.isEmpty {
-                lines.append("")
-                lines.append("内容摘要:")
-                lines.append(String(digest.prefix(20_000)))
-            }
         }
 
+        // ③ 混排章节树（每章标题 + 该章摘要），用于回答某章具体讲什么。
         let tree = chapterTree(enriched, summaries: summaries)
         if !tree.isEmpty {
             lines.append("")

@@ -363,9 +363,9 @@ public struct AgentConfig: Sendable {
     /// 取较小值生效：默认 12000 让 RAG 结果不会被内核二次静默截断。
     public var kernelMaxToolChars: Int = 12_000
     /// RAG 工具结果「进历史 / KV 前缀」的额外收紧上限（字符）。0 表示不额外收紧，
-    /// 沿用 L1 的 `kernelMaxToolChars`。RAG 结果通常 bulky，单独收紧只保留最相关
-    /// 头部、丢弃尾部，避免几千字符的结果把历史 / KV 前缀撑大、拖慢后续每轮生成。
-    public var kernelRagHistoryChars: Int = 2_000
+    /// 沿用 L1 的 `kernelMaxToolChars`。outline 结果要同时容纳完整目录树与全书摘要，
+    /// 默认 4000；再小会把大部头的章节目录尾部或全书摘要截掉，诱发 spill 回读绕圈。
+    public var kernelRagHistoryChars: Int = 4_000
     /// `<earlier_context>` 保留的折叠摘要行数上限（含 1 行「更早轮已省略」标记）。
     /// 默认 20：超过 20 轮的历史摘要对当前任务作用有限，而折叠周期内还有
     /// 8~10 轮原文窗口，20 条摘要 + 近期原文已足够衔接。改小更省上下文，

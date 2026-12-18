@@ -79,6 +79,8 @@ jina reranker 均在首次启动时从 hf-mirror 自动下载；启用 shimmer �
     FTS5 中文分词（cppjieba QuerySegment/MixSegment 与回退路径）、RRF 混合检索、RAG 增量/删除清理、重排序 TopN 决定最终条数（关闭时回到调用方 top_k）、内置 reranker 的打包清单与默认配置解析（`localRerankerModel` / `localRerankerModelPath` 留空时仍回落到 App 内置 jina reranker）、EPUB/DOCX/HTML 解析、扫描版 EPUB 归一化 + OCR、PDF 文本层、Ovis 文本页快路径、NaturalLanguage 切片、切片参数一致性（模型窗口收口、检索呈现上限随切片放大、切片参数变化触发重建）、配置迁移与旧键兼容（含 `auto_preload_main` / `aux_enabled` 默认值、主/辅助 KV 复用与量化键的缺省跟随与读写往返）、Agent 工具循环、ask_user 续跑、checkpoint 同步、code_run 写护栏、L3 去重、大纲围栏，以及摘要溢出保留、代码围栏/中文换行/正文数字保留、技能索引入口回退、空库维度自愈、`models/` 相对路径解析，以及 KV 复用增量与完整 prompt 的逐 token 模板对齐、预热前缀对齐、清空对话时失效 KV cache；GGUF 模型路径/mmproj 解析、进程内 llama.cpp 框架加载、ONNX 缺少权重时的明确报错，合成 ONNX decoder 图的 past/present 管线，简单 HTML 表格转 Markdown、复杂表格保留 HTML、Markdown 语法/缩进保留、纯文本 HTML/实体/噪声清理、空行与空格密度压缩、跨目录副本与 content_hash 去重、手动向量去重保留最早入库切片并写副本 tombstone，以及切片缺失/旧版 manifest/失败页文件的增量重建。真实模型链路覆盖：jina-v5 的 `Query: `/`Document: ` 前缀 → 可配置 Matryoshka 维度（默认 128，可选 32/64/128/256/512/768）截断 → 重新 L2 归一化 → 用户选择的元素类型入库（默认 int8，128 维时 128B/行），同时从截断前原生
     768 维生成二值签名写入 `chunk_vectors_bin` → 查询 top1 与 `rag_tools(op="search")` 全链路；jina-v3 的切片 → embedding → 256 维 Matryoshka 截断 → 重新归一化 → int8 入库（256B/行）→ 查询 top1；nomic-int8 的 int8 + Matryoshka 512 召回与 fp32 全维（768）基线对比；以及内置 jina reranker 经 `LocalModelFactory` 加载 ONNX 后对相关段落打分（达到默认 0.45 阈值且高于强无关基线）；`RAGPipelineVerificationTests` 使用仓库 `models/`（可用 `EMBED_BENCH_MODELS_DIR` 指向 App 包模型）跑通 6 篇文档入库 → 22 切片 int8 → 混合检索 + RRF → 重排 → ANN → `rag_tools` 的 search / outline / status 全链路。
 
+v1.5.14 另新增 `ShimmerIntegrationTests`（配置读写、模型加载/分词/编码、临时 SQLite 上索引构建与来源过滤后的离线检索）与 `HFModelDownloaderTests` 的 shimmer 目录条目用例（默认关闭不下载、启用后仓库/落点/白名单/文件过滤）。
+
 定时任务有独立测试文件 `ScheduledTaskTests`：间隔/每日/每周/一次性规则与跨天跨月滚动、一次性任务只触发一次并自动停用、`schedules.json` 原子往返与缺字段容错、变更通知、`DispatchSourceTimer` 到期只触发一次、停用不触发、`run_now` 立即执行并更新运行时间、`schedule_task` 的 CRUD 与非法规则组合拒绝、工具 schema 与确认策略、Agent 注册工具并在关闭时停止调度器，以及 `runIsolated` 的计划隔离与恢复。
 
 RSI 另有 `RSIFoundationTests` / `RSIFixedProbesTests` / `RSIProbesTests` / `RSIProposingTests` / `RSIEvaluationTests` / `RSIReflectionTests` / `RSISchedulerTests` / `RSIOrchestratorTests` / `RSIIntegrationTests`，覆盖冻结锚与工作区、固定探针与检查器、提案门、非回归与回验回滚、经验库 GC/晋升、空闲调度与抢占续跑、九阶段周期与真实会话轨迹参与挖掘；本轮加固另覆盖探针设计逐元素宽松解码、定向优先与固定探针轮转、取消轨迹不作为失败证据、manifest 预测归一化、泛化守卫拒绝探针特例、角色会话空输出重试与交付路径契约。知识 Wiki 另有 `WikiStoreTests`（frontmatter / 双链解析、BM25 字段权重与来源过滤、upsert 与全量重建事务、「构建 → 索引 → 检索 → 回读原文」全链路）、`WikiConsolidateTests`（归并计划宽松解析与链式重定向、机械合并正文段/aliases/全库双链改写、小库跳过）、`WikiTwoStageTests`（双阶段抽取、目录大纲驱动逐节填充）、`WikiRealExtractionValidationTests`（真实电子书抽取质量基线，门控 `WIKI_REAL_MODEL_TEST=1`）、`WikiVerifierTests`（分层抽样、疑点聚合 ≤6 条/页、逐句机械修复 correct/annotate/keep 三指令）、`WikiBuilderTests`（批次预算 6000±20% 自适应、多轮补抽 maxRoundsPerBatch=2、格式恢复重试、切片级溯源映射、跨 slug 近复写护栏）。章节摘要链路另有 `OutlineResolverTests`（anchorKey 四形态匹配、编号连续性缺章检测补节点）、`CoreOpinionExtractorTests`（CJK<15% 文献过滤、FACT_GUARANTEE_TOP=3 保真席位）、`BookSummaryEngineTests`（map-reduce 全书摘要、2-gram ≥0.85 跨章去重）、`BookSummaryCoordinatorTests`（章节-切片映射、后台 idle tick 重生成、chapter body hash 变化触发自动重做）。
@@ -345,7 +347,7 @@ OvisOCR2 的 MLX 权重使用 `model_type=qwen3_5`（Qwen3.5-0.8B 后训练）�
 `TextChunker` 使用 Apple **NaturalLanguage**（`NLTokenizer`）完成句子与词级切分：
 
 1. 结构切片：按 Markdown / 中文章节 / 编号标题切分章节；
-2. 语义切片：内置 `potion-multilingual-128M`（int4 ONNX，纯 CPU，无 512 token 位置上限）计算相邻句余弦，在相似度低谷处断开；模型不可用时退化为词重叠；
+2. 语义切片：模型由 `rag_semantic_model` 配置，`blink`（默认，`blink-multilingual-64M-onnx-int8` 单文件 ONNX int8）或 `potion`（`potion-multilingual-128M` int4 ONNX），两者均为纯 CPU 静态词向量、无 512 token 位置上限；相邻句余弦在相似度低谷处断开，模型不可用时退化为词重叠。blink 相邻句相似度整体更低，阈值下限 0.05；potion 阈值下限 0.15。模型切换进入切片签名，会触发逐文件重建；
 3. 递归回退：段落 → 换行 → 句号 → 空格 → token 窗口，严格遵守 token 预算；
 4. 同章节短片段合并：低于 `chunk_size × 7/8` 的相邻片段顺序合并（不超预算、不跨「第X章 / Chapter / Part」），避免语义低谷或 PDF 页尾各自成为一两百字的小片；
 5. 块间按 token 数添加 overlap（计入总预算）。
@@ -391,7 +393,7 @@ manifest 条目同时记录 `chunkCount` 与 `complete`：增量跳过前会校�
 
 | 环节 | 向量检索模式 | 极速检索模式（ColBERT） |
 | --- | --- | --- |
-| 切片 | `TextChunker` 800/80 token 结构 + 语义切片 | 章节结构 + 语义切片（共用 potion，默认 3000 字、下限 2500 字，目录优先、小节不切散） |
+| 切片 | `TextChunker` 800/80 token 结构 + 语义切片 | 章节结构 + 语义切片（共用 blink/potion 可配置语义模型，默认 3000 字、下限 2500 字，目录优先、小节不切散） |
 | 编码 | jina-v5 单向量 + Matryoshka 128 维 int8 | jina-colbert-v2 多向量（每 token 一个向量）+ 残差量化 |
 | 存储 | `rag_data/<kb>/index.sqlite` | 独立 `rag_data/<kb>/colbert.db`（与普通库互不干扰），元数据/摘要仍写 `index.sqlite` |
 | 召回 | 向量 + FTS + RRF → reranker | 簇心粗筛（vec0）→ 残差 MaxSim 精排，可叠加 ANN 索引 |
@@ -399,7 +401,7 @@ manifest 条目同时记录 `chunkCount` 与 `complete`：增量跳过前会校�
 | 异步 | 正文先入库、embedding 后台补齐 | 正文先入库、ColBERT 编码后台补齐 |
 
 - 模型默认 `arlenecc/jina-colbert-v2-64-onnx-int8`（`colbert_model`），clean 版首次使用时经 hf-mirror 断点续传下载到 `<workspace>/models`，之后常驻复用；`colbert_quant_bits`（2/4，默认 4）、`colbert_coarse_candidates`（默认 50）、`colbert_top_n`（默认 3）、`colbert_use_ann`（默认开）、`colbert_length_norm`（MaxSim 长度归一化，默认关，配置面板可开启对比效果）、`colbert_query_prune`（查询侧 token 轻量剪枝，默认开：只丢标点/空白/核心功能词，保留疑问词与形容词；选「不剪枝」则查询侧 token 全保留）可调。
-- **切片与普通 RAG 共用语义模型**：`Chunker` 先按 Markdown/章节结构聚合，再在相邻文本块余弦低谷处断开；相似度由上层注入的 `potion-multilingual-128M`（int4 ONNX）计算，模型不可用时自动回退词重叠相似度。切片边界始终落在句子/表格/代码块等原子边界上，**目标 3000 字、下限 2500 字、1% 重叠**，优先按章节/小节目录结构切分，小节不被跨节搬句子切散。
+- **切片与普通 RAG 共用语义模型**：`Chunker` 先按 Markdown/章节结构聚合，再在相邻文本块余弦低谷处断开；相似度由上层注入的 `SemanticSimilarity.make(config:)` 提供，按 `rag_semantic_model` 使用 blink（默认）或 potion，模型不可用时自动回退词重叠相似度。切片边界始终落在句子/表格/代码块等原子边界上，**目标 3000 字、下限 2500 字、1% 重叠**，优先按章节/小节目录结构切分，小节不被跨节搬句子切散。
 - **异步编码**：同步时正文先写 `colbert.db` 的 document + FTS 并入 `pending_colbert` 队列（文本入库即完成同步、软件立即可用），ColBERT 编码由后台服务分批补齐；进度落库、App 重启续做，失败项 2 秒退避重试、不饿死后续切片。回填期间 BM25 仍可召回全部正文，向量路只召回已编码切片；配置区显示编码完备状态与「补做向量」按钮。
 - **与普通 embedding 解耦**：该模式下 `RAGEngine.ingest` 不要求 embedding 模型可用，普通向量库打不开也只记日志、不中断同步；不创建 embedding 调度器、不校验向量库重建闸门、不按 embedding 窗口收口切片。`makeIngestSignature` 只记录 ColBERT 模型与量化配置，因此调整普通 embedding 后端、元素类型、Matryoshka 维度、切片大小都不会触发 ColBERT 库重建。预加载只加载 ColBERT 模型；ANN 自动构建改走 ColBERT 索引；知识图谱增量抽取得以跳过。
 - **引用来源**：`colbert.db` 的 `document.source` 记录入库时的文件相对路径，气泡上的「来源」是文件名，「章节」是切片所在标题；旧库缺少该列时会自动补列并回退到标题。
@@ -439,6 +441,16 @@ swift run RAGBenchmark --corpus <语料目录> --no-embedding
 
 `ReferenceIndexRegistry` 持有自动发现的分区引擎（与 `config.knowledgeZones` 完全分离），`Agent.allSearchZones()` = 用户挂载分区 + 参考分区，引擎查找参考优先；参考分区不参与 `ingest` / `kickAllRAGBackfills` / 图谱与 Wiki 汇总，只在 `close()` / 终止时释放。`AppModel.scheduleReferenceIndexScan()` 首轮立即执行、之后每 15 秒轮询（非首轮受 `canStartIdleWork` 门控），按 `ragDir` 差异整体替换引擎、保留未变化实例，避免轮询期间关闭正在检索的库。
 
+### 5.4 Shimmer 稀疏检索（可选通道）
+
+`rag_shimmer_enabled` 默认 `false`，开启后新增一条**完全离线**的稀疏检索通道，供后续应用内离线检索/证据检索调用；它不进入默认 `RAGEngine.search()`，也不会改变现有 FTS5 BM25、向量 RRF、rerank、wiki/decision/ColBERT 路径。
+
+- **模型**：`shimmer-multilingual` 的 ONNX int8 导出，来自 `arlenecc/shimmer-multilingual-onnx-int8`，只下载 `model.onnx` + `tokenizer.json` + 小 JSON。模型目录按 `rag_shimmer_model_path` → `BASE_AGENT_SHIMMER_MODEL` → 应用 models 目录 → 配置目录解析；显式路径同时是下载落点。
+- **非对称编码**：`encodeQuery` 与 `encodeDocument` 分别走 ONNX `mode=0/1`；文档向量按 rowid 写入同一 `index.sqlite` 的 `chunk_shimmer_vectors` 表（indices/values 两个 little-endian blob），查询时读入文档向量做稀疏点积。打分是 dot，不是 cosine。
+- **调用**：`RAGEngine.rebuildShimmerIndex()` 显式构建/刷新索引，`RAGEngine.shimmerSearch(query:topK:sourceContains:)` 检索并返回 hydrate 后的 `SearchHit`（score 为稀疏点积）；`shimmerIndexedCount()` / `clearShimmerIndex()` 用于状态与清理。索引构建是显式操作，不在 ingest 时隐式增加成本。
+- **性能与边界**：726 块真实索引上，ONNX query 编码约 1.2ms，全库点积约 2.8ms（100/300/726 块分别 0.39/1.11/2.75ms），完整查询约 6.6ms；FTS5 BM25 同语料约 0.96ms。当前实现是全库线性扫描，小规模知识库足够；大语料后续可在不改变 API 的前提下替换为稀疏倒排索引/ANN。索引缓存仅 ≤20000 块时驻留内存，更大语料每次从 SQLite 读取；只读索引可检索，但重建/清理会明确拒绝。
+- **效果参考**：同一 726 块真实索引、10 条人工标注自然问句，shimmer 相比 FTS5 BM25：Recall@1 9/10 vs 8/10，MRR@10 0.950 vs 0.883，nDCG@10 0.963 vs 0.913，Top-3/Top-10 均 10/10；说明改写型 query 排序更稳，但速度低于倒排索引 BM25。
+
 ### 6. 本地模型
 
 - LLM / VLM：**mlx-swift-lm**（`MLXLLM` / `MLXLMCommon` / `MLXVLM`）、**llama.cpp C API**（GGUF）与 **onnxruntime-swift**（ONNX）。
@@ -451,6 +463,7 @@ swift run RAGBenchmark --corpus <语料目录> --no-embedding
   - jina-embeddings-v5-text-nano（默认）：MLX int4 与可选 ONNX int8 都不在通用工厂中。`JinaV5MLXModel` 直接读取 `model.safetensors`（兼容 `weights.safetensors`）推理 EuroBERT-210M（双向 attention + last-token pooling）；ONNX 图内完成 last-token + L2。两类后端按 `rag_matryoshka_dim`（默认 128，六档 32 / 64 / 128 / 256 / 512 / 768）截断、**重新 L2 归一化**，元素类型由用户配置（默认 int8，可选 fp32 / fp16 / bin）；文档切片前缀 `Document: `，检索查询前缀 `Query: `（provider 内部只加一次）；provider 内部完成截断，Matryoshka 不再包装；关闭 Matryoshka 时输出原生 768 维。
     二值签名始终取截断前的原生 768 维，与主向量共用同一次前向。
   - jina-embeddings-v3：MLX unified 权重（RoPE + task LoRA）不在 `MLXEmbedders` 默认工厂中，由 `JinaV3MLXModel` 直接读取 `weights.safetensors` 推理；ONNX 单文件用标量 `task_id` 选择任务。两类后端统一加 `passage: ` / `query: ` 前缀，文档切片用 `retrieval.passage`（task_id=1），检索用 `retrieval.query`（task_id=0）。
+  - **静态句向量模型**：语义分片用 blink（默认）或 potion，由 `rag_semantic_model` 选择，均从 HF 自动下载；shimmer 是稀疏检索模型（非密集 embedding），只在 `rag_shimmer_enabled=true` 时下载并使用。`ShimmerSparseEmbedding` 内置与 `tokenizer.json` 对齐的 WordPiece 分词与 token 去重计数，query/document 非对称编码共用同一 ONNX 图；`ShimmerSparseRetriever` 负责稀疏索引持久化与检索。
   - **输入上限 1024 token**：模型声明窗口（jina-v5 / jina-v3 8192、GGUF 2048）远大于默认 800 token 的切片，所有本地 embedding 后端在推理前都统一压到 1024 token（含特殊 token；模型窗口更小时按更小值），切片收口也读同一上限，避免为用不到的窗口容量做无效计算。
 - Tokenizer：**swift-transformers** 的 `Tokenizers` 模块，读取模型目录内 `tokenizer.json`。
 - OpenAI 兼容 SSE 按事件边界聚合多行 `data:`（服务端把 JSON 拆成多行时不会丢增量），并忽略注释/心跳行。
@@ -500,6 +513,9 @@ PDF Ovis 引擎按 `rag_ocr_model_path` / `rag_ocr_model_name` 加载，不受 `
   "local_embedding_model_path": "models/jina-embeddings-v5-text-nano-mlx-int4",
   "rag_chunk_size": 800,
   "rag_chunk_overlap": 80,
+  "rag_semantic_model": "blink",
+  "rag_shimmer_enabled": false,
+  "rag_shimmer_model_path": "",
   "rag_vector_element_type": "int8",
   "rag_matryoshka": "auto",
   "rag_matryoshka_dim": 128,

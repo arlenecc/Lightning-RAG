@@ -17,11 +17,11 @@ final class KernelLoopRagHistoryTests: XCTestCase {
         XCTAssertTrue(out.contains("原始 5000 字符"))
     }
 
-    /// outline 结果不是切片列表：全书摘要必须原文保留，不能走核心句提取
+    /// outline 结果不是切片列表：全书摘要必须按原文保留，不能走核心句提取
     /// 压成碎片（否则「总结全书」类问题反而拿不到摘要）。
     func testOutlineKeepsBookSummaryVerbatim() {
-        // 摘要 110×19≈2090 字，加头与目录超过 2000 触发压缩，但摘要原文
-        // 必须逐字保留，只丢章节目录。
+        // 摘要 90×19≈1710 字 + 40 章目录，在 4000 预算下两者都应完整保留：
+        // 这是「务必优先保障目录树和全文摘要完整」的核心契约。
         let summary = String(repeating: "病毒深刻影响宿主基因组与生物多样性。", count: 90)
         let tree = (0..<40).map { "- 第\($0 + 1)章 病毒与宿主关系简述" }.joined(separator: "\n")
         let outline = """
@@ -35,23 +35,25 @@ final class KernelLoopRagHistoryTests: XCTestCase {
         章节结构:
         \(tree)
         """
-        let out = KernelLoop.trimRagHistory("rag_tools", outline, limit: 2_000)
+        let out = KernelLoop.trimRagHistory("rag_tools", outline, limit: 4_000)
         XCTAssertTrue(out.contains("章节摘要进度: 10/10"), "头信息应保留")
-        // 新优先级：目录骨架完整保留（40 章标题），摘要按余量保留，不再逐字保证
         XCTAssertTrue(out.contains("- 第1章"), "章节目录骨架应保留以引导后续 search")
-        XCTAssertTrue(out.contains("- 第40章"), "目录骨架应尽量覆盖全部章节")
-        XCTAssertTrue(out.contains("章节目录优先") || out.contains("已截断"))
-        XCTAssertTrue(out.count < outline.count, "超长内容应按预算收紧")
-        XCTAssertTrue(out.contains("原始 \(outline.count) 字符"))
+        XCTAssertTrue(out.contains("- 第40章"), "目录骨架应覆盖全部章节")
+        XCTAssertTrue(out.contains("病毒深刻影响宿主基因组与生物多样性。"), "全书摘要应完整保留")
     }
 
-    /// 用户问具体章节时，命中章节的摘要必须优先于其他章节目录保留。
+    /// 目录树与全书摘要优先完整保留；命中章节摘要用剩余额度，排在两者之后。
     func testOutlinePrioritizesMatchingChapterForChapterQuestion() {
-        let otherChapters = (0..<30).map { "- 第\($0 + 1)章 病毒分类与命名" }.joined(separator: "\n")
+        let otherChapters = (0..<200).map { "- 第\($0 + 1)章 病毒分类与命名" }.joined(separator: "\n")
+        let catalog = (0..<200).map { "{\"level\":1,\"title\":\"第\($0 + 1)章 病毒分类与命名\"}" }
+            .joined(separator: ",")
         let outline = """
         文档: 病毒星球.pdf
         文档 ID: 123
         章节摘要进度: 40/40（全书摘要已完成）
+
+        目录树:
+        [\(catalog)]
 
         全书摘要:
         本书从多学科视角重新审视病毒与人类文明的关系。
@@ -61,13 +63,15 @@ final class KernelLoopRagHistoryTests: XCTestCase {
         - [巨型病毒与进化] Mimivirus 是已知最大的病毒，揭示了病毒在宿主基因组中的角色与进化意义。
         """
         let out = KernelLoop.trimRagHistory(
-            "rag_tools", outline, limit: 300,
+            "rag_tools", outline, limit: 2_000,
             query: "巨型病毒与进化讲了什么")
-        XCTAssertTrue(out.contains("Mimivirus 是已知最大的病毒"), "命中章节摘要应优先保留")
-        XCTAssertTrue(out.contains("匹配章节摘要 + 目录优先"), "应标注章节优先模式")
-        if let chapterPos = out.range(of: "Mimivirus")?.lowerBound,
+        XCTAssertTrue(out.contains("目录树:"), "目录树段应保留")
+        XCTAssertTrue(out.contains("第1章"), "目录骨架应从第1章开始")
+        XCTAssertTrue(out.contains("本书从多学科"), "全书摘要必须完整，不能被目录树饿死")
+        XCTAssertTrue(out.contains("目录树优先"), "应标注目录树优先模式")
+        if let catalogPos = out.range(of: "目录树:")?.lowerBound,
            let summaryPos = out.range(of: "本书从多学科")?.lowerBound {
-            XCTAssertLessThan(chapterPos, summaryPos, "命中章节摘要应排在全书摘要之前")
+            XCTAssertLessThan(catalogPos, summaryPos, "目录树应排在全书摘要之前")
         }
     }
 
@@ -76,10 +80,15 @@ final class KernelLoopRagHistoryTests: XCTestCase {
     func testOutlinePrioritizesFullSummaryForWholeBookQuestion() {
         let summary = String(repeating: "病毒与人类文明共同演化。", count: 40)
         let tree = (0..<30).map { "- 第\($0 + 1)章 病毒分类与命名" }.joined(separator: "\n")
+        let catalog = (0..<30).map { "{\"level\":1,\"title\":\"第\($0 + 1)章 病毒分类与命名\"}" }
+            .joined(separator: ",")
         let outline = """
         文档: 病毒星球.pdf
         文档 ID: 123
         章节摘要进度: 40/40（全书摘要已完成）
+
+        目录树:
+        [\(catalog)]
 
         全书摘要:
         \(summary)
@@ -90,11 +99,11 @@ final class KernelLoopRagHistoryTests: XCTestCase {
         let out = KernelLoop.trimRagHistory(
             "rag_tools", outline, limit: 800,
             query: "总结一下病毒星球全书的内容")
-        XCTAssertTrue(out.contains("章节目录优先"), "应标注目录优先模式")
-        let treePos = out.range(of: "- 第1章")?.lowerBound
+        XCTAssertTrue(out.contains("目录树优先"), "应标注目录树优先模式")
+        let catalogPos = out.range(of: "目录树:")?.lowerBound
         let summaryPos = out.range(of: "病毒与人类文明共同演化")?.lowerBound
-        if let treePos, let summaryPos {
-            XCTAssertLessThan(treePos, summaryPos, "章节目录骨架应排在全书摘要之前")
+        if let catalogPos, let summaryPos {
+            XCTAssertLessThan(catalogPos, summaryPos, "目录树应排在全书摘要之前")
         }
     }
 

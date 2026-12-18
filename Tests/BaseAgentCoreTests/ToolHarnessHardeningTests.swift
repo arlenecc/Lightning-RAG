@@ -379,6 +379,85 @@ final class ToolHarnessHardeningTests: XCTestCase {
         XCTAssertNil(second.kernelNote, "预置失败的结果里已含句柄，不再重复挂尾注")
     }
 
+    /// 同一目标、只改分页参数的重复读取必须被提前拦截：
+    /// 模型第 1 轮读 path=spill.txt limit=50，第 2 轮改 limit=100 再读同一文件，
+    /// 第 2 轮应被 preset 拦截（而非真正执行），并提示「同一目标」。
+    func testSameTargetDifferentLimitIsBlockedEarly() async throws {
+        let workspace = tempWorkspace("sametarget")
+        defer { try? FileManager.default.removeItem(atPath: workspace) }
+        var config = AgentConfig()
+        config.workspace = workspace
+        let counter = CallCounter()
+        let first = ToolCall(id: "c1", name: "file_tools",
+                             arguments: ["op": .string("read"),
+                                         "path": .string(".agent/spill/x.txt"),
+                                         "limit": .int(50)])
+        let second = ToolCall(id: "c2", name: "file_tools",
+                              arguments: ["op": .string("read"),
+                                          "path": .string(".agent/spill/x.txt"),
+                                          "limit": .int(100)])
+        let executed = CallCounter()
+        let runtime = KernelRuntime(
+            stream: { _, _, _ in
+                switch counter.next() {
+                case 1: return self.callStream(first)
+                case 2: return self.callStream(second)
+                default: return self.textStream("已总结。")
+                }
+            },
+            execute: { calls in
+                _ = executed.next()
+                return calls.map { _ in ToolResult.ok("文件正文内容") }
+            },
+            schemas: { [self.toolSchema("file_tools")] },
+            log: { _ in })
+        let loop = KernelLoop(runtime: runtime, config: config, callbacks: nil,
+                              systemPrompt: { BASE_SYSTEM_PROMPT }, maxTurns: 8)
+        _ = await loop.run("请读取这个文件并总结", toolsEnabled: true)
+
+        let secondResult = loop.session.turns.dropFirst().first?.toolResults.first
+        XCTAssertNotNil(secondResult, "第 2 轮应有一轮工具结果")
+        XCTAssertTrue(secondResult?.content.hasPrefix("ERROR:") == true,
+                      "同一目标改 limit 重读应被拦截：\(secondResult?.content ?? "")")
+        XCTAssertTrue(secondResult?.content.contains("同一目标") == true,
+                      "应提示这是同一目标：\(secondResult?.content ?? "")")
+    }
+
+    /// 合法翻页（offset 变化）不算同一目标重复，不能拦截。
+    func testDifferentOffsetIsNotBlocked() async throws {
+        let workspace = tempWorkspace("paging")
+        defer { try? FileManager.default.removeItem(atPath: workspace) }
+        var config = AgentConfig()
+        config.workspace = workspace
+        let counter = CallCounter()
+        let first = ToolCall(id: "c1", name: "file_tools",
+                             arguments: ["op": .string("read"),
+                                         "path": .string(".agent/spill/x.txt"),
+                                         "limit": .int(50), "offset": .int(0)])
+        let second = ToolCall(id: "c2", name: "file_tools",
+                              arguments: ["op": .string("read"),
+                                          "path": .string(".agent/spill/x.txt"),
+                                          "limit": .int(50), "offset": .int(50)])
+        let runtime = KernelRuntime(
+            stream: { _, _, _ in
+                switch counter.next() {
+                case 1: return self.callStream(first)
+                case 2: return self.callStream(second)
+                default: return self.textStream("已总结。")
+                }
+            },
+            execute: { calls in calls.map { _ in ToolResult.ok("文件正文内容") } },
+            schemas: { [self.toolSchema("file_tools")] },
+            log: { _ in })
+        let loop = KernelLoop(runtime: runtime, config: config, callbacks: nil,
+                              systemPrompt: { BASE_SYSTEM_PROMPT }, maxTurns: 8)
+        _ = await loop.run("请读取这个文件并总结", toolsEnabled: true)
+
+        let secondResult = loop.session.turns.dropFirst().first?.toolResults.first
+        XCTAssertFalse(secondResult?.content.hasPrefix("ERROR:") == true,
+                       "offset 不同的合法翻页不应被拦截：\(secondResult?.content ?? "")")
+    }
+
     // MARK: - 确定性验收（收尾前）
 
     private func spec(_ assertions: [CheckerAssertion],

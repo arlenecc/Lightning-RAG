@@ -277,6 +277,11 @@ public final class KernelLoop {
     /// ① 给历史里的 ToolResultRecord 挂 `kernelNote`（渲染在数据边界之外）；
     /// ② 相同调用被 successSigs 拦截时，把「怎么拿回被裁掉的部分」一起告诉模型。
     private var spillNotesBySig: [String: String] = [:]
+    /// 「同一目标」维度：读类工具（file_tools read / web_scan / web_search /
+    /// rag_tools search）按目标归一后，同样做成功重发拦截与回读句柄映射。
+    /// 与严格 callSig 体系并存——改分页细节绕过不了这里。
+    private var goalSuccessSigs: Set<String> = []
+    private var goalSpillNotes: [String: String] = [:]
     // ---- 确定性验收门（收尾前）----
     /// 验收断言规格。nil = 未启用：内核行为与接入前完全一致（零 prompt 变化、
     /// 零额外 IO）。由上层按请求注入，不写进配置默认值。
@@ -409,6 +414,8 @@ public final class KernelLoop {
         lastCallSigs = []
         successSigs.removeAll()
         spillNotesBySig.removeAll()
+        goalSuccessSigs.removeAll()
+        goalSpillNotes.removeAll()
         reviewRounds = 0
         reviewCandidate = ""
         ragSearchCount = 0
@@ -1412,21 +1419,30 @@ public final class KernelLoop {
                 // 已有结果作答，或换参数/换工具获取其它内容。
                 // 排除控制类工具：rag_tools(outline) 重复调用会重置检索预算、update_plan
                 // 会更新计划状态，重复执行是必要的，不能被「成功过」拦掉。
-                if successSigs.contains(sig),
+                let gs = goalSig(tc)
+                let hitStrict = successSigs.contains(sig)
+                let hitGoal = gs.map { goalSuccessSigs.contains($0) } ?? false
+                if (hitStrict || hitGoal),
                    !isRagOutline, tc.name != "update_plan" {
-                    if let note = spillNotesBySig[sig] {
-                        // 结果被截断过：光说「不要原样重发」是死路，必须把回读
+                    // 严格签名命中用严格句柄；仅「同一目标」命中（改了分页细节）
+                    // 用目标句柄。二者都取不到说明结果未截断。
+                    let note = spillNotesBySig[sig] ?? gs.flatMap { goalSpillNotes[$0] }
+                    let sameTarget = hitGoal && !hitStrict
+                    if let note {
+                        // 结果被截断过：光说「不要重发」是死路，必须把回读
                         // 句柄一起给出，否则模型拿不到被裁掉的那部分。
                         preset[i] = .fail(
-                            "该调用此前已成功返回过结果，但结果被内核截断，原样重发"
+                            "该调用此前已成功返回过结果，但结果被内核截断，"
+                            + (sameTarget ? "只改分页参数重发" : "原样重发")
                             + "不会带来任何新内容。被省略的部分已落盘，请按句柄回读：\n"
                             + note)
                     } else {
                         preset[i] = .fail(
-                            "该调用此前已成功返回过结果（内容见上一轮历史）。完全相同参数"
+                            "该调用此前已成功返回过结果（内容见上一轮历史）。"
+                            + (sameTarget ? "目标是同一个（只改了 offset/limit 等分页参数），" : "完全相同参数")
                             + "再调一次不会带来任何新信息——请直接基于已获得的结果作答、"
-                            + "给出最终总结；若确需其它内容，请换参数 / 换工具（如翻页、"
-                            + "换 URL、用 rag_tools(op=\"search\") / ask_user 等），不要原样重发。")
+                            + "给出最终总结；若确需其它内容，请换目标 / 换工具"
+                            + "（换 URL、换检索词、用 ask_user 等），不要围绕同一目标重复调用。")
                     }
                     continue
                 }
@@ -1561,6 +1577,7 @@ public final class KernelLoop {
             for (i, tc) in toolCalls.enumerated() {
                 if i < rawResults.count, rawResults[i].success {
                     successSigs.insert(callSig(tc))
+                    if let gs = goalSig(tc) { goalSuccessSigs.insert(gs) }
                 }
             }
             // 验收轨迹：成功标记只在这里拿得到（Session 的 ToolResultRecord 不带），
@@ -1657,7 +1674,9 @@ public final class KernelLoop {
             }
 
             // ---- 重复调用检测（成功调用也要管）----
-            let sigs = toolCalls.map(callSig)
+            // 按「同一目标」归一：换 offset/limit 反复读同一个文件、换分页参数
+            // 抓同一个 URL 都算同一目标，避免靠改分页细节绕过去重。
+            let sigs = toolCalls.map(dedupSig)
             if !sigs.isEmpty && sigs == lastCallSigs {
                 repeatStreak += 1
             } else {
@@ -1666,17 +1685,17 @@ public final class KernelLoop {
             lastCallSigs = sigs
             var repeatWarning: String?
             if repeatStreak >= repeatCallWarn {
-                log("[kernel] 连续 \(repeatStreak + 1) 次相同的工具调用（\(toolCalls.first?.name ?? "?")）→ 判定卡住")
+                log("[kernel] 连续 \(repeatStreak + 1) 次相同目标的工具调用（\(toolCalls.first?.name ?? "?")）→ 判定卡住")
                 if repeatStreak >= repeatCallLimit {
                     log("[kernel] 重复调用达到上限，结束本轮")
                     // 不能把最后一轮正文丢掉：模型可能已经给出了阶段性说明。
                     // 同时把计划里未完成步骤标 blocked：失败要可见、可恢复，
                     // 不能让面板永远停在 doing（2026-11-08 cnn.com 事故）。
-                    markPlanBlocked(reason: "连续 \(repeatStreak + 1) 次完全相同的工具调用"
+                    markPlanBlocked(reason: "连续 \(repeatStreak + 1) 次针对同一目标的工具调用"
                         + "（\(toolCalls.first?.name ?? "?")）未能推进")
                     finalText = resp.content.trimmingCharacters(
                         in: .whitespacesAndNewlines).isEmpty
-                        ? "（检测到连续 \(repeatStreak + 1) 次完全相同的工具调用，"
+                        ? "（检测到连续 \(repeatStreak + 1) 次针对同一目标的工具调用，"
                             + "内核已停止本轮以避免空转。已把计划受阻原因记入计划面板。"
                             + summarizeToolResults()
                             + "\n建议：换用工具调用能力更强的模型，或把任务拆成单步指令后重试。）"
@@ -1685,11 +1704,11 @@ public final class KernelLoop {
                     break
                 }
                 repeatWarning = """
-                [System] 你已经连续 \(repeatStreak + 1) 次调用**完全相同**的工具与参数（\(toolCalls.first?.name ?? "?")）——这不会让任务前进哪怕一步。上一轮的工具结果已经返回，所需资料大概率已经拿到。立刻换一个动作：
+                [System] 你已经连续 \(repeatStreak + 1) 次针对**同一目标**调用 \(toolCalls.first?.name ?? "?")（可能只改了 offset/limit 等分页参数）——这不会让任务前进哪怕一步。上一轮的工具结果已经返回，所需资料大概率已经拿到。立刻换一个动作：
                 1) **最优先**：直接基于已获得的工具结果用文字作答（写 <summary>…</summary> 加正文），不要再调用工具；
-                2) 若该工具确实拿不到数据，换其它工具 / URL / 参数（如 rag_tools(op=\"search\")、ask_user），或用 update_plan 把该步标 blocked 并写明原因后继续；
+                2) 若该工具确实拿不到数据，换其它目标（换 URL / 换检索词 / 换文件路径）或换工具（如 rag_tools(op=\"search\")、ask_user），或用 update_plan 把该步标 blocked 并写明原因后继续；
                 3) 若还没有计划，先 update_plan(create) 登记再推进。
-                不要再次发出与上一轮相同的调用。
+                不要围绕同一目标重复调用。
                 """
             }
 
@@ -1701,7 +1720,9 @@ public final class KernelLoop {
                 var rec = ToolResultRecord(id: tc.id, name: tc.name,
                                            content: outcome.data,
                                            kernelNote: preset[index] == nil
-                                               ? spillNotesBySig[callSig(tc)] : nil)
+                                               ? (spillNotesBySig[callSig(tc)]
+                                                  ?? goalSig(tc).flatMap { goalSpillNotes[$0] })
+                                               : nil)
                 // RAG 结果 bulky：进历史 / KV 前缀前按 `ragHistoryChars` 单独收紧，
                 // 只保留最相关头部，避免几千字符的大返回把历史撑大、拖慢后续每轮生成。
                 // 不影响 `outcomes` —— nextPrompt / shouldExit 已基于完整数据算过。
@@ -2345,12 +2366,16 @@ public final class KernelLoop {
                                    query: String = "") -> String {
         let lines = content.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
         var header: [String] = []
+        var catalog: [String] = []
         var summary: [String] = []
         var tree: [String] = []
-        enum Section { case header, summary, tree }
+        enum Section { case header, catalog, summary, tree }
         var section: Section = .header
         for line in lines {
-            if line.hasPrefix("全书摘要:") || line.hasPrefix("内容概览（")
+            if line.hasPrefix("目录树:") {
+                section = .catalog
+                catalog.append(line)
+            } else if line.hasPrefix("全书摘要:") || line.hasPrefix("内容概览（")
                 || line.hasPrefix("内容摘要:") {
                 section = .summary
                 summary.append(line)
@@ -2360,9 +2385,36 @@ public final class KernelLoop {
             } else {
                 switch section {
                 case .header: header.append(line)
+                case .catalog: catalog.append(line)
                 case .summary: summary.append(line)
                 case .tree: tree.append(line)
                 }
+            }
+        }
+
+        // 目录树是 JSON（一条 level/title 记录一行或整段一行）。预算内原样保留；
+        // 超预算则解析成「- [标题]」骨架，仍保留全部章节（去掉 JSON 语法噪声）。
+        func catalogSkeleton(_ raw: String) -> [String] {
+            guard let data = raw.data(using: .utf8),
+                  let array = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]]
+            else { return [raw] }
+            return array.compactMap { item -> String? in
+                guard let title = item["title"] as? String, !title.isEmpty else { return nil }
+                let level = (item["level"] as? Int) ?? 1
+                let indent = String(repeating: "  ", count: max(0, min(level - 1, 5)))
+                return "\(indent)- [\(title)]"
+            }
+        }
+        let catalogHeader = catalog.first(where: { $0.hasPrefix("目录树:") })
+        let catalogBody = catalog.filter { !$0.hasPrefix("目录树:") }
+        let catalogRaw = catalogBody.joined(separator: "\n")
+        var catalogLines = catalogBody
+        var catalogIsSkeleton = false
+        if !catalogRaw.isEmpty {
+            let cost = catalogBody.reduce(0) { $0 + $1.count + 1 }
+            if cost > limit {
+                catalogLines = catalogSkeleton(catalogRaw)
+                catalogIsSkeleton = true
             }
         }
 
@@ -2417,25 +2469,34 @@ public final class KernelLoop {
         let chapterLines = tree.filter { $0.trimmingCharacters(in: .whitespaces).hasPrefix("-") }
         let compactTree = chapterLines.map(skeleton)
 
-        let mode = matched.isEmpty ? "章节目录优先" : "匹配章节摘要 + 目录优先"
+        let mode = "目录树优先" + (catalogIsSkeleton ? "(JSON转骨架)" : "")
+            + (matched.isEmpty ? "" : "，附命中章节")
         let footer = "\n[outline 已收紧：\(mode)；原始 \(content.count) 字符]"
-        // 分层追加：每层能整块塞就整块塞，否则逐行塞到预算耗尽；
-        // 目录骨架优先于全书摘要（摘要质量参差时目录仍能引导检索）。
+        // 分层追加：每层能整块塞就整块塞，否则逐行塞到预算耗尽。
+        // 目录树骨架与全书摘要是回答「有哪些章节/全书讲什么」的核心材料，
+        // 必须优先且完整拿到预算；命中章节摘要、其它章节行只能用剩余额度。
+        // 默认 4000 预算下实测全部索引文档的「目录骨架 + 全书摘要」合计
+        // 最大 3613 字符，可完整容纳；仅单块自身超预算时才截尾兜底。
         var out: [String] = []
         var budget = max(0, limit - footer.count)
-        func appendLayer(_ layer: [String], truncatingTail: Bool = false) {
+        /// `maxCost` 限制本层最多可花的总额度（留给后面层的预留空间）；nil 表示用满 budget。
+        func appendLayer(_ layer: [String], truncatingTail: Bool = false,
+                         maxCost: Int? = nil) {
             guard budget > 0 else { return }
+            let ceiling = maxCost.map { min($0, budget) } ?? budget
+            var spent = 0
             for line in layer {
                 let cost = line.count + 1
-                if cost <= budget {
+                if spent + cost <= ceiling {
                     out.append(line)
                     budget -= cost
+                    spent += cost
                 } else if truncatingTail {
-                    let room = budget - 1
+                    let room = ceiling - spent - 1
                     if room > 24 {
                         out.append(String(line.prefix(room))
                             + "…[已截断，原始 \(content.count) 字符]")
-                        budget = 0
+                        budget -= room + 1
                     }
                     break
                 } else {
@@ -2444,11 +2505,30 @@ public final class KernelLoop {
             }
         }
         appendLayer(header)
-        if !matched.isEmpty { appendLayer(matched) }          // 命中章节摘要原文（含摘要）
-        if let treeHeader { appendLayer([treeHeader]) }
-        appendLayer(compactTree)                              // 全部章节骨架（优先保完整）
-        appendLayer(summary, truncatingTail: true)            // 全书摘要（可截尾）
-        appendLayer(rest + treeOther)                         // 其他内容（未命中章节行等）
+        // ① 目录树优先且完整：预算内原样塞 JSON；超预算已降级为骨架，
+        // 用 maxCost 限制其额度并给全书摘要留出空间，避免把摘要饿死。
+        if let catalogHeader { appendLayer([catalogHeader]) }
+        let summaryCost = summary.reduce(0) { $0 + $1.count + 1 }
+        let reservedForSummary = min(summaryCost, budget / 2)
+        appendLayer(catalogLines,
+                    maxCost: catalogIsSkeleton ? max(0, budget - reservedForSummary) : nil)
+
+        // ② 全书摘要：预留额度内完整保留，异常超长才截尾。
+        appendLayer(summary, truncatingTail: true)
+
+        // ③ 混排章节树：目录树已给出全部标题，这里只补「有摘要的行」；
+        // 纯标题骨架行是冗余，跳过以免重复占预算。命中章节优先，其余带摘要行随后。
+        let catalogCoversAllTitles = !catalogLines.isEmpty
+        let matchedSet = Set(matched)
+        let otherSummarized = chapterLines.filter { isSummaryLine($0) && !matchedSet.contains($0) }
+        if !catalogCoversAllTitles, let treeHeader { appendLayer([treeHeader]) }
+        if !matched.isEmpty { appendLayer(matched) }
+        if catalogCoversAllTitles {
+            appendLayer(otherSummarized)
+        } else {
+            appendLayer(compactTree)
+            appendLayer(rest + treeOther)
+        }
         let notice = budget <= 0 ? "\n…[其余内容已按预算截断]" : ""
         return out.joined(separator: "\n") + notice + footer
     }
@@ -2551,6 +2631,7 @@ public final class KernelLoop {
                    name: tc.name, raw: rawText, trimmed: data,
                    workspace: config.workspace) {
                 spillNotesBySig[callSig(tc)] = note
+                if let gs = goalSig(tc) { goalSpillNotes[gs] = note }
             }
             out.append(Self.outcome(data: data, result: res))
         }
@@ -2584,6 +2665,44 @@ public final class KernelLoop {
         let args = JSONValue.object(tc.arguments).jsonString()
         return "\(tc.name)::\(String(args.prefix(500)))"
     }
+
+    /// 「同一目标」签名：用于重复/空转拦截，忽略不影响目标的分页细节。
+    ///
+    /// `callSig` 把完整参数算进去，模型只要把 `file_tools(read)` 的 `limit` 从
+    /// 50→100→200 逐次改动，就能绕过 successSigs / 重复检测，围绕同一个 spill
+    /// 文件绕圈十余轮（实测日志）。这里对「读类」工具按目标归一：
+    /// - `file_tools(op=read)`：目标 = path + offset（去掉 limit；offset 变是合法翻页）
+    /// - `web_scan`：目标 = url；`web_search`：目标 = query
+    /// - `rag_tools(op=search)`：目标 = query（outline/status 是控制类，不走本签名）
+    /// 其它工具没有安全的归一规则，返回 nil 表示只能用严格 `callSig`。
+    private func goalSig(_ tc: ToolCall) -> String? {
+        switch tc.name {
+        case "file_tools":
+            let op = (tc.arguments["op"]?.stringValue ?? "").lowercased()
+            guard op == "read" else { return nil }
+            let path = tc.arguments["path"]?.stringValue ?? ""
+            // offset 不同是合法翻页，必须保留；limit 是「这一次读多少」，
+            // 只改 limit 从头重读属于绕圈，归一掉。
+            let offset = tc.arguments["offset"]?.intValue ?? 0
+            return "file_tools::read::\(path)::offset=\(offset)"
+        case "web_scan":
+            let url = tc.arguments["url"]?.stringValue ?? ""
+            return url.isEmpty ? nil : "web_scan::\(url)"
+        case "web_search":
+            let query = tc.arguments["query"]?.stringValue ?? ""
+            return query.isEmpty ? nil : "web_search::\(query)"
+        case "rag_tools":
+            let op = tc.arguments["op"]?.stringValue ?? ""
+            guard op == "search",
+                  let query = tc.arguments["query"]?.stringValue, !query.isEmpty else { return nil }
+            return "rag_tools::search::\(query)"
+        default:
+            return nil
+        }
+    }
+
+    /// 重复/空转判定用的签名：有目标归一用 goalSig，否则退回严格 callSig。
+    private func dedupSig(_ tc: ToolCall) -> String { goalSig(tc) ?? callSig(tc) }
 
     private func trackFailures(_ toolCalls: [ToolCall],
                                _ rawResults: [ToolResult]) -> FailureBatch {
