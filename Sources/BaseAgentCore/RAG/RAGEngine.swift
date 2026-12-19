@@ -1027,9 +1027,15 @@ public final class RAGEngine {
                 + "已清空 manifest，下次同步将全量重建")
         }
         if let reason = newStore.rebuildReason {
-            // 不静默删数据：旧切片与文档保留，FTS 仍可检索，向量通道暂时关闭。
-            AgentLog.warning("RAG: 向量库与当前配置不匹配，需显式重建（\(reason)）；"
-                + "向量检索暂停，全文检索仍可用")
+            if config.isStaticMode {
+                // 静态模式的稠密/稀疏检索走独立表，主库向量通道待重建不影响它。
+                AgentLog.info("RAG: 主向量库配置不匹配（\(reason)），静态模式使用独立"
+                    + " blink/shimmer 索引，检索不受影响")
+            } else {
+                // 不静默删数据：旧切片与文档保留，FTS 仍可检索，向量通道暂时关闭。
+                AgentLog.warning("RAG: 向量库与当前配置不匹配，需显式重建（\(reason)）；"
+                    + "向量检索暂停，全文检索仍可用")
+            }
         }
         store = newStore
         return newStore
@@ -3369,8 +3375,10 @@ public final class RAGEngine {
         }
         // B 方案闸门：配置与索引指纹不符时不静默删数据，但也不能继续写入
         // （新向量与旧向量语义/类型不同，混在一个库里检索结果不可信）。
-        // 检索阅读模式不使用普通向量通道，该闸门不适用。
-        if !colbertMode, let reason = store?.rebuildReason {
+        // 检索阅读模式不使用普通向量通道；静态向量模式的稠密/稀疏检索走独立的
+        // chunk_vectors_static / chunk_shimmer_vectors，均不读写主向量表 chunk_vectors，
+        // 主库维度不匹配与静态模式无关，二者都不适用该闸门。
+        if !colbertMode, !config.isStaticMode, let reason = store?.rebuildReason {
             stats.errors.append("向量库需要重建（\(reason)）；"
                 + "请先在设置中执行「重建向量库」再同步")
             logFn("RAG: 向量库待重建（\(reason)），已拒绝本次同步；全文检索仍可用")
@@ -4228,7 +4236,8 @@ public final class RAGEngine {
             let writeStarted = Date()
             _ = try store.addTextsOnly(chunks: chunks,
                                         enqueuePending: !config.isDecisionMode
-                                            && !config.isWikiMode)
+                                            && !config.isWikiMode,
+                                        ignoreRebuildReason: config.isStaticMode)
             let writeSeconds = Date().timeIntervalSince(writeStarted)
             let embedSeconds = 0.0
             if isCancelled() || Task.isCancelled { throw AgentError.cancelled }

@@ -736,12 +736,16 @@ public final class VectorStore: @unchecked Sendable {
     /// 用于同步时「文本入库即完成」：向量由后台服务随后异步补齐。
     /// 返回每个 chunk 对应的 rowid（与入队顺序一致），当前不对外使用但保留以便诊断。
     @discardableResult
-    public func addTextsOnly(chunks: [Chunk], enqueuePending: Bool = true) throws -> [Int64] {
+    public func addTextsOnly(chunks: [Chunk], enqueuePending: Bool = true,
+                             ignoreRebuildReason: Bool = false) throws -> [Int64] {
         guard !chunks.isEmpty else { return [] }
         // FTS 预分词放写锁外（纯 CPU，占写入大头），与 add 一致。
         let ftsTexts = TextAnalyzer.ftsIndexTexts(chunks.map(\.text))
         lock.lock(); defer { lock.unlock() }
-        if let rebuildReason {
+        // 静态向量模式不读写主向量表 chunk_vectors（稠密走 chunk_vectors_static、
+        // 稀疏走 chunk_shimmer_vectors），主库维度/类型不匹配与它无关；写入正文
+        // + FTS + pending 必须照常进行，否则旧工作目录切到静态模式后无法入库。
+        if let rebuildReason, !ignoreRebuildReason {
             throw AgentError.storage("向量库需要重建（\(rebuildReason)）；请先重建向量库")
         }
         ensureChunkCounterLocked()
