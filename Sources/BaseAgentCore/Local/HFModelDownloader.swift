@@ -527,10 +527,11 @@ public enum RequiredModelCatalog {
                     ? config.localVLMModel : config.ragOCRModelName)
             add(kind: "OCR", registryKind: .vlm, value: value)
         }
-        if config.ragSemanticChunking {
+        if config.ragSemanticChunking || config.isStaticMode {
             // 语义切片模型：默认 blink（单文件 ONNX int8），仅显式配置
-            // potion 时才下载旧的 potion int4 模型。落点与运行时查找同源。
-            if config.ragSemanticModel.lowercased() == "potion" {
+            // potion 时才下载旧的 potion int4 模型。静态模式强制 blink。
+            // 落点与运行时查找同源。
+            if config.ragSemanticModel.lowercased() == "potion" && !config.isStaticMode {
                 let dir = PotionSentenceSimilarity.modelDirectory()
                     ?? PotionSentenceSimilarity.downloadDirectory()
                 out.append(RequiredModel(
@@ -550,8 +551,8 @@ public enum RequiredModelCatalog {
                     allowedWeightNames: ["model.onnx"]))
             }
         }
-        if config.ragShimmerEnabled {
-            // 稀疏离线检索模型：只在用户启用该能力时下载。落点与运行时解析同源，
+        if config.ragShimmerEnabled || config.isStaticMode {
+            // 稀疏离线检索模型：用户启用或静态向量模式时下载。落点与运行时解析同源，
             // 只拉 model.onnx + tokenizer.json（config.json 等小 json 随清单放行），
             // 不拉仓库里的原版 safetensors / 脚本。
             let dir = ShimmerSparseEmbedding.resolveDirectory(config: config)

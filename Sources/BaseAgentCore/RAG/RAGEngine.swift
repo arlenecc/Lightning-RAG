@@ -589,6 +589,11 @@ public final class RAGEngine {
     /// shimmer 稀疏离线检索通道（惰性，默认配置关闭）。
     private var shimmerRetriever: ShimmerSparseRetriever?
     private let shimmerLock = NSLock()
+    /// 静态向量检索模式：blink int8 稠密库 + 自带分词配置的 shimmer 稀疏通道。
+    private var staticVectorStore: StaticVectorStore?
+    private let staticStoreLock = NSLock()
+    private var blinkEmbedding: BlinkStaticEmbedding?
+    private let blinkLock = NSLock()
 
     /// wiki 数据目录（词条 markdown、_index.md、wiki.db 都在其中）。
     public var wikiDirectory: String {
@@ -727,12 +732,18 @@ public final class RAGEngine {
         )
         // Matryoshka：nomic / jina-v3 等支持俄罗斯套娃的模型先截断、再重新归一化。
         // 入库与查询必须共用同一实例，保证两侧变换完全一致。
-        let baseEmbedding = embedding ?? LocalModelFactory.shared.makeEmbedding(config: config)
-        self.embedding = baseEmbedding.map {
-            MatryoshkaEmbedding.wrap($0,
-                                     mode: config.ragMatryoshka,
-                                     dimension: config.ragMatryoshkaDim)
-        }
+        // 静态向量模式：主库只承载正文/pending，稠密检索走独立静态库；
+        // 用 blink provider 打开库，避免依赖 jina 主 embedding 是否就绪。
+        let baseEmbedding: EmbeddingProvider? = config.isStaticMode
+            ? (embedding ?? StaticBlinkEmbeddingProvider())
+            : (embedding ?? LocalModelFactory.shared.makeEmbedding(config: config))
+        self.embedding = config.isStaticMode
+            ? baseEmbedding
+            : baseEmbedding.map {
+                MatryoshkaEmbedding.wrap($0,
+                                         mode: config.ragMatryoshka,
+                                         dimension: config.ragMatryoshkaDim)
+            }
         self.reranker = reranker ?? LocalModelFactory.shared.makeReranker(config: config)
         self.parserRegistry = parserRegistry ?? DocumentParserRegistry.makeDefault(config: config)
         try? FileManager.default.createDirectory(atPath: self.markdownDir,
@@ -2790,11 +2801,35 @@ public final class RAGEngine {
             },
             backfillVectorBatch: { [weak self] limit, cancel in
                 guard let self, !self.config.isDecisionMode, !self.config.isWikiMode,
-                      let store = try? self.ensureStore(),
-                      // 走自适应子批调度器（与主 ingest 同策略），而非原始 provider。
-                      let embedding = self.backfillEmbeddingScheduler() else { return 0 }
+                      let store = try? self.ensureStore() else { return 0 }
                 let pending = store.nextPendingTexts(limit: limit)
                 guard !pending.isEmpty else { return 0 }
+                // 静态向量模式：blink 编码后写入独立静态向量库，不碰主向量表。
+                if self.config.isStaticMode {
+                    let gate = Self.backfillEmbeddingGate
+                    guard await gate.acquire() else { return 0 }
+                    defer { gate.release() }
+                    let vectors = try await self.staticEncodeDocuments(pending.map(\.text))
+                    guard vectors.count == pending.count else {
+                        throw AgentError.storage("静态向量回填数量与待处理切片不一致")
+                    }
+                    guard let staticStore = try? self.makeStaticVectorStore() else { return 0 }
+                    var done = 0
+                    for (i, item) in pending.enumerated() {
+                        if cancel() { break }
+                        do {
+                            try staticStore.fillPending(rowID: item.rowid, vector: vectors[i])
+                            done += 1
+                        } catch {
+                            store.retryPendingVector(rowid: item.rowid)
+                            AgentLog.warning("[backfill] 静态向量回填失败 rowid=\(item.rowid)："
+                                + error.localizedDescription)
+                        }
+                    }
+                    return done
+                }
+                // 走自适应子批调度器（与主 ingest 同策略），而非原始 provider。
+                guard let embedding = self.backfillEmbeddingScheduler() else { return 0 }
                 let texts = pending.map(\.text)
                 // 多分区实例共享同一 embedding provider：跨 engine 的后台回填必须
                 // 全局串行，否则并发 forward 触发 Metal 竞态（崩溃）。
@@ -2888,13 +2923,21 @@ public final class RAGEngine {
                 guard let self, !self.config.colbertReaderEnabled,
                       !self.config.isDecisionMode, !self.config.isWikiMode,
                       let store = try? self.ensureStore() else { return 0 }
+                if self.config.isStaticMode,
+                   let staticStore = try? self.makeStaticVectorStore() {
+                    return (try? staticStore.enqueueMissing()) ?? 0
+                }
                 return store.enqueueMissingVectors()
             },
             onDrained: { [weak self] hadWork in
                 guard let self else { return }
+                // 静态模式：稀疏索引按缺失切片增量补齐（模型自带 WordPiece 分词）。
+                if self.config.isStaticMode {
+                    self.ensureShimmerIndexForNewChunks()
+                }
                 // 仅当本轮确实回填过切片才触发 ANN：避免无 pending 的纯同步
                 // 每 3 秒空转后也去构建/续建索引，产生无谓开销和误导日志。
-                if hadWork {
+                if hadWork, !self.config.isStaticMode {
                     self.scheduleANNAutoBuild(log: { AgentLog.info($0) })
                 }
                 // 通知 UI 刷新完备状态（自动回填不经过 AppModel 的事件点）。
@@ -2991,6 +3034,13 @@ public final class RAGEngine {
         }
         if config.isDecisionMode || config.isWikiMode { return (0, 0, 0, true) }
         guard let store = try? ensureStore() else { return (-1, 0, 0, false) }
+        if config.isStaticMode {
+            guard let staticStore = try? makeStaticVectorStore() else { return (-1, 0, 0, false) }
+            let c = store.vectorCompleteness()
+            let filled = (try? staticStore.indexedCount()) ?? 0
+            return (c.total, filled, c.pending,
+                    c.pending == 0 && filled >= c.total)
+        }
         let c = store.vectorCompleteness()
         return (c.total, c.filled, c.pending,
                 c.pending == 0 && c.filled >= c.total)
@@ -3007,7 +3057,11 @@ public final class RAGEngine {
                   let store = try? ensureStore() {
             // 用户手动「补做向量」必须真扫一遍：启动用的完备标记只代表上次
             // 自动补扫的结论，手动入口要能复核被外部改动/异常绕过的缺口。
-            enqueued = store.enqueueMissingVectors(force: true)
+            if config.isStaticMode, let staticStore = try? makeStaticVectorStore() {
+                enqueued = (try? staticStore.enqueueMissing()) ?? 0
+            } else {
+                enqueued = store.enqueueMissingVectors(force: true)
+            }
             kickBackfill()
         }
         return enqueued
@@ -4985,7 +5039,8 @@ public final class RAGEngine {
     // MARK: - Shimmer sparse retrieval (opt-in)
 
     private func makeShimmerRetriever() throws -> ShimmerSparseRetriever {
-        guard config.ragShimmerEnabled else {
+        // 静态向量模式固定走 shimmer 稀疏路；分词始终使用模型自带 WordPiece。
+        guard config.ragShimmerEnabled || config.isStaticMode else {
             throw AgentError.storage("shimmer 检索未启用（rag_shimmer_enabled=false）")
         }
         shimmerLock.lock()
@@ -4994,6 +5049,40 @@ public final class RAGEngine {
         let retriever = try ShimmerSparseRetriever(config: config, indexPath: indexDBPath)
         shimmerRetriever = retriever
         return retriever
+    }
+
+    private func makeStaticVectorStore() throws -> StaticVectorStore {
+        staticStoreLock.lock()
+        defer { staticStoreLock.unlock() }
+        if let staticVectorStore { return staticVectorStore }
+        let store = try StaticVectorStore(dbPath: indexDBPath)
+        staticVectorStore = store
+        return store
+    }
+
+    private func makeBlinkEmbedding() throws -> BlinkStaticEmbedding {
+        blinkLock.lock()
+        defer { blinkLock.unlock() }
+        if let blinkEmbedding { return blinkEmbedding }
+        guard let dir = BlinkStaticEmbedding.modelDirectory() else {
+            throw AgentError.storage("blink 静态向量模型未就绪")
+        }
+        let model = try BlinkStaticEmbedding(modelDirectory: dir)
+        blinkEmbedding = model
+        return model
+    }
+
+    /// blink 编码放到后台线程，避免 ONNX 同步前向阻塞协作线程。
+    private func staticEncodeDocuments(_ texts: [String]) async throws -> [[Float]] {
+        let model = try makeBlinkEmbedding()
+        return try await Task.detached(priority: .userInitiated) {
+            try model.encode(texts)
+        }.value
+    }
+
+    private func staticEncodeQuery(_ text: String) async throws -> [Float] {
+        try await staticEncodeDocuments([text]).first
+            ?? Array(repeating: 0, count: StaticVectorStore.dimension)
     }
 
     /// Number of indexed shimmer document vectors for the current model.
@@ -5017,6 +5106,60 @@ public final class RAGEngine {
         try makeShimmerRetriever().clearIndex()
     }
 
+    /// 静态模式后台增量补建稀疏索引：只为尚未建索引的切片编码并写入。
+    private func ensureShimmerIndexForNewChunks() {
+        guard let retriever = try? makeShimmerRetriever() else { return }
+        // 分批补齐直到没有缺口：大库一次回填可能远超单批上限，只补一批会
+        // 让低 rowid 的新切片长期缺失稀疏分，静态模式召回率被 silently 拉低。
+        while !Task.isCancelled {
+            guard let done = try? retriever.indexMissing(), done > 0 else { break }
+        }
+    }
+
+    /// 静态向量模式：blink int8 稠密（60%）+ shimmer 稀疏（40%）加权 RRF 融合。
+    private func staticHybridSearch(query: String, topK: Int,
+                                    source: String?) async throws -> [SearchHit] {
+        // 与向量模式一致：最终条数由工具 topK 与面板重排 TopN 取小。
+        let n = max(1, min(topK, max(1, config.ragRerankTopN)))
+        let dense = try await staticEncodeQuery(query)
+        let denseCandidates = try makeStaticVectorStore().candidates(
+            vector: dense, topK: max(n * 5, 50))
+        let retriever = try makeShimmerRetriever()
+        let sparseCandidates = try retriever.search(
+            query: query, topK: max(n * 5, 50), sourceContains: source)
+            .map { ($0.rowID, $0.score) }
+
+        let k = Double(max(1, config.ragRRFK))
+        let denseWeight = min(max(config.ragStaticDenseWeight, 0.1), 0.9)
+        let sparseWeight = 1.0 - denseWeight
+        var fusedScores: [Int64: Double] = [:]
+        var denseScores: [Int64: Double] = [:]
+        var sparseScores: [Int64: Double] = [:]
+        for (rank, candidate) in denseCandidates.enumerated() {
+            fusedScores[candidate.0, default: 0] += denseWeight / (k + Double(rank + 1))
+            denseScores[candidate.0] = candidate.1
+        }
+        for (rank, candidate) in sparseCandidates.enumerated() {
+            fusedScores[candidate.0, default: 0] += sparseWeight / (k + Double(rank + 1))
+            sparseScores[candidate.0] = candidate.1
+        }
+        guard !fusedScores.isEmpty, let store = try? ensureStore() else { return [] }
+        let ranked = fusedScores.sorted { $0.value > $1.value }
+            .prefix(max(n * 2, 20))
+        store.lock.lock()
+        defer { store.lock.unlock() }
+        let hits = try store.hydrate(candidates: ranked.map { ($0.key, $0.value) },
+                                     sourceFilter: nil, sourceContains: source,
+                                     limit: n)
+        return hits.map { hit in
+            var copy = hit
+            copy.rrfScore = hit.score
+            copy.vectorScore = denseScores[hit.rowID]
+            copy.sparseScore = sparseScores[hit.rowID]
+            return copy
+        }
+    }
+
     /// Offline evidence retrieval via shimmer. Returns hydrated chunks with
     /// `score` set to the sparse query/document dot product.
     public func shimmerSearch(query: String, topK: Int = 3,
@@ -5028,6 +5171,17 @@ public final class RAGEngine {
     public func search(query: String, topK: Int = 3,
                        source: String? = nil,
                        timeout: Double? = nil) async throws -> [SearchHit] {
+        // 静态向量模式同样由 searchWithCitations 统一组装上下文，这里映射回 SearchHit。
+        if config.isStaticMode {
+            let outcome = try await searchWithCitations(query: query, topK: topK,
+                                                        source: source, timeout: timeout)
+            return outcome.citations.prefix(topK).map { citation in
+                SearchHit(rowID: Int64(citation.id) ?? Self.stableRowID(citation.id),
+                          text: citation.text, source: citation.source,
+                          chunkIndex: 0,
+                          heading: citation.heading, score: citation.score)
+            }
+        }
         // 检索阅读模式：普通向量库/embedding 不参与，改走 ColBERT 多向量检索。
         // 供公开 API / benchmark / searchFormatted（MCP）使用，避免误报
         // 「embedding 模型不可用」。UI 与 RAGTool 另走 searchWithCitations。
@@ -5537,6 +5691,29 @@ public final class RAGEngine {
             let merged = await mergedWithKnowledgeGraph(outcome, query: query, source: source)
             citationCount = merged.citations.count
             return merged
+        }
+        // 静态向量检索模式：blink int8 稠密 + shimmer 稀疏加权 RRF，
+        // top-1 原文直入上下文，其余合并后做一次核心句压缩。
+        if config.isStaticMode {
+            branch = "static"
+            let hits = try await staticHybridSearch(query: query, topK: topK, source: source)
+            guard !hits.isEmpty else {
+                return RAGRetrievalOutcome(context: "（知识库中未找到相关内容）", citations: [])
+            }
+            let citations = hits.enumerated().map { index, hit in
+                RAGCitation(id: String(hit.rowID), rank: index + 1,
+                            source: (hit.source as NSString).lastPathComponent,
+                            heading: hit.heading, text: hit.text,
+                            score: hit.score, isPrimary: index == 0)
+            }
+            let outcome = RAGRetrievalOutcome(
+                context: try compressedRAGContext(citations, query: query,
+                                                  isCancelled: { Task.isCancelled }),
+                citations: citations,
+                maxScore: hits.map(\.score).max() ?? 0,
+                relevanceConfirmed: !citations.isEmpty)
+            citationCount = citations.count
+            return await mergedWithKnowledgeGraph(outcome, query: query, source: source)
         }
         // 检索阅读模式：旁路接管检索召回 + 精排，改用 ColBERT 大分片多向量检索。
         // top-1 分片进上下文供 LLM 总结（由 ColBERTReaderService 格式化），
@@ -6824,7 +7001,10 @@ public final class RAGEngine {
                 "chunks_stored": .int(store.hasChunks ? store.count : 0),
                 "source_count": .int(indexedSources > 0 ? indexedSources : sources.count),
                 "sources": .array(sources.map { .string($0) }),
-                "vector_backend": .string(store.vectorEnabled ? "sqlite-vec" : "sqlite-exact"),
+                "vector_backend": .string(config.isStaticMode
+                    ? "blink-int8+shimmer"
+                    : (store.vectorEnabled ? "sqlite-vec" : "sqlite-exact")),
+                "rag_mode": .string(config.isStaticMode ? "static" : "vector"),
                 // ANN 索引：检索是否走索引、能否用、是否该重建。
                 "ann_index": .string(ann.summary),
                 "ann_usable": .bool(ann.isUsable),

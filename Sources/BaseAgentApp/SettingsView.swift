@@ -171,6 +171,8 @@ struct SettingsView: View {
     @State private var colbertQueryPrune = true
     /// Weighted RRF 向量路权重（BM25 = 1 - 该值）；向量/极速模式共用。
     @State private var rrfVectorWeight: Double = 0.7
+    @State private var staticDenseWeight: Double = 0.6
+    @State private var shimmerModelPath: String = ""
     /// 多库联合检索是否用判定模型（向量/极速模式共用开关）。
     @State private var multiZoneUseDecisionJudge = false
     /// wiki Dreaming 模式：主模型空闲且知识源有更新时后台自动重建知识 Wiki。
@@ -678,6 +680,7 @@ struct SettingsView: View {
                         Text(L("极速检索模式")).tag("colbert")
                         Text(L("决策判定模式")).tag("decision")
                         Text(L("Wiki模式")).tag("wiki")
+                        Text(L("静态向量检索模式")).tag("static")
                     }
                     .pickerStyle(.segmented)
                     .frame(maxWidth: 320)
@@ -803,6 +806,10 @@ struct SettingsView: View {
 
                 if ragMode == "wiki" {
                     wikiConfigBlock
+                }
+
+                if ragMode == "static" {
+                    staticConfigBlock
                 }
 
                 DisclosureGroup(L("高级设置"), isExpanded: $showAdvanced) {
@@ -1219,6 +1226,31 @@ struct SettingsView: View {
             rrfWeightRow
             multiZoneJudgeRow
         }
+    }
+
+    // MARK: - 静态向量检索模式配置
+    private var staticConfigBlock: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(L("blink 静态向量（256 维 int8）+ shimmer 稀疏检索，加权 RRF 融合；"
+                   + "切片与正文入库沿用向量检索模式，两类索引后台分别构建。"))
+                .font(.caption2).foregroundStyle(.secondary)
+            HStack(spacing: 8) {
+                Text(L("稠密_blink_权重")).font(.caption)
+                Slider(value: $staticDenseWeight, in: 0.1...0.9, step: 0.05)
+                Text(String(format: "%.0f%% / %.0f%%", staticDenseWeight * 100,
+                            (1 - staticDenseWeight) * 100))
+                    .font(.caption2).monospacedDigit()
+                    .frame(width: 82, alignment: .trailing)
+            }
+            Text(L("稀疏权重 = 1 − 稠密权重；默认 60% / 40%。shimmer 使用模型自带 WordPiece 分词。"))
+                .font(.caption2).foregroundStyle(.secondary)
+            HStack(spacing: 8) {
+                Text(L("shimmer 模型目录")).font(.caption)
+                TextField(L("留空则自动查找/下载"), text: $shimmerModelPath)
+                    .textFieldStyle(.roundedBorder)
+            }
+        }
+        .padding(.vertical, 4)
     }
 
     // MARK: - Wiki 模式配置
@@ -1944,6 +1976,8 @@ struct SettingsView: View {
         colbertLengthNorm = config.colbertLengthNorm
         colbertQueryPrune = config.colbertQueryPrune
         rrfVectorWeight = config.ragRRFVectorWeight
+        staticDenseWeight = config.ragStaticDenseWeight
+        shimmerModelPath = config.ragShimmerModelPath
         multiZoneUseDecisionJudge = config.multiZoneUseDecisionJudge
         kernelDecisionGateEnabled = config.kernelDecisionGateEnabled
         kernelFinishGateThreshold = config.kernelFinishGateThreshold
@@ -2352,7 +2386,8 @@ struct SettingsView: View {
                                                     config.ragEmbeddingTokenBudgetMax)
         config.ragEmbeddingTokenBudgetStep = min(max(128, embeddingTokenBudgetStep), 8_192)
         config.ragVerifyFingerprint = verifyFingerprint
-        config.ragMode = ["vector", "colbert", "decision", "wiki"].contains(ragMode) ? ragMode : "vector"
+        config.ragMode = ["vector", "colbert", "decision", "wiki", "static"].contains(ragMode)
+            ? ragMode : "vector"
         config.colbertReaderEnabled = (config.ragMode == "colbert")
         config.decisionModelBackend = ["mlx-lm", "mlx-vlm", "gguf"].contains(decisionModelBackend)
             ? decisionModelBackend : "mlx-vlm"
@@ -2372,6 +2407,9 @@ struct SettingsView: View {
         config.colbertLengthNorm = colbertLengthNorm
         config.colbertQueryPrune = colbertQueryPrune
         config.ragRRFVectorWeight = min(max(rrfVectorWeight, 0.1), 0.9)
+        config.ragStaticDenseWeight = min(max(staticDenseWeight, 0.1), 0.9)
+        config.ragShimmerModelPath = shimmerModelPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        config.ragShimmerEnabled = (config.ragMode == "static") || config.ragShimmerEnabled
         config.multiZoneUseDecisionJudge = multiZoneUseDecisionJudge
         config.wikiDreamingEnabled = wikiDreamingEnabled
         config.wikiWebResearchEnabled = wikiWebResearchEnabled

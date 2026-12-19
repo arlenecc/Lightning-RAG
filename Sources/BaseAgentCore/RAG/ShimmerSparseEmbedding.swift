@@ -84,15 +84,14 @@ public final class ShimmerSparseEmbedding: @unchecked Sendable {
     }
 
     public func encodeQuery(_ text: String) throws -> ShimmerSparseVector {
-        try encode(text, mode: 0)
+        try encode(tokenizer.encode(text), mode: 0)
     }
 
     public func encodeDocument(_ text: String) throws -> ShimmerSparseVector {
-        try encode(text, mode: 1)
+        try encode(tokenizer.encode(text), mode: 1)
     }
 
-    private func encode(_ text: String, mode: Int64) throws -> ShimmerSparseVector {
-        let ids = tokenizer.encode(text)
+    private func encode(_ ids: [Int], mode: Int64) throws -> ShimmerSparseVector {
         guard !ids.isEmpty else {
             return ShimmerSparseVector(indices: [], values: [])
         }

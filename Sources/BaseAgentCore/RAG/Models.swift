@@ -63,13 +63,16 @@ public struct SearchHit: Sendable, Identifiable {
     public var rrfScore: Double?
     /// stage 1 二值粗筛的汉明相似度；未走二值粗筛时为 nil。
     public var binaryScore: Double?
+    /// 静态向量模式的 shimmer 稀疏路原始分；其它模式为 nil。
+    public var sparseScore: Double?
 
     public var id: Int64 { rowID }
 
     public init(rowID: Int64, text: String, source: String, chunkIndex: Int,
                 heading: String = "", score: Double = 0,
                 vectorScore: Double? = nil, ftsScore: Double? = nil,
-                rrfScore: Double? = nil, binaryScore: Double? = nil) {
+                rrfScore: Double? = nil, binaryScore: Double? = nil,
+                sparseScore: Double? = nil) {
         self.rowID = rowID
         self.text = text
         self.source = source
@@ -80,6 +83,7 @@ public struct SearchHit: Sendable, Identifiable {
         self.ftsScore = ftsScore
         self.rrfScore = rrfScore
         self.binaryScore = binaryScore
+        self.sparseScore = sparseScore
     }
 }
 

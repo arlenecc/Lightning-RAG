@@ -47,6 +47,47 @@ public final class ShimmerSparseRetriever: @unchecked Sendable {
         try self.init(modelDirectory: directory, indexPath: indexPath)
     }
 
+    /// 尚未建稀疏索引的切片 rowid（增量建索引用）。
+    public func missingRowIDs() throws -> [Int64] {
+        let rows = try db.query("""
+        SELECT c.rowid FROM chunks c
+        LEFT JOIN \(Self.tableName) s ON s.rowid = c.rowid AND s.model_id = ?
+        WHERE s.rowid IS NULL ORDER BY c.rowid
+        """, [.text(modelID)])
+        return rows.compactMap { $0["rowid"]?.intValue }
+    }
+
+    /// 为所有尚未建索引的切片增量补建稀疏向量（返回本轮处理数）。
+    @discardableResult
+    public func indexMissing(limit: Int = 500) throws -> Int {
+        let missing = try missingRowIDs()
+        guard !missing.isEmpty else { return 0 }
+        let target = Array(missing.prefix(max(1, limit)))
+        let placeholders = Array(repeating: "?", count: target.count).joined(separator: ",")
+        let rows = try db.query(
+            "SELECT rowid, text FROM chunks WHERE rowid IN (\(placeholders))",
+            target.map { SQLValue.int($0) })
+        var done = 0
+        for row in rows {
+            guard let rowID = row["rowid"]?.intValue, let text = row["text"]?.stringValue else {
+                continue
+            }
+            try upsert(rowID: rowID, text: text)
+            done += 1
+        }
+        return done
+    }
+
+    /// 增量写入一条切片的稀疏向量。
+    public func upsert(rowID: Int64, text: String) throws {
+        guard canWrite else { throw AgentError.storage("shimmer 索引不可写：\(db.path)") }
+        let vector = try model.encodeDocument(text)
+        try db.transaction {
+            try insertVector(rowID: rowID, vector: vector)
+        }
+        resetCache()
+    }
+
     /// Number of rows indexed for the current model.
     public func indexedCount() throws -> Int {
         let rows = try db.query(

@@ -398,6 +398,9 @@ public struct AgentConfig: Sendable {
     public var ragShimmerEnabled: Bool = false
     /// shimmer 模型目录。为空时按环境变量 / 应用 models 目录 / 配置目录解析。
     public var ragShimmerModelPath: String = ""
+    /// 静态向量检索模式的稠密/稀疏融合权重：blink 稠密路 60%，shimmer 稀疏路 40%。
+    /// 收口到 [0.1, 0.9]，与 ragRRFVectorWeight 独立。
+    public var ragStaticDenseWeight: Double = 0.6
     /// 默认 jina-embeddings-v5-text-nano（MLX int4）：768 原生维，
     /// 业务固定取前 128 维并重新归一化；查询 / 切片分别使用
     /// `Query: ` / `Document: ` 前缀，8192 上下文。
@@ -619,6 +622,9 @@ public struct AgentConfig: Sendable {
     /// 当前是否启用 wiki 模式：检索走知识 Wiki 的 FTS5 词条索引，
     /// embedding/reranker/ColBERT 全部不参与。
     public var isWikiMode: Bool { ragMode == "wiki" }
+    /// 静态向量检索模式：blink int8 稠密 + shimmer 稀疏加权融合。
+    /// 切片链路与向量模式统一，向量/稀疏索引各自独立回填。
+    public var isStaticMode: Bool { ragMode == "static" }
 
     // SQLite + sqlite-vec 存储
     /// 预留（当前固定 sqlite）：migrate() 会把非 "sqlite" 的配置强制归一，
@@ -972,6 +978,7 @@ public struct AgentConfig: Sendable {
         }
         if let v = bool("rag_shimmer_enabled") { ragShimmerEnabled = v }
         if let v = string("rag_shimmer_model_path") { ragShimmerModelPath = v }
+        if let v = double("rag_static_dense_weight") { ragStaticDenseWeight = v }
         if let v = int("rag_ingest_concurrency") {
             ragIngestConcurrency = min(max(1, v), 10)
         }
@@ -1290,7 +1297,7 @@ public struct AgentConfig: Sendable {
         }
         // RAG 模式四选一：旧配置只有 colbert_reader_enabled，迁移到 ragMode。
         // 新配置若显式给了合法 rag_mode 则以它为准；否则按旧布尔字段推导。
-        let validModes: Set<String> = ["vector", "colbert", "decision", "wiki"]
+        let validModes: Set<String> = ["vector", "colbert", "decision", "wiki", "static"]
         if !validModes.contains(ragMode) {
             ragMode = colbertReaderEnabled ? "colbert" : "vector"
         }
@@ -1314,6 +1321,11 @@ public struct AgentConfig: Sendable {
         // Weighted RRF 向量权重收口到 [0.1, 0.9]，非法值回落 0.7。
         if !ragRRFVectorWeight.isFinite || ragRRFVectorWeight < 0.1 || ragRRFVectorWeight > 0.9 {
             ragRRFVectorWeight = 0.7
+        }
+        // 静态模式融合权重：稠密 60% / 稀疏 40%，非法值回落默认。
+        if !ragStaticDenseWeight.isFinite || ragStaticDenseWeight < 0.1
+            || ragStaticDenseWeight > 0.9 {
+            ragStaticDenseWeight = 0.6
         }
         // rerank 候选池倍数：手改配置可能越界，统一收口到 1...5，
         // 避免一次把上百条切片送进 ONNX。
@@ -1574,6 +1586,7 @@ public struct AgentConfig: Sendable {
             "rag_semantic_model": ragSemanticModel,
             "rag_shimmer_enabled": ragShimmerEnabled,
             "rag_shimmer_model_path": ragShimmerModelPath,
+            "rag_static_dense_weight": ragStaticDenseWeight,
             "rag_ingest_concurrency": ragIngestConcurrency,
             "rag_verify_fingerprint": ragVerifyFingerprint,
             "rag_mode": ragMode,
