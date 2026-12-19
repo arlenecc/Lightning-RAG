@@ -154,4 +154,16 @@ final class MultiZoneTests: XCTestCase {
         XCTAssertTrue(context.contains("第十三章阿曼欣喜之旅"))
         XCTAssertFalse(context.contains("核心观点句"), "目录不走核心句压缩")
     }
+
+    /// source 命中分区名/id 时各模式统一解析为定向，不再误当文档名过滤。
+    func testTargetedZoneIDResolution() {
+        let zones = [
+            KnowledgeZone(id: "law", name: "法律", source: "/tmp/law", enabled: true),
+            KnowledgeZone(id: "med", name: "医学", source: "/tmp/med", enabled: true),
+        ]
+        XCTAssertEqual(Agent.targetedZoneID(for: "法律", zones: zones), "law")
+        XCTAssertEqual(Agent.targetedZoneID(for: "med", zones: zones), "med")
+        XCTAssertNil(Agent.targetedZoneID(for: "合同违约责任.md", zones: zones))
+        XCTAssertNil(Agent.targetedZoneID(for: nil, zones: zones))
+    }
 }

@@ -69,6 +69,50 @@ final class RagOutlineMultiZoneTests: XCTestCase {
         XCTAssertTrue(result.output.contains("第一章"), result.output)
     }
 
+    /// 参考索引分区在 Agent 构造后才被发现：额外的 outline 引擎必须按 run 实时解析。
+    func testExtraEngineProviderResolvedAtRunTime() async throws {
+        let root = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("outline-provider-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let kbDefault = root.appendingPathComponent("default")
+        let kbOther = root.appendingPathComponent("other")
+        try FileManager.default.createDirectory(at: kbDefault, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: kbOther, withIntermediateDirectories: true)
+
+        var config = AgentConfig()
+        config.workspace = root.path
+        config.ragChunkSize = 60
+        config.ragChunkOverlap = 10
+        config.ragRerankEnabled = false
+        var cfgDefault = config; cfgDefault.knowledgeBase = kbDefault.path
+        let defaultEngine = RAGEngine(config: cfgDefault, knowledgeBase: kbDefault.path,
+                                      embedding: ZoneOutlineEmbedding(), reranker: nil)
+        _ = await defaultEngine.ingest()
+        var cfgOther = config; cfgOther.knowledgeBase = kbOther.path
+        let md = """
+        # 病毒星球
+        ## 第一章 巨型病毒
+        巨型病毒的发现改变了我们对生命边界的认识。
+        ## 第二章 病毒与人类共生
+        病毒与人类长期共生，驱动基因演化。
+        Additional content to ensure the document is indexed in the knowledge base properly.
+        """
+        try md.write(to: kbOther.appendingPathComponent("病毒星球.md"),
+                     atomically: true, encoding: .utf8)
+        let otherEngine = RAGEngine(config: cfgOther, knowledgeBase: kbOther.path,
+                                    embedding: ZoneOutlineEmbedding(), reranker: nil)
+        _ = await otherEngine.ingest()
+
+        // 构造时 provider 返回空（模拟参考索引尚未发现），run 前才挂上引擎。
+        var discovered: [RAGEngine] = []
+        let tool = RagOutlineTool(config: config, engine: defaultEngine,
+                                  extraEngineProvider: { discovered })
+        discovered = [otherEngine]
+        let result = try await tool.run(["book_name": .string("病毒星球")])
+        XCTAssertTrue(result.success, result.error)
+        XCTAssertTrue(result.output.contains("第一章"), result.output)
+    }
+
     /// 不再提供列表能力：不传 book_name 应报错并指向 status。
     func testListAllRemovedAndRedirectsToStatus() async throws {
         let root = URL(fileURLWithPath: NSTemporaryDirectory())

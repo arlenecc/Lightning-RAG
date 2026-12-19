@@ -138,6 +138,20 @@ final class UnattendedFlag: @unchecked Sendable {
     }
 }
 
+/// 运行代际：跨线程事件回调在派发到主线程**之前**快照当前代际，主线程侧
+/// 执行时校验，避免旧轮次的迟到事件（如 rag 引用气泡）挂到新一轮气泡上。
+final class GenerationFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = 0
+    var current: Int {
+        lock.lock(); defer { lock.unlock() }
+        return value
+    }
+    func set(_ newValue: Int) {
+        lock.lock(); value = newValue; lock.unlock()
+    }
+}
+
 // MARK: - Callbacks
 
 /// 把 AgentCallbacks 的事件桥接到主线程 UI。
@@ -146,11 +160,14 @@ final class UICallbacks: AgentCallbacks, @unchecked Sendable {
     private let cancel: CancelFlag
     /// 定时任务执行期间为 true：无人值守，确认自动放行。
     private let unattended: UnattendedFlag
+    private let generation: GenerationFlag
 
-    init(model: AppViewModel, cancel: CancelFlag, unattended: UnattendedFlag) {
+    init(model: AppViewModel, cancel: CancelFlag, unattended: UnattendedFlag,
+         generation: GenerationFlag) {
         self.model = model
         self.cancel = cancel
         self.unattended = unattended
+        self.generation = generation
     }
 
     func isCancelled() -> Bool { cancel.isCancelled }
@@ -218,8 +235,11 @@ final class UICallbacks: AgentCallbacks, @unchecked Sendable {
     }
 
     func onRetrievedChunks(_ chunks: [RAGCitation]) {
+        // 在回调线程快照代际；派发到主线程时若已换轮次则丢弃，避免旧轮次
+        // 的检索气泡挂到新回复上。
+        let generation = self.generation.current
         DispatchQueue.main.async { [weak self] in
-            self?.model?.attachCitations(chunks)
+            self?.model?.attachCitations(chunks, generation: generation)
         }
     }
 
@@ -494,7 +514,12 @@ final class AppViewModel: ObservableObject {
     private var summarySessionToken = 0
     /// 每次同步/取消同步递增，旧同步的收尾不能清掉新同步的状态。
     private var syncGeneration = 0
-    private var runGeneration = 0
+    /// 跨线程回调快照用；读写仍以 runGeneration 的访问点为准。
+    private let runGenerationFlag = GenerationFlag()
+    private var runGeneration: Int {
+        get { runGenerationFlag.current }
+        set { runGenerationFlag.set(newValue) }
+    }
     private var contentBuffer = ""
     private var reasoningBuffer = ""
     private var summaryFilter = SummaryStreamFilter()
@@ -875,7 +900,9 @@ final class AppViewModel: ObservableObject {
                 + "\(config.effectiveAuxContextTokens) tokens")
         }
         let llm = LocalModelFactory.shared.makeLLM(config: config)
-        let callbacks = UICallbacks(model: self, cancel: cancelFlag, unattended: unattendedFlag)
+        let callbacks = UICallbacks(model: self, cancel: cancelFlag,
+                                    unattended: unattendedFlag,
+                                    generation: runGenerationFlag)
         // RSI 组件树挂载：产品 Agent 必须与探针 Agent 看到同一套 always-on 组件，
         // 否则合并进 components/current 的改进只对探针生效、对用户会话无影响。
         // `baseSystemPrompt` 属性保持原始（未挂载）版本：协调器把原始串交给
@@ -2390,8 +2417,10 @@ final class AppViewModel: ObservableObject {
 
     /// 把本轮 rag_search 召回的全部切片挂到当前流式回复上（不进模型上下文）。
     /// 一轮里模型可能多次检索：按到达顺序合并、按切片 id 去重。
-    func attachCitations(_ chunks: [RAGCitation]) {
-        guard !chunks.isEmpty, let id = streamingID,
+    /// `generation` 是回调发出时快照的代际，与当前轮次不符则丢弃。
+    func attachCitations(_ chunks: [RAGCitation], generation: Int) {
+        guard generation == runGeneration, !chunks.isEmpty,
+              let id = streamingID,
               let index = chatItems.firstIndex(where: { $0.id == id }) else { return }
         var list = chatItems[index].citations ?? []
         var seen = Set(list.map(\.id))

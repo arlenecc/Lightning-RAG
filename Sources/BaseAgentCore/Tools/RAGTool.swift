@@ -153,14 +153,19 @@ public final class RagOutlineTool: AgentTool {
     private let engine: RAGEngine
     /// 其它挂载分区的引擎：默认库查不到 book_name 时遍历它们（多分区联合大纲）。
     private let extraEngines: [RAGEngine]
+    /// 运行时才解析的额外引擎（参考索引分区在 Agent 构造后才被扫描发现），
+    /// 每次 run 时按需取，避免构造期快照为空或拿到已被 close 的旧实例。
+    private let extraEngineProvider: (() -> [RAGEngine])?
 
     public init(config: AgentConfig,
                 callbacks: AgentCallbacks? = nil,
                 registry: ToolRegistry? = nil,
                 engine: RAGEngine,
-                extraEngines: [RAGEngine] = []) {
+                extraEngines: [RAGEngine] = [],
+                extraEngineProvider: (() -> [RAGEngine])? = nil) {
         self.engine = engine
         self.extraEngines = extraEngines
+        self.extraEngineProvider = extraEngineProvider
     }
 
     public func run(_ args: [String: JSONValue]) async throws -> ToolResult {
@@ -191,7 +196,11 @@ public final class RagOutlineTool: AgentTool {
         }
         // 默认库未命中/仅歧义时才遍历其它挂载分区（book 可能在非默认库，
         // 如《病毒星球》在自然分区而默认库是社会分区）。
-        for eng in extraEngines {
+        // 参考索引分区在 Agent 构造后才被发现，必须实时取并按实例去重。
+        var seenEngines = Set<ObjectIdentifier>()
+        let candidates = extraEngines + (extraEngineProvider?() ?? [])
+        for eng in candidates where seenEngines.insert(ObjectIdentifier(eng)).inserted {
+            guard eng !== engine else { continue }
             switch eng.lookupDocument(name) {
             case .found(let record):
                 if let enriched = eng.getEnrichedOutline(for: record) {

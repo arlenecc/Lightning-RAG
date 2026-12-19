@@ -851,6 +851,12 @@ public final class Agent: @unchecked Sendable {
                 extraOutlineEngines: config.knowledgeZones.filter { $0.enabled }
                     .compactMap { zoneEngineMap[$0.id] }
                     .filter { $0 !== defaultEngine },
+                // 参考索引分区在 Agent 构造后才被发现，按 run 实时解析（构造期
+                // 快照必然为空），与检索/状态总览的覆盖面保持一致。
+                extraOutlineEngineProvider: {
+                    referenceRegistry.snapshot().map(\.engine)
+                        .filter { $0 !== defaultEngine }
+                },
                 zoneSummaryProvider: {
                     func summary(of zone: KnowledgeZone, _ e: RAGEngine)
                         -> (name: String, chunks: Int, sourceCount: Int, sources: [String]) {
@@ -1124,27 +1130,32 @@ public final class Agent: @unchecked Sendable {
         referenceRegistry.engine(for: zoneID) ?? zoneEngines[zoneID]
     }
 
+    /// source 命中分区名/id 时视为「定向到该分区」。多库各模式共用，避免
+    /// 同样的 source 在 decision 模式被误当文档名子串过滤。
+    static func targetedZoneID(for source: String?, zones: [KnowledgeZone]) -> String? {
+        guard let s = source else { return nil }
+        return zones.first { $0.id == s || $0.name == s }?.id
+    }
+
     /// 多分区联合检索：并行检索所有挂载分区，RRF 融合后返回单一 outcome。
     /// 只挂一个分区（或无多分区配置）时直接走该 engine，保持既有行为。
     public func multiZoneSearch(query: String, topK: Int,
                                 source: String? = nil) async throws -> RAGRetrievalOutcome {
         let zones = allSearchZones()
+        // source 语义：若 source 命中某分区名/id，视为「定向到该分区」；
+        // 否则视为单库文档名过滤（与联合检索冲突）予以忽略，改查全部分区。
+        // 必须在单分区早退之前解析，否则单库路径会把分区名当文档名过滤。
+        let targetedZoneID = Self.targetedZoneID(for: source, zones: zones)
+        let effectiveSource: String? = targetedZoneID == nil ? source : nil
+        let searchZones = targetedZoneID.map { id in zones.filter { $0.id == id } } ?? zones
         guard zones.count > 1 else {
             if let only = zones.first, let engine = searchEngine(for: only.id) {
                 return try await engine.searchWithCitations(query: query,
-                                                            topK: topK, source: source)
+                                                            topK: topK, source: effectiveSource)
             }
             return try await ragEngine.searchWithCitations(query: query,
-                                                           topK: topK, source: source)
+                                                           topK: topK, source: effectiveSource)
         }
-        // source 语义：多分区时若 source 命中某分区名/id，视为「定向到该分区」；
-        // 否则视为单库文档名过滤（与联合检索冲突）予以忽略，改查全部分区。
-        let targetedZoneID: String? = {
-            guard let s = source else { return nil }
-            return zones.first { $0.id == s || $0.name == s }?.id
-        }()
-        let effectiveSource: String? = targetedZoneID == nil ? source : nil
-        let searchZones = targetedZoneID.map { id in zones.filter { $0.id == id } } ?? zones
         // wiki 模式：逐分区查各自的词条索引（FTS bm25 很轻，无需选库探查），
         // 跨库按分数合并，top-1 全文进上下文、其余给索引摘要。
         // 只查 wiki.db 已存在的分区：构建统一写默认分区（见 buildKnowledgeWiki），
@@ -1328,7 +1339,8 @@ public final class Agent: @unchecked Sendable {
         let validGroups = groups.filter { !$0.candidates.isEmpty }
         guard !validGroups.isEmpty else {
             AgentLog.warning("[multi-zone] 所有分区均无有效粗筛候选，降级为默认库检索")
-            return try await ragEngine.searchWithCitations(query: query, topK: topK, source: source)
+            return try await ragEngine.searchWithCitations(query: query, topK: topK,
+                                                           source: effectiveSource)
         }
         let fused10 = Array(MultiZoneRetrieval.fuseCandidates(validGroups,
                                                                topK: 10,
@@ -1396,12 +1408,17 @@ public final class Agent: @unchecked Sendable {
                 // 极速模式的完成度只认「判定确认」；二元过滤移除后，有精排
                 // 命中即视为材料已就位（与决策模式的 BM25 命中口径一致）。
                 relevanceConfirmed: isColbert && !citations.isEmpty)
-            return await ragEngine.mergedWithKnowledgeGraph(outcome, query: query, source: source)
+            return await ragEngine.mergedWithKnowledgeGraph(outcome, query: query,
+                                                             source: effectiveSource)
         }
+        // 判定汇总的候选已经过判定模型打分，有命中即材料就位。
         let outcome = RAGRetrievalOutcome(context: MultiZoneRetrieval.primaryContext(citations),
-                                          citations: citations)
+                                          citations: citations,
+                                          maxScore: citations.map(\.score).max() ?? 0,
+                                          relevanceConfirmed: !citations.isEmpty)
         // 统一图谱（跨分区聚合抽取）融合：仅增强 context，不改变融合后的跨库 citations。
-        return await ragEngine.mergedWithKnowledgeGraph(outcome, query: query, source: source)
+        return await ragEngine.mergedWithKnowledgeGraph(outcome, query: query,
+                                                         source: effectiveSource)
     }
 
     /// 融合后送出的气泡条数：工具 topK 与面板重排 TopN 取小，至少 1。
@@ -1474,15 +1491,23 @@ public final class Agent: @unchecked Sendable {
     public func decisionMultiZoneSearch(query: String, topK: Int,
                                         source: String? = nil) async throws -> RAGRetrievalOutcome {
         let zones = allSearchZones()
+        // 与 multiZoneSearch 同语义：source 命中分区名/id 时定向到该分区，
+        // 不再把分区名当文档名子串过滤（否则必然零命中）。
+        let targetedZoneID = Self.targetedZoneID(for: source, zones: zones)
+        let effectiveSource: String? = targetedZoneID == nil ? source : nil
+        let searchZones = targetedZoneID.map { id in zones.filter { $0.id == id } } ?? zones
         guard zones.count > 1 else {
             if let only = zones.first, let engine = searchEngine(for: only.id) {
-                return try await engine.searchWithCitations(query: query, topK: topK, source: source)
+                return try await engine.searchWithCitations(query: query, topK: topK,
+                                                            source: effectiveSource)
             }
-            return try await ragEngine.searchWithCitations(query: query, topK: topK, source: source)
+            return try await ragEngine.searchWithCitations(query: query, topK: topK,
+                                                           source: effectiveSource)
         }
         let started = Date()
         AgentLog.info("[decision-multi] 两次判定联合检索开始 query=\(query.prefix(60)) "
-            + "挂载分区=\(zones.map(\.name).joined(separator: "、"))")
+            + "检索分区=\(searchZones.map(\.name).joined(separator: "、"))"
+            + (targetedZoneID == nil ? "" : "（source 定向）"))
         guard let scorer = try? ragEngine.sharedDecisionScorer() else {
             // 判定模型不可用：降级为普通多分区联合检索。
             AgentLog.warning("[decision-multi] 判定模型不可用，降级为普通多库联合检索")
@@ -1491,7 +1516,7 @@ public final class Agent: @unchecked Sendable {
         // 对话状态：最近一条用户输入 + 当前问句。
         let stateText = "用户问句：\(query)"
         // ① 第一次判定：为每个分区构造「领域名 + 代表文档名」描述，模型打分选库。
-        let zoneDescriptions = zones.map { zone -> String in
+        let zoneDescriptions = searchZones.map { zone -> String in
             let docs = (try? searchEngine(for: zone.id)?.listDocuments(limit: 8).names) ?? []
             return "知识分区【\(zone.name)】：代表文档 \(docs.joined(separator: "、"))"
         }
@@ -1504,19 +1529,20 @@ public final class Agent: @unchecked Sendable {
                                    coreSentenceCount: 3, useCoreSentences: false,
                                    progress: nil)
         }
-        AgentLog.info("[decision-multi] ①选库判定完成：\(zip(zones, zoneScores).map { "\($0.0.name)=\(String(format: "%.3f", $0.1))" }.joined(separator: ", "))")
+        AgentLog.info("[decision-multi] ①选库判定完成：\(zip(searchZones, zoneScores).map { "\($0.0.name)=\(String(format: "%.3f", $0.1))" }.joined(separator: ", "))")
         DecisionScoreLog.ranked(
-            label: "zone_select_strict", names: zones.map(\.name), scores: zoneScores,
+            label: "zone_select_strict", names: searchZones.map(\.name), scores: zoneScores,
             threshold: 0.4, question: query,
             extra: "及格线=0.40 保底至少选2库")
         var selected: [(zone: KnowledgeZone, weight: Double)] = []
-        for (i, zone) in zones.enumerated() {
+        for (i, zone) in searchZones.enumerated() {
             let s = i < zoneScores.count ? zoneScores[i] : 0
             if s >= 0.4 { selected.append((zone, s)) }
         }
         // 只选中 0/1 个分区时保底扩展到得分最高的 2 个：多分区场景应体现
         // 「联合检索」，避免判定阈值把范围收窄成单库（看起来像没启用多库）。
-        let rankedZones = zones.enumerated().sorted { i, j in
+        // 定向单库时不做此扩展，否则会把未定向的分区拉进来。
+        let rankedZones = searchZones.enumerated().sorted { i, j in
             let si = i.offset < zoneScores.count ? zoneScores[i.offset] : 0
             let sj = j.offset < zoneScores.count ? zoneScores[j.offset] : 0
             return si > sj
@@ -1532,7 +1558,7 @@ public final class Agent: @unchecked Sendable {
         }
         if selected.isEmpty {
             // 全不达标时保守选全部（避免漏检），权重用各分区自己的判定分+0.01。
-            selected = zones.enumerated().map { i, zone in
+            selected = searchZones.enumerated().map { i, zone in
                 let own = i < zoneScores.count ? zoneScores[i] : 0
                 return (zone, own + 0.01)
             }
@@ -1545,7 +1571,7 @@ public final class Agent: @unchecked Sendable {
             selected.compactMap { item in
                 guard let engine = searchEngine(for: item.zone.id) else { return nil }
                 let hits = (try? engine.decisionCoarseFTS(query: query, topK: perZone,
-                                                          source: source)) ?? []
+                                                          source: effectiveSource)) ?? []
                 return hits.isEmpty ? nil : (item.zone, item.weight, hits)
             }
         AgentLog.info("[decision-multi] ②粗筛：\(coarseResults.map { "\($0.zone.name)=\($0.hits.count)" }.joined(separator: ", "))")
@@ -1601,10 +1627,14 @@ public final class Agent: @unchecked Sendable {
         AgentLog.info("[decision-multi] 完成：返回 Top\(citations.count) "
             + "\(citations.map { "\($0.source):\(String(format: "%.3f", $0.score))" }.joined(separator: ", "))，"
             + "总耗时 \(Int(Date().timeIntervalSince(started) * 1000))ms")
+        // decision 召回本身即按判定分过滤，有命中即材料就位。
         let outcome = RAGRetrievalOutcome(context: MultiZoneRetrieval.primaryContext(citations),
-                                          citations: citations)
+                                          citations: citations,
+                                          maxScore: citations.map(\.score).max() ?? 0,
+                                          relevanceConfirmed: !citations.isEmpty)
         // 跨分区判定模式同样融合统一图谱上下文。
-        return await ragEngine.mergedWithKnowledgeGraph(outcome, query: query, source: source)
+        return await ragEngine.mergedWithKnowledgeGraph(outcome, query: query,
+                                                         source: effectiveSource)
     }
 
     /// `closeLLM=false` 供 RSI 探针等共享主 LLM 的旁路 Agent 使用：

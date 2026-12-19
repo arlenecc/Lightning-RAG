@@ -1615,4 +1615,27 @@ final class RAGEngineTests: XCTestCase {
                        "全部不相关时不能用过滤前的最高分放行")
         engine.close()
     }
+
+    /// decision 召回本身即按判定分过滤：有命中就必须导出完成度指标，
+    /// 否则向量配置下内核完成度快通道被静默关闭。
+    func testRagSearchToolDecisionModeEmitsConfidenceMetrics() async throws {
+        var config = AgentConfig()
+        config.ragMode = "decision"
+        let engine = RAGEngine(config: config, knowledgeBase: "unused-decision-mode")
+        let citations = [
+            RAGCitation(id: "1", rank: 1, source: "contract.md",
+                        text: "当事人一方违约应承担违约责任。", score: 0.82, isPrimary: true),
+        ]
+        let tool = RagSearchTool(config: config, engine: engine,
+                                 searchHandler: { _, _, _ in
+            RAGRetrievalOutcome(context: "### [1] 来源: contract.md\n当事人一方违约应承担违约责任。",
+                                citations: citations, maxScore: 0.82,
+                                relevanceConfirmed: true)
+        })
+        let result = try await tool.run(["query": .string("违约责任")])
+        XCTAssertTrue(result.success)
+        XCTAssertEqual(result.metrics["rag_max_score"] ?? -1, 0.82, accuracy: 1e-9)
+        XCTAssertEqual(result.metrics["rag_relevance_confirmed"], 1)
+        engine.close()
+    }
 }

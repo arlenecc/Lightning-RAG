@@ -5497,8 +5497,11 @@ public final class RAGEngine {
             h.score = item.score
             return h
         }
+        // decision 的召回本身就是按判定分过滤后的结果，有命中即材料就位。
         return RAGRetrievalOutcome(context: Self.formatPrimaryContext(hits: hits),
-                                   citations: citations)
+                                   citations: citations,
+                                   maxScore: citations.map(\.score).max() ?? 0,
+                                   relevanceConfirmed: !citations.isEmpty)
     }
 
     private func searchWithCitationsImpl(query: String, topK: Int,
