@@ -44,4 +44,34 @@ final class ThinkSplitterMiniCPMTests: XCTestCase {
         let out = run(rawChunks: chunks, startInThink: false)
         XCTAssertFalse(out.content.contains("<function"), "正文不得残留 function: \(out.content)")
     }
+
+    /// Ternary-Bonsai 方言：模型用 `<thinking>…</thinking>`，必须同样进思考区。
+    func testThinkingDialectRoutedToReasoning() {
+        let chunks = [
+            "<thinking>\n用户想知道知识库内容。\n",
+            "</thinking>\n\n",
+            "知识库中有 422 个切片。",
+        ]
+        let out = run(rawChunks: chunks, startInThink: false)
+        XCTAssertTrue(out.reasoning.contains("用户想知道"), "思考应进 reasoning: \(out.reasoning)")
+        XCTAssertTrue(out.content.contains("知识库中有"), "正文应保留回答: \(out.content)")
+        XCTAssertFalse(out.content.contains("<thinking>"), "正文不得残留标签: \(out.content)")
+        XCTAssertFalse(out.content.contains("用户想知道"), "思考不得泄漏到正文: \(out.content)")
+    }
+
+    /// 起始标签被 tokenizer 切成多块时仍要识别，不能把 `<thin` 当正文吐出去。
+    func testThinkingDialectSplitAcrossChunks() {
+        let chunks = ["<thin", "king>内部推理</thin", "king>最终回答"]
+        let out = run(rawChunks: chunks, startInThink: false)
+        XCTAssertEqual(out.reasoning, "内部推理")
+        XCTAssertEqual(out.content, "最终回答")
+    }
+
+    /// 模板探针两种方言都判 true；`enable_thinking=false` 的 `<think></think>`
+    /// 模板必须判 false，否则思考后的正文会被整段吞掉。
+    func testTemplateProbeDialects() {
+        XCTAssertTrue(templateStartsInThink("<|im_start|>assistant\n<think>\n"))
+        XCTAssertTrue(templateStartsInThink("<|im_start|>assistant\n<thinking>\n"))
+        XCTAssertFalse(templateStartsInThink("<think>\n\n</think>\n\n"))
+    }
 }

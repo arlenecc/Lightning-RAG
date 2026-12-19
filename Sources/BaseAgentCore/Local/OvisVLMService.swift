@@ -141,7 +141,7 @@ public final class OvisVLMService: VLMService, @unchecked Sendable {
     /// 去掉 Qwen/Ovis 可能输出的 think 片段，只保留最终 Markdown 正文。
     private static func stripThinking(_ text: String) -> String {
         var result = text
-        let pattern = "<think>[\\s\\S]*?</think>"
+        let pattern = "<(thinking|think)>[\\s\\S]*?</\\1>"
         // NSRegularExpression 是 autoreleased 的 Foundation 对象，长批量推理下
         // 需在 autoreleasepool 内创建，否则随并发工作线程累积。
         let stripped = autoreleasepool {
@@ -154,6 +154,8 @@ public final class OvisVLMService: VLMService, @unchecked Sendable {
         result = stripped
             .replacingOccurrences(of: "<think>", with: "")
             .replacingOccurrences(of: "</think>", with: "")
+            .replacingOccurrences(of: "<thinking>", with: "")
+            .replacingOccurrences(of: "</thinking>", with: "")
         return result
     }
 }

@@ -252,6 +252,12 @@ private func stripAnchorProtocolEcho(_ text: String) -> String {
 public func stripSummaryTags(_ content: String) -> String {
     var cleaned = KernelRegex.replace(summaryRegex, in: content, with: "",
                                       options: [.dotMatchesLineSeparators, .caseInsensitive])
+    // 兜底：不经 ThinkSplitter 的后端/兜底答案里若残留 `<thinking>…</thinking>`，
+    // 整块从正文剥掉；孤立的 `</summary>` 同样是协议噪声，不能留在对话气泡。
+    cleaned = KernelRegex.replace("<thinking>[\\s\\S]*?</thinking>", in: cleaned, with: " ",
+                                  options: [.caseInsensitive])
+    cleaned = KernelRegex.replace("</?summary>", in: cleaned, with: "",
+                                  options: [.caseInsensitive])
     cleaned = stripAnchorProtocolEcho(cleaned)
     return cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
 }
@@ -264,14 +270,39 @@ public func hasSummaryTag(_ content: String) -> Bool {
                                            options: [.dotMatchesLineSeparators, .caseInsensitive])
 }
 
-/// 模型跳过 `<think>` 起始标签、直接输出思考并以 `</think>` 收尾时，
+/// chat template 是否以思考起始标签收尾（生成内容直接从思考开始）。
+///
+/// 兼容 `<think>` / `<thinking>` 两种方言；`enable_thinking=false` 时模板以
+/// `<think>\n\n</think>` 收尾，必须判 false，否则思考后的正文会被吞进思考区。
+public func templateStartsInThink(_ rendered: String) -> Bool {
+    let tail = rendered.trimmingCharacters(in: .whitespacesAndNewlines)
+    return tail.hasSuffix("<think>") || tail.hasSuffix("<thinking>")
+}
+
+/// 文本里是否含完整的思考起始标签（两种方言）。
+public func hasThinkOpenTag(_ text: String) -> Bool {
+    text.range(of: "<think>", options: [.caseInsensitive]) != nil
+        || text.range(of: "<thinking>", options: [.caseInsensitive]) != nil
+}
+
+/// 最早的思考关闭标签（`</think>` / `</thinking>`）。
+public func firstThinkCloseRange(in text: String) -> Range<String.Index>? {
+    var best: Range<String.Index>?
+    for tag in ["</think>", "</thinking>"] {
+        guard let r = text.range(of: tag, options: [.caseInsensitive]) else { continue }
+        if best == nil || r.lowerBound < best!.lowerBound { best = r }
+    }
+    return best
+}
+
+/// 模型跳过思考起始标签、直接输出思考并以关闭标签收尾时，
 /// 把标签之前的内容归入 reasoning，正文只保留标签之后的部分。
 ///
-/// 正常路径由本地 LLM 的 think 流式切分处理；这里兜底模板未给出
-/// `<think>` 前缀、但模型自行补了关闭标签的情况，避免思考过程进入
-/// 正文、入库和下一轮上下文。
+/// 正常路径由本地 LLM 的 think 流式切分处理；这里兜底模板未给出思考前缀、
+/// 但模型自行补了关闭标签的情况，避免思考过程进入正文、入库和下一轮上下文。
 public func splitStrayThinking(_ content: String) -> (content: String, reasoning: String) {
-    guard !content.contains("<think>"), let range = content.range(of: "</think>") else {
+    // 完整思考块交给 LLM 层切分，这里不重复处理。
+    guard !hasThinkOpenTag(content), let range = firstThinkCloseRange(in: content) else {
         return (content, "")
     }
     let reasoning = String(content[..<range.lowerBound])
@@ -323,9 +354,23 @@ public struct SummaryStreamFilter {
                 pending = String(pending[range.upperBound...])
                 inSummary = false
             } else {
-                guard let range = pending.range(of: "<summary>",
-                                                options: [.caseInsensitive]) else {
-                    // 暂存可能是 "<summary>" 前缀的尾部，避免标签被拆到两个 chunk。
+                // 同时找起始与游离关闭标签：模型偶尔只吐 `</summary>`（起始标签
+                // 被上游思考切分吞掉），这种协议噪声不能留在对话气泡里。
+                let open = pending.range(of: "<summary>", options: [.caseInsensitive])
+                let close = pending.range(of: "</summary>", options: [.caseInsensitive])
+                let picked: (range: Range<String.Index>, opens: Bool)?
+                switch (open, close) {
+                case (let a?, let b?):
+                    picked = a.lowerBound <= b.lowerBound ? (a, true) : (b, false)
+                case (let a?, nil):
+                    picked = (a, true)
+                case (nil, let b?):
+                    picked = (b, false)
+                case (nil, nil):
+                    picked = nil
+                }
+                guard let pick = picked else {
+                    // 暂存可能是标签前缀的尾部，避免标签被拆到两个 chunk。
                     let hold = Self.heldSuffixLength(pending)
                     if hold > 0 {
                         Self.route(String(pending.dropLast(hold)),
@@ -339,11 +384,11 @@ public struct SummaryStreamFilter {
                 }
                 // summary 块对正文不可见：块前空白整段丢弃，块前正文的尾部
                 // 悬挂空白也一并丢弃，只保留可见文字。
-                let before = String(pending[..<range.lowerBound])
+                let before = String(pending[..<pick.range.lowerBound])
                 Self.route(before, into: &content, hold: &whitespaceHold)
                 whitespaceHold = ""
-                pending = String(pending[range.upperBound...])
-                inSummary = true
+                pending = String(pending[pick.range.upperBound...])
+                inSummary = pick.opens
             }
         }
 
@@ -362,7 +407,10 @@ public struct SummaryStreamFilter {
                 if !summary.hasSuffix("\n") { summary += "\n" }
             }
         } else {
-            content = pending.trimmingCharacters(in: .whitespacesAndNewlines)
+            // 尾块可能是被拆开的半截标签，别让协议噪声残留到气泡里。
+            content = KernelRegex.replace("</?summary>", in: pending, with: "",
+                                          options: [.caseInsensitive])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
         }
         pending = ""
         inSummary = false
@@ -385,16 +433,19 @@ public struct SummaryStreamFilter {
     }
 
     private static func heldSuffixLength(_ text: String) -> Int {
-        let tag = "<summary>"
         let lower = text.lowercased()
-        let limit = min(tag.count, lower.count)
-        guard limit > 0 else { return 0 }
-        for length in stride(from: limit, through: 1, by: -1) {
-            if tag.hasPrefix(String(lower.suffix(length))) {
-                return length
+        var best = 0
+        for tag in ["<summary>", "</summary>"] {
+            let limit = min(tag.count, lower.count)
+            guard limit > best else { continue }
+            for length in stride(from: limit, through: best + 1, by: -1) {
+                if tag.hasPrefix(String(lower.suffix(length))) {
+                    best = length
+                    break
+                }
             }
         }
-        return 0
+        return best
     }
 }
 

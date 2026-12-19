@@ -1440,10 +1440,11 @@ final class RAGEngineTests: XCTestCase {
             XCTAssertEqual(citation.rank, index + 1)
             if index > 0 { XCTAssertFalse(citation.isPrimary) }
         }
-        // 无决策模型 → fail-open：每条采纳切片一个 `### [n] 来源:` 压缩段。
-        XCTAssertEqual(outcome.context.components(separatedBy: "### [").count - 1,
-                       outcome.citations.count)
-        XCTAssertTrue(outcome.context.contains("相关度判定暂不可用"))
+        // 新的上下文组装：top-1 原文一段 + 其余合并核心句一段，不再逐片判定过滤。
+        XCTAssertEqual(outcome.context.components(separatedBy: "### [").count - 1, 2)
+        XCTAssertTrue(outcome.context.contains(outcome.citations[0].text),
+                      "top-1 必须原文进入上下文")
+        XCTAssertTrue(outcome.context.contains("核心观点句"))
         XCTAssertTrue(outcome.context.contains("来源: \(outcome.citations[0].source)"))
 
         // 指定来源无匹配（明确返回空，不退化成全局检索）：兜底文案，无气泡。
@@ -1493,15 +1494,17 @@ final class RAGEngineTests: XCTestCase {
         XCTAssertEqual(recorder.received.count, 1)
         XCTAssertGreaterThan(recorder.received[0].count, 1)
         XCTAssertTrue(recorder.received[0][0].isPrimary)
-        // 进上下文的压缩段数与采纳切片数一致。
+        // 新上下文：top-1 原文直入 + 其余切片合并后的一段核心句，共两段。
         let body = result.toMessage()
-        XCTAssertEqual(body.components(separatedBy: "### [").count - 1,
-                       recorder.received[0].count)
+        XCTAssertEqual(body.components(separatedBy: "### [").count - 1, 2)
+        XCTAssertTrue(body.contains(recorder.received[0][0].text),
+                      "top-1 必须原文进入上下文")
+        XCTAssertTrue(body.contains("核心观点句"), "其余切片须经核心句压缩")
         XCTAssertEqual(result.metrics["rag_max_score"] ?? 0,
                        recorder.received[0].map(\.score).max() ?? 0,
                        accuracy: 1e-9)
-        XCTAssertEqual(result.metrics["rag_relevance_confirmed"], 0,
-                       "无决策模型时 fail-open，不能确认存在相关切片")
+        XCTAssertEqual(result.metrics["rag_relevance_confirmed"], 1,
+                       "二元过滤移除后，有召回命中即确认材料就位")
         engine.close()
     }
 

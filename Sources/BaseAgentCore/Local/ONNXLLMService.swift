@@ -280,10 +280,8 @@ public final class ONNXLLMService: LLMService, PreloadableLLMService,
             }
             let cachedPromptTokens = reused ? tokens.count - suffix.count : 0
 
-            let startInThink = tokenizer
-                .decode(tokens, skipSpecialTokens: false)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-                .hasSuffix("<think>")
+            let startInThink = templateStartsInThink(
+                tokenizer.decode(tokens, skipSpecialTokens: false))
             var thinkSplitter = ThinkSplitter(startInThink: startInThink)
             var toolSplitter = ToolTagSplitter()
             var rawContent = generationPrefix

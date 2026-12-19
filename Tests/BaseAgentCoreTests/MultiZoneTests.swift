@@ -115,4 +115,43 @@ final class MultiZoneTests: XCTestCase {
         let b = fused.first { $0.id.hasPrefix("B|") }
         XCTAssertGreaterThan(a?.score ?? 0, (b?.score ?? 0) * 2, "权重高的分区得分显著更高")
     }
+
+    /// top-1 原文直入上下文；其余分片合并后只给核心句，不再逐片判定二元相关。
+    func testCompressedContextKeepsTop1AndCompressesRest() throws {
+        let top1 = "合同法第一百零七条规定当事人一方不履行合同义务应当承担违约责任。"
+        let filler = String(repeating: "这是与问题无关的补充说明文字。", count: 40)
+        let citations = [
+            RAGCitation(id: "law|1", rank: 1, source: "a.md", heading: "合同",
+                        text: top1, score: 0.9, isPrimary: true),
+            RAGCitation(id: "med|2", rank: 2, source: "b.md", heading: "诊疗",
+                        text: filler + "临床诊断应当结合患者症状与检查结果。", score: 0.8),
+        ]
+        let context = try compressedRAGContext(citations)
+        XCTAssertTrue(context.contains(top1), "top-1 必须原文进入上下文")
+        XCTAssertTrue(context.contains("其余 1 条"), "需说明其余分片数量")
+        XCTAssertTrue(context.contains("核心观点句"), "其余分片须走核心句压缩")
+        XCTAssertFalse(context.contains(filler), "其余分片不得整段原文进入上下文")
+    }
+
+    func testCompressedContextSingleCitationIsVerbatim() throws {
+        let text = "唯一命中切片的完整原文。"
+        let citations = [RAGCitation(id: "law|1", rank: 1, source: "a.md", text: text, score: 0.7)]
+        let context = try compressedRAGContext(citations)
+        XCTAssertTrue(context.contains(text))
+        XCTAssertFalse(context.contains("核心观点句"))
+    }
+
+    /// 目录类查询必须保留章节名+页码原文，不能被核心句提取压掉。
+    func testCompressedContextKeepsOutlineVerbatim() throws {
+        let outline = "# 第十二章解读波浪 …… 208\n诞生 …… 212 当海水遇到陆地 …… 224"
+        let citations = [
+            RAGCitation(id: "1", rank: 1, source: "水的密码.pdf", text: outline, score: 0.7),
+            RAGCitation(id: "2", rank: 2, source: "水的密码.pdf",
+                        text: "# 第十三章阿曼欣喜之旅 …… 244\n第十四章海岸 …… 260", score: 0.6),
+        ]
+        let context = try compressedRAGContext(citations, query: "水的密码 完整目录 所有章节")
+        XCTAssertTrue(context.contains("第十二章解读波浪"), "目录原文必须保留")
+        XCTAssertTrue(context.contains("第十三章阿曼欣喜之旅"))
+        XCTAssertFalse(context.contains("核心观点句"), "目录不走核心句压缩")
+    }
 }

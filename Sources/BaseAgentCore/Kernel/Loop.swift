@@ -1630,8 +1630,8 @@ public final class KernelLoop {
             }
             // rag_search 已确认找到匹配材料时视为达成完成度，生成前门与收尾门
             // 都不再判定（即使本批工具混有 update_plan 等非检索调用）：
-            // - 向量检索：召回最高相似度 > 0.5，或判定确认存在相关切片（任一即可）；
-            // - 极速检索：问句相关度判定确实执行且至少一条切片相关。
+            // - 向量检索：召回最高相似度 > 0.5，或本次有命中切片（任一即可）；
+            // - 极速检索：有精排命中即确认材料就位（二元过滤已移除）。
             // 不校验 op：rag_tools 省略 op 且带 query 时默认就是 search。
             for (i, result) in rawResults.enumerated()
             where i < toolCalls.count && toolCalls[i].name == "rag_tools" {

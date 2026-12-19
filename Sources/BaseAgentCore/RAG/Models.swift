@@ -115,6 +115,57 @@ public struct RAGCitation: Sendable, Identifiable, Equatable {
     }
 }
 
+/// 召回后统一的上下文组装：top-1 原文直入，其余分片合并后做一次核心观点句提取。
+///
+/// 不再用判定模型逐片做二元相关过滤——弱模型容易把召回的全部切片判成不相关，
+/// 让明明命中的材料整个丢掉。`### [` 分节标记保留内核 trimRagHistory /
+/// condenseIfNeeded 的逐片压缩语义。
+public func compressedRAGContext(_ citations: [RAGCitation],
+                                 query: String? = nil,
+                                 coreSentenceTopN: Int = 5,
+                                 isCancelled: (() -> Bool)? = nil) throws -> String {
+    guard let first = citations.first else {
+        return "（知识库中未找到相关内容）"
+    }
+    // 目录/章节清单类问句：核心句提取会把「第X章 …… 页码」压掉，直接给原文。
+    if let query, RAGEngine.isOutlineQuery(query) {
+        let outlines = citations.filter { RAGEngine.looksLikeOutlineText($0.text) }
+        if !outlines.isEmpty {
+            let blocks = outlines.prefix(8).enumerated().map { index, c in
+                "### [\(index + 1)] 来源: \(c.source) (分数: "
+                    + String(format: "%.4f", c.score) + ")\n"
+                    + String(c.text.prefix(1_500))
+            }.joined(separator: "\n\n")
+            return "已召回目录/章节结构切片（原文，供列目录与按章节检索）：\n\n" + blocks
+        }
+    }
+    let heading = first.heading.isEmpty ? "" : "\n章节: \(first.heading)"
+    let top1 = "### [1] 来源: \(first.source) (分数: "
+        + String(format: "%.4f", first.score) + ")\(heading)\n\(first.text)"
+    let rest = Array(citations.dropFirst())
+    guard !rest.isEmpty else {
+        return "本次检索召回 1 条相关分片，已全部进入上下文：\n\n" + top1
+    }
+    let merged = rest.map(\.text).joined(separator: "\n")
+    // 滑窗 TextRank 是同步 CPU 活：限制送入体量并透传取消，避免长分片叠加
+    // 造成数秒不可中断的卡顿（top-1 原文已完整保留，这里只做补充压缩）。
+    let budget = 20_000
+    let sample = merged.count > budget ? String(merged.prefix(budget)) : merged
+    let core = try CoreOpinionExtractor.extractScanningAll(
+        sample, topN: max(1, coreSentenceTopN), isCancelled: isCancelled)
+    let body = core.isEmpty
+        ? String(sample.prefix(2_000))
+        : core.map { "- \($0)" }.joined(separator: "\n")
+    let truncated = merged.count > budget
+        ? "\n（其余分片合计 \(merged.count) 字，取前 \(budget) 字提取核心句）" : ""
+    let sources = rest.map { c in
+        c.source.isEmpty ? c.heading : (c.source as NSString).lastPathComponent
+    }.joined(separator: "、")
+    return "本次共召回 \(citations.count) 条相关分片：得分最高的 1 条原文进入上下文，"
+        + "其余 \(rest.count) 条（\(sources)）合并后提取核心观点句如下：\n\n"
+        + top1 + "\n\n### [2] 其余分片核心观点句（\(rest.count) 条）\n" + body + truncated
+}
+
 /// 检索即展示的检索产出：`context` 只含进模型上下文的内容
 /// （默认检索为相关切片的压缩句，其余模式为 top-1 切片 + 图谱实体/关系），
 /// `citations` 是采纳的切片，供 UI 气泡展示；`maxScore` 是召回阶段最高分，
@@ -123,8 +174,8 @@ public struct RAGRetrievalOutcome: Sendable {
     public var context: String
     public var citations: [RAGCitation]
     public var maxScore: Double
-    /// 相关度判定是否真正执行、且至少有一条切片被判相关（极速检索的完成度依据）。
-    /// fail-open（模型不可用/失败）或全部不相关时为 false。
+    /// 是否确认「材料已就位」（内核完成度快通道依据）。二元相关过滤移除后，
+    /// 语义改为「本次检索有精排/召回命中且已采纳切片」；无命中为 false。
     public var relevanceConfirmed: Bool
 
     public init(context: String, citations: [RAGCitation], maxScore: Double = 0,

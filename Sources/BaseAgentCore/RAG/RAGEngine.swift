@@ -5557,13 +5557,17 @@ public final class RAGEngine {
                         query: query, source: source)
                     return kgOnly
                 }
-                // 极速检索与默认检索一致：先用问句判定切片相关性，只采纳相关切片；
-                // 上下文由「判定时提取的 top5 问句相关句 + 切片核心代表句」压缩组成。
-                let maxScore = outcome.citations.map(\.score).max() ?? 0
-                let filtered = try await relevanceFilteredOutcome(
-                    query: query, citations: outcome.citations, maxScore: maxScore,
-                    timeout: timeout, timing: timing)
-                let merged = await mergedWithKnowledgeGraph(filtered, query: query, source: source)
+                // 极速检索与默认检索一致：不再做判定模型二元过滤，避免把召回的
+                // 全部切片判成不相关。top-1 原文直入，其余合并后做一次核心句压缩。
+                let assembled = RAGRetrievalOutcome(
+                    context: try compressedRAGContext(outcome.citations, query: query,
+                                                      isCancelled: { Task.isCancelled }),
+                    citations: outcome.citations,
+                    maxScore: outcome.citations.map(\.score).max() ?? 0,
+                    // 极速模式完成度只认「确认」；二元过滤移除后，有精排命中
+                    // 即视为材料已就位（与决策模式 BM25 命中口径一致）。
+                    relevanceConfirmed: !outcome.citations.isEmpty)
+                let merged = await mergedWithKnowledgeGraph(assembled, query: query, source: source)
                 citationCount = merged.citations.count
                 return merged
             } catch is RerankTimeout {
@@ -5589,35 +5593,22 @@ public final class RAGEngine {
         guard !hits.isEmpty else {
             return RAGRetrievalOutcome(context: "（知识库中未找到相关内容）", citations: [])
         }
-        let maxScore = hits.map(\.score).max() ?? 0
-        let filtered = try await relevanceFilteredOutcome(
-            query: query, hits: hits, maxScore: maxScore,
-            timeout: timeout, timing: timing)
-        citationCount = filtered.citations.count
-        return filtered
-    }
-
-    /// 默认/极速检索的「问句相关度过滤 + 压缩上下文」。
-    ///
-    /// 1. 用决策模型对每条切片做二元相关性判定（输入是 query-aware top5 句）；
-    /// 2. 判定不相关的切片不采纳，也不占用上下文；
-    /// 3. 采纳切片按「问句相关 top5 句 + 核心代表句」去重压缩后提供给模型。
-    ///
-    /// 判定模型不可用/失败时 fail-open：保留全部切片，但仍做压缩，
-    /// 避免一次模型缺失让检索完全不可用。任务取消会向上抛出，不被 fail-open 吞掉。
-    private func relevanceFilteredOutcome(query: String, hits: [SearchHit],
-                                          maxScore: Double, timeout: Double?,
-                                          timing: RAGSearchTiming) async throws
-        -> RAGRetrievalOutcome {
+        // 不再做判定模型二元过滤：top-1 原文直入，其余合并后做一次核心句压缩。
         let citations = hits.enumerated().map { index, hit in
             RAGCitation(id: String(hit.rowID), rank: index + 1,
                         source: (hit.source as NSString).lastPathComponent,
                         heading: hit.heading, text: hit.text,
                         score: hit.score, isPrimary: index == 0)
         }
-        return try await relevanceFilteredOutcome(query: query, citations: citations,
-                                                  maxScore: maxScore, timeout: timeout,
-                                                  timing: timing)
+        let assembled = RAGRetrievalOutcome(
+            context: try compressedRAGContext(citations, query: query,
+                                              isCancelled: { Task.isCancelled }),
+            citations: citations,
+            maxScore: hits.map(\.score).max() ?? 0,
+            // 二元过滤移除后，有召回命中即视为材料已就位（与极速模式同口径）。
+            relevanceConfirmed: true)
+        citationCount = assembled.citations.count
+        return assembled
     }
 
     /// 目录/章节清单类问句：这类问题要的是「有哪些章」，不是语义内容。
@@ -5640,8 +5631,16 @@ public final class RAGEngine {
         return hasPageNumbers
     }
 
-    /// 对已召回切片做同一套过滤与压缩；多分区融合的默认向量/重排路径、
-    /// 极速检索（ColBERT）路径复用。`timing` 为空时不记录阶段耗时。
+    /// 遗留的「问句二元相关过滤 + 压缩上下文」实现，默认/极速检索主链路已不再
+    /// 调用（改用 `compressedRAGContext`：top-1 原文 + 其余核心句），保留给
+    /// 目录类查询回归测试使用。
+    ///
+    /// 1. 用决策模型对每条切片做二元相关性判定（输入是 query-aware top5 句）；
+    /// 2. 判定不相关的切片不采纳，也不占用上下文；
+    /// 3. 采纳切片按「问句相关 top5 句 + 核心代表句」去重压缩后提供给模型。
+    ///
+    /// 判定模型不可用/失败时 fail-open：保留全部切片，但仍做压缩，
+    /// 避免一次模型缺失让检索完全不可用。任务取消会向上抛出，不被 fail-open 吞掉。
     func relevanceFilteredOutcome(query: String, citations: [RAGCitation],
                                   maxScore: Double, timeout: Double?,
                                   timing: RAGSearchTiming? = nil) async throws

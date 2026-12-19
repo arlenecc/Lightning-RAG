@@ -201,13 +201,15 @@ private final class ONNXVLMLoaded: @unchecked Sendable {
     /// 去掉可能的 think 片段，只保留最终 Markdown 正文。
     private static func stripThinking(_ text: String) -> String {
         var result = text
-        if let regex = try? NSRegularExpression(pattern: "<think>[\\s\\S]*?</think>", options: []) {
+        if let regex = try? NSRegularExpression(pattern: "<(thinking|think)>[\\s\\S]*?</\\1>", options: []) {
             let range = NSRange(result.startIndex..<result.endIndex, in: result)
             result = regex.stringByReplacingMatches(in: result, options: [], range: range, withTemplate: "")
         }
         return result
             .replacingOccurrences(of: "<think>", with: "")
             .replacingOccurrences(of: "</think>", with: "")
+            .replacingOccurrences(of: "<thinking>", with: "")
+            .replacingOccurrences(of: "</thinking>", with: "")
     }
 }
 

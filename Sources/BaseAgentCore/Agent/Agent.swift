@@ -1277,9 +1277,9 @@ public final class Agent: @unchecked Sendable {
         }
 
         let isColbert = config.colbertReaderEnabled
-        // 每库「只粗筛 20 条」（向量=coarseSearch / 极速=coarseCandidates），
+        // 每库「只粗筛 10 条」（向量=coarseSearch / 极速=coarseCandidates），
         // 返回带 zoneID 与库内原始 id 的中间候选，供跨库统一 RRF 融合。
-        let coarsePerZone = 20
+        let coarsePerZone = 10
         let groups: [MultiZoneRetrieval.CandidateGroup] = await withTaskGroup(
             of: MultiZoneRetrieval.CandidateGroup?.self) { group in
             for zone in selectedZones {
@@ -1330,12 +1330,12 @@ public final class Agent: @unchecked Sendable {
             AgentLog.warning("[multi-zone] 所有分区均无有效粗筛候选，降级为默认库检索")
             return try await ragEngine.searchWithCitations(query: query, topK: topK, source: source)
         }
-        let fused20 = Array(MultiZoneRetrieval.fuseCandidates(validGroups,
-                                                               topK: 20,
-                                                               rrfK: config.ragRRFK).prefix(20))
-        AgentLog.info("[multi-zone] 跨库 RRF 融合：\(groups.count) 分区 → \(fused20.count) 条候选，"
+        let fused10 = Array(MultiZoneRetrieval.fuseCandidates(validGroups,
+                                                               topK: 10,
+                                                               rrfK: config.ragRRFK).prefix(10))
+        AgentLog.info("[multi-zone] 跨库 RRF 融合：\(groups.count) 分区 → \(fused10.count) 条候选，"
             + "总耗时 \(Int(Date().timeIntervalSince(started) * 1000))ms")
-        guard !fused20.isEmpty else {
+        guard !fused10.isEmpty else {
             return RAGRetrievalOutcome(context: "（知识库中未找到相关内容）", citations: [])
         }
 
@@ -1348,7 +1348,7 @@ public final class Agent: @unchecked Sendable {
             do {
                 let budget = config.ragQueryTimeoutSeconds == 0
                     ? Double.greatestFiniteMagnitude : max(30, config.ragQueryTimeoutSeconds * 3)
-                let passages = fused20.map { $0.text.isEmpty ? "（该分区无正文）" : $0.text }
+                let passages = fused10.map { $0.text.isEmpty ? "（该分区无正文）" : $0.text }
                 let scores = try await RAGEngine.withTimeout(budget) {
                     try await scorer.score(query: query, passages: passages,
                                            coreSentenceCount: self.config.decisionCoreSentenceCount,
@@ -1356,12 +1356,12 @@ public final class Agent: @unchecked Sendable {
                                            progress: nil)
                 }
                 // topK（工具契约）与 decisionTopN 取较小，尊重调用方的气泡数量。
-                let n = max(1, min(topK, config.decisionTopN, fused20.count))
-                let ranked = zip(fused20.indices, scores)
+                let n = max(1, min(topK, config.decisionTopN, fused10.count))
+                let ranked = zip(fused10.indices, scores)
                     .sorted { $0.1 > $1.1 ? true : ($0.1 == $1.1 && $0.0 < $1.0) }
                     .prefix(n)
                 citations = ranked.enumerated().map { i, pair in
-                    let c = fused20[pair.0]
+                    let c = fused10[pair.0]
                     return RAGCitation(id: "\(c.zoneID)|\(c.localID)", rank: i + 1,
                                 source: c.source.isEmpty ? c.zoneName : (c.source as NSString).lastPathComponent,
                                 heading: c.heading, text: passages[pair.0],
@@ -1370,9 +1370,9 @@ public final class Agent: @unchecked Sendable {
                 usedDecision = true
                 DecisionScoreLog.ranked(
                     label: "zone_fusion_decision",
-                    names: fused20.map { $0.zoneName + "/" + ($0.source as NSString).lastPathComponent },
+                    names: fused10.map { $0.zoneName + "/" + ($0.source as NSString).lastPathComponent },
                     scores: scores, question: query,
-                    extra: "取 Top\(n)/\(fused20.count) 无及格线(按分数排序)")
+                    extra: "取 Top\(n)/\(fused10.count) 无及格线(按分数排序)")
                 AgentLog.info("[multi-zone] 判定模式汇总：\(citations.count) 条，"
                     + "耗时 \(Int(Date().timeIntervalSince(started) * 1000))ms")
             } catch {
@@ -1381,24 +1381,32 @@ public final class Agent: @unchecked Sendable {
         }
         if !usedDecision {
             citations = isColbert
-                ? try await colbertFusedRerank(fused20, query: query, topK: topK)
-                : try await vectorFusedRerank(fused20, query: query, topK: topK)
+                ? try await colbertFusedRerank(fused10, query: query, topK: topK)
+                : try await vectorFusedRerank(fused10, query: query, topK: topK)
         }
-        // 默认向量/重排路径、极速（ColBERT）路径与单库一致：先按问句判定切片
-        // 相关性，只把相关切片的「问句相关句 + 核心代表句」交给模型；判定全部
-        // 不相关时返回未找到。判定汇总模式（multiZoneUseDecisionJudge）即使失败
-        // 降级也不再二次判定，避免同一次查询连续等两轮模型超时。
-        if !usedDecision && !config.multiZoneUseDecisionJudge {
-            let maxScore = citations.map(\.score).max() ?? 0
-            let filtered = try await ragEngine.relevanceFilteredOutcome(
-                query: query, citations: citations, maxScore: maxScore, timeout: nil)
-            return await ragEngine.mergedWithKnowledgeGraph(
-                filtered, query: query, source: source)
+        // 移除判定模型的二元相关过滤：弱模型容易把召回的全部切片判成不相关，
+        // 让明明命中的材料整个丢掉。改为 top-1 原文直入、其余合并后做一次
+        // 核心观点句提取压缩；判定汇总模式仍沿用原来的 top-1 上下文。
+        if !usedDecision {
+            let outcome = RAGRetrievalOutcome(
+                context: try compressedRAGContext(citations, query: query,
+                                                  isCancelled: { Task.isCancelled }),
+                citations: citations,
+                maxScore: citations.map(\.score).max() ?? 0,
+                // 极速模式的完成度只认「判定确认」；二元过滤移除后，有精排
+                // 命中即视为材料已就位（与决策模式的 BM25 命中口径一致）。
+                relevanceConfirmed: isColbert && !citations.isEmpty)
+            return await ragEngine.mergedWithKnowledgeGraph(outcome, query: query, source: source)
         }
         let outcome = RAGRetrievalOutcome(context: MultiZoneRetrieval.primaryContext(citations),
                                           citations: citations)
         // 统一图谱（跨分区聚合抽取）融合：仅增强 context，不改变融合后的跨库 citations。
         return await ragEngine.mergedWithKnowledgeGraph(outcome, query: query, source: source)
+    }
+
+    /// 融合后送出的气泡条数：工具 topK 与面板重排 TopN 取小，至少 1。
+    private func multiZoneResultCount(topK: Int) -> Int {
+        max(1, min(topK, max(1, config.ragRerankTopN)))
     }
 
     /// 向量模式融合后精排：reranker 共享无状态，对全部候选文本一次性打分取 topK。
@@ -1410,7 +1418,7 @@ public final class Agent: @unchecked Sendable {
                       vectorScore: nil, ftsScore: nil, rrfScore: c.rrfScore, binaryScore: nil)
         }
         let reranked = await ragEngine.rerankHits(query: query, hits: hits, topK: topK)
-        return reranked.prefix(max(1, min(topK, config.decisionTopN, 10))).enumerated().map { i, item in
+        return reranked.prefix(multiZoneResultCount(topK: topK)).enumerated().map { i, item in
             // 用精排保留的原始索引映射回跨库候选，避免按 text 反查导致重复正文串台。
             let c = fused[item.originalIndex]
             let h = item.hit
@@ -1452,7 +1460,7 @@ public final class Agent: @unchecked Sendable {
                 scored += group.map { Scored(c: $0, score: $0.baseScore, text: $0.text) }
             }
         }
-        let top = scored.sorted { $0.score > $1.score }.prefix(max(1, min(topK, config.decisionTopN, 10)))
+        let top = scored.sorted { $0.score > $1.score }.prefix(multiZoneResultCount(topK: topK))
         return top.enumerated().map { i, s in
             RAGCitation(id: "\(s.c.zoneID)|\(s.c.localID)", rank: i + 1,
                         source: s.c.source.isEmpty ? s.c.zoneName : (s.c.source as NSString).lastPathComponent,

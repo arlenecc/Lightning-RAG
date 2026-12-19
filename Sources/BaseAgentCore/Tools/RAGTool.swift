@@ -54,13 +54,13 @@ func ragToolOK(_ text: String, metrics: [String: Double] = [:],
 
 /// 知识库检索工具：等价于 Python `RagSearchTool`。
 ///
-/// 检索即展示（Retrieval-as-Presentation）：默认检索与极速检索模式下，召回切片
-/// 先与问句做二元相关度判定，只有相关的切片进入上下文；每条切片以「问句相关
-/// top5 句 + 核心代表句」压缩后提供，不相关切片被过滤。全部采纳切片通过
-/// `AgentCallbacks.onRetrievedChunks` 推给 UI，作为气泡附在回复后供用户点开。
+/// 检索即展示（Retrieval-as-Presentation）：默认检索与极速检索模式下，不再做
+/// 判定模型的二元相关过滤（弱模型容易把召回的全部切片判成不相关）；top-1 切片
+/// 原文直入上下文，其余切片合并后统一做一次核心观点句提取压缩。全部采纳切片
+/// 通过 `AgentCallbacks.onRetrievedChunks` 推给 UI，作为气泡附在回复后供用户点开。
 public final class RagSearchTool: AgentTool {
     public let name = "rag_search"
-    public let description = "从本地知识库（RAG）检索与 query 相关的内容，可限定来源文件。query 请使用用户原始措辞，不要翻译或音译。默认检索与极速检索模式会先判定切片与问句的相关性，只把相关切片以「问句相关句 + 核心代表句」压缩进上下文，不相关切片会被过滤；其它检索模式只返回最相关的 1 条切片全文。如判定结果不足以回答，请换措辞再次检索。来源/章节只是索引标识、不是磁盘文件路径，无需再找原文件。此说明只针对知识库文档，不影响 web_scan / file_tools / shell_run 等其它工具。"
+    public let description = "从本地知识库（RAG）检索与 query 相关的内容，可限定来源文件。query 请使用用户原始措辞，不要翻译或音译。默认检索与极速检索模式下，得分最高的 1 条切片原文进入上下文，其余切片合并后提取核心观点句一并进入上下文；全部命中切片都会展示为引用气泡。其它检索模式只返回最相关的 1 条切片全文。如结果不足以回答，请换措辞再次检索。来源/章节只是索引标识、不是磁盘文件路径，无需再找原文件。此说明只针对知识库文档，不影响 web_scan / file_tools / shell_run 等其它工具。"
     public let parameters: JSONValue = ToolSupport.objectSchema(
         properties: [
             "query": ToolSupport.stringProperty("检索问题或关键词"),
@@ -111,9 +111,9 @@ public final class RagSearchTool: AgentTool {
                 callbacks?.onRetrievedChunks(outcome.citations)
             }
             // 完成度确认指标（内核按「任一成立」放行）：
-            // - 向量检索：召回最高分 > 0.5，或判定确认存在相关切片；
-            // - 极速检索：只认判定确认（MaxSim 分数与阈值不可比，不输出
-            //   rag_max_score，避免全部不相关时仍被最高分误放行）。
+            // - 向量检索：召回最高分 > 0.5，或本次有命中切片（relevanceConfirmed）；
+            // - 极速检索：只认 relevanceConfirmed（MaxSim 分数与阈值不可比，
+            //   不输出 rag_max_score）；二元过滤移除后，有精排命中即视为材料就位。
             let confirmed: Double = outcome.relevanceConfirmed ? 1 : 0
             // 没有任何采纳切片时 maxScore 必须归零：过滤前的召回最高分不能
             // 证明「材料已就位」，否则内核会凭它放行收尾、模型反复空搜。

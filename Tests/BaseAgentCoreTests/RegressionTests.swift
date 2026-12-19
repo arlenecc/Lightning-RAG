@@ -491,6 +491,35 @@ final class RegressionTests: XCTestCase {
         XCTAssertEqual(splitStrayThinking("普通回答").content, "普通回答")
     }
 
+    /// 回归：`</thinking>` 方言的游离关闭标签同样要把前面内容归入思考。
+    func testSplitStrayThinkingThinkingDialect() {
+        let raw = "先确认知识库状态，再回答。</thinking>知识库中有 422 个切片。"
+        let split = splitStrayThinking(raw)
+        XCTAssertEqual(split.content, "知识库中有 422 个切片。")
+        XCTAssertEqual(split.reasoning, "先确认知识库状态，再回答。")
+
+        let paired = "<thinking>思考</thinking>答案"
+        XCTAssertEqual(splitStrayThinking(paired).content, paired)
+    }
+
+    /// 回归：模型只吐 `</summary>`（起始标签已被上游吞掉）时，
+    /// 协议噪声不能进对话气泡。
+    func testSummaryStreamFilterDropsStrayCloseTag() {
+        var filter = SummaryStreamFilter()
+        let out = filter.feed("答案A</summary>答案B")
+        XCTAssertEqual(out.content, "答案A答案B")
+        XCTAssertTrue(out.summary.isEmpty)
+        let tail = filter.finish()
+        XCTAssertTrue(tail.content.isEmpty)
+        XCTAssertTrue(tail.summary.isEmpty)
+    }
+
+    /// 回归：兜底答案里残留的 `<thinking>` 块与孤立 summary 标签都要剥干净。
+    func testStripSummaryTagsRemovesThinkingBlockAndStrayTags() {
+        let raw = "<thinking>内部推理</thinking><summary>摘要</summary>答案</summary>"
+        XCTAssertEqual(stripSummaryTags(raw), "答案")
+    }
+
     func testSkillRequestClassificationSkipsGreetingsAndSimpleQueries() {
         XCTAssertTrue(SkillManager.isTrivialRequest("你好"))
         XCTAssertTrue(SkillManager.isTrivialRequest("今天天气怎么样？"))

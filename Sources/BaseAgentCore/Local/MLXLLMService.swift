@@ -2058,10 +2058,13 @@ private final class StatefulTokenIterator: TokenIteratorProtocol {
 
 // MARK: - 流式标签切分
 
-/// Qwen3 think 标签流式切分。`startInThink` 由 chat template 尾部是否已包含 `<think>` 决定。
+/// think 标签流式切分。`startInThink` 由 chat template 尾部是否带思考起始标签决定。
+/// 兼容两种方言：`<think>…</think>`（Qwen3/GLM4 等）与
+/// `<thinking>…</thinking>`（Ternary-Bonsai 等）；两种关闭标签对任一开启标签都收，
+/// 避免模型开/闭方言不一致时思考漏进对话气泡。
 struct ThinkSplitter {
-    private let openTag = "<think>"
-    private let closeTag = "</" + "think>"
+    private static let openTags = ["<think>", "<thinking>"]
+    private static let closeTags = ["</think>", "</thinking>"]
     private var inThink: Bool
     private var buffer = ""
 
@@ -2074,31 +2077,47 @@ struct ThinkSplitter {
         var output: [(reasoning: Bool, text: String)] = []
 
         while true {
-            let tag = inThink ? closeTag : openTag
-            if let range = buffer.range(of: tag) {
-                let before = String(buffer[..<range.lowerBound])
+            let tags = inThink ? Self.closeTags : Self.openTags
+            // 取位置最靠前的标签；同位置时长的优先，避免 `<think>` 抢在
+            // `<thinking>` 前被误识别。
+            var best: (range: Range<String.Index>, tag: String)?
+            for tag in tags {
+                guard let r = buffer.range(of: tag, options: [.caseInsensitive]) else { continue }
+                if best == nil || r.lowerBound < best!.range.lowerBound
+                    || (r.lowerBound == best!.range.lowerBound && tag.count > best!.tag.count) {
+                    best = (r, tag)
+                }
+            }
+            if let pick = best {
+                let before = String(buffer[..<pick.range.lowerBound])
                 if !before.isEmpty {
                     output.append((inThink, before))
                 }
-                buffer.removeSubrange(..<range.upperBound)
+                buffer.removeSubrange(..<pick.range.upperBound)
                 inThink.toggle()
-            } else {
-                // 仅当 buffer 尾部确实是 tag 的真前缀时才保留，否则整段吐出。
-                // 旧实现无条件保留 tag.count-1 个字符，会把普通正文（如
-                // "<function name=..."）切碎、工具 XML 片段漏进正文，且延迟到下个 chunk。
-                let maxKeep = min(tag.count - 1, buffer.count)
-                var keep = 0
-                for n in stride(from: maxKeep, through: 1, by: -1) {
-                    if String(buffer.suffix(n)) == String(tag.prefix(n)) { keep = n; break }
-                }
-                let split = buffer.index(buffer.endIndex, offsetBy: -keep)
-                let ready = String(buffer[..<split])
-                if !ready.isEmpty {
-                    output.append((inThink, ready))
-                }
-                buffer = String(buffer[split...])
-                break
+                continue
             }
+            // 仅当 buffer 尾部确实是某标签的真前缀时才保留，否则整段吐出。
+            // 旧实现无条件保留 tag.count-1 个字符，会把普通正文（如
+            // "<function name=..."）切碎、工具 XML 片段漏进正文，且延迟到下个 chunk。
+            var keep = 0
+            for tag in tags {
+                let maxKeep = min(tag.count - 1, buffer.count)
+                for n in stride(from: maxKeep, through: keep + 1, by: -1) {
+                    if String(buffer.suffix(n)).caseInsensitiveCompare(String(tag.prefix(n)))
+                        == .orderedSame {
+                        keep = n
+                        break
+                    }
+                }
+            }
+            let split = buffer.index(buffer.endIndex, offsetBy: -keep)
+            let ready = String(buffer[..<split])
+            if !ready.isEmpty {
+                output.append((inThink, ready))
+            }
+            buffer = String(buffer[split...])
+            break
         }
         return output
     }
@@ -2301,7 +2320,8 @@ struct ToolTagSplitter {
 
 /// chat template 探针结果。
 private struct TemplateProbe: Sendable {
-    /// 模板是否已经以 `<think>` 结尾（生成内容直接从思考开始）。
+    /// 模板是否已经以思考起始标签结尾（生成内容直接从思考开始）。
+    /// 兼容 `<think>` / `<thinking>` 两种方言。
     var startInThink: Bool
     /// 最后一个 assistant 标记之后的模板文本，用于重建 rawContent。
     var generationPrefix: String
@@ -2360,9 +2380,7 @@ private actor LLMLoadState {
             )
         }
         let rendered = await container.decode(tokenIds: tokens)
-        let startInThink = rendered
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .hasSuffix("<think>")
+        let startInThink = templateStartsInThink(rendered)
 
         var prefix = ""
         if let range = rendered.range(of: "<|im_start|>assistant", options: .backwards) {

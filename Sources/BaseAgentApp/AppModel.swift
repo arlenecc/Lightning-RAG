@@ -2252,20 +2252,21 @@ final class AppViewModel: ObservableObject {
         statusText = L("生成中…")
     }
 
-    /// 模型跳过 `<think>` 起始标签、直接输出思考并以 `</think>` 收尾时，
+    /// 模型跳过思考起始标签、直接输出思考并以关闭标签收尾时，
     /// 把标签之前的正文改判为思考，避免思考过程停留在对话气泡里。
+    /// 兼容 `</think>` / `</thinking>` 两种方言。
     private func reclassifyStrayThinking() {
-        // 未出现过 '<' → 不可能有 </think>；普通正文（绝大多数 token）直接跳过，
+        // 未出现过 '<' → 不可能有思考关闭标签；普通正文（绝大多数 token）直接跳过，
         // 省掉每 token 一次「整段正文拼接 + 全文扫描」的 O(n²) 开销。
         guard streamingSawAngleBracket else { return }
         guard let id = streamingID,
               let index = chatItems.firstIndex(where: { $0.id == id }) else { return }
         let combined = chatItems[index].content + contentBuffer
-        guard let range = combined.range(of: "</think>") else { return }
+        guard let range = firstThinkCloseRange(in: combined) else { return }
         let prefix = String(combined[..<range.lowerBound])
-        // 正常 `<think>…</think>` 由 LLM 层切分，不会进正文；出现开标签
-        // 说明是完整思考块，交给内核统一处理，这里不重复搬运。
-        guard !prefix.contains("<think>") else { return }
+        // 完整思考块由 LLM 层切分，不会进正文；出现开标签说明是完整块，
+        // 交给内核统一处理，这里不重复搬运。
+        guard !hasThinkOpenTag(prefix) else { return }
         let tail = String(combined[range.upperBound...]).drop(while: \.isWhitespace)
         if didReclassifyStrayThink {
             // 后续游离标签只删除，避免把已经展示的回答再次搬进思考区。

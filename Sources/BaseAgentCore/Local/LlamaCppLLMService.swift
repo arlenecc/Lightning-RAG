@@ -643,9 +643,7 @@ public final class LlamaCppLLMService: LLMService, PreloadableLLMService,
             }
             let generationBudget = max(1, min(maxTokens,
                 contextWindow - effectiveTokens.count - 8))
-            let startInThink = prompt
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-                .hasSuffix("<think>")
+            let startInThink = templateStartsInThink(prompt)
             let allowedToolNames = Set(tools.compactMap {
                 $0["function"]?["name"]?.stringValue
             })
@@ -1025,11 +1023,9 @@ public final class LlamaCppLLMService: LLMService, PreloadableLLMService,
         let allowedToolNames = Set(tools.compactMap {
             $0["function"]?["name"]?.stringValue
         })
-        // 与文本路径一致：thinking 模板的渲染结果以 <think> 结尾时，
+        // 与文本路径一致：thinking 模板的渲染结果以思考起始标签结尾时，
         // 生成内容从思考开始，避免推理内容漏进正文。
-        let startInThink = formatted
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .hasSuffix("<think>")
+        let startInThink = templateStartsInThink(formatted)
         let generationStart = Date()
         let guidedGrammar = guidedToolArguments
             ? QwenXMLToolGrammar.makeGBNF(tools: tools) : nil
