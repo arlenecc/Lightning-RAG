@@ -143,16 +143,17 @@ final class StaticVectorModeTests: XCTestCase {
         defer { engine.close() }
 
         _ = await engine.ingest()
+        // 入库返回后 shimmer 稀疏索引应已同步建好，无需再显式重建。
+        XCTAssertGreaterThan(try engine.shimmerIndexedCount(), 0,
+                             "ingest 返回后应立刻具备完整稀疏索引")
         _ = engine.requestVectorBackfill()
-        // 等待后台回填排空（最多 30s）。
+        // 等待后台 blink 向量回填排空（最多 30s）。
         for _ in 0..<60 {
             let c = engine.vectorCompleteness()
             if c.complete { break }
             try await Task.sleep(nanoseconds: 500_000_000)
         }
         XCTAssertTrue(engine.vectorCompleteness().complete, "静态向量回填应排空")
-        try engine.rebuildShimmerIndex()
-        XCTAssertGreaterThan(try engine.shimmerIndexedCount(), 0)
 
         let outcome = try await engine.searchWithCitations(query: "病毒星球主要讲什么", topK: 3)
         XCTAssertFalse(outcome.citations.isEmpty)

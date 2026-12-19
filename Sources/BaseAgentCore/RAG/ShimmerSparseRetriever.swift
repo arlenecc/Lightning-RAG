@@ -137,6 +137,19 @@ public final class ShimmerSparseRetriever: @unchecked Sendable {
         resetCache()
     }
 
+    /// 删除已被移除/去重切片的陈旧稀疏向量（rowid 已不在 chunks 中）。
+    /// 入库后同步补建索引前调用，保证索引与当前切片集合完全一致。
+    @discardableResult
+    public func pruneStale() throws -> Int {
+        guard canWrite else { throw AgentError.storage("shimmer 索引不可写：\(db.path)") }
+        let removed = try db.execute("""
+        DELETE FROM \(Self.tableName) WHERE model_id = ?
+        AND rowid NOT IN (SELECT rowid FROM chunks)
+        """, [.text(modelID)])
+        if removed > 0 { resetCache() }
+        return removed
+    }
+
     /// Offline retrieval. Returns hydrated `SearchHit`s with `score` set to
     /// the sparse query-document dot product.
     public func search(query: String, topK: Int, sourceContains: String? = nil) throws -> [SearchHit] {

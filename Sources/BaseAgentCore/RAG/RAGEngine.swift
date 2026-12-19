@@ -3678,6 +3678,10 @@ public final class RAGEngine {
                         + "耗时 \(Self.elapsedText(summaryStarted))")
                 }
             }
+            // 静态模式：切片正文已全部入库（含去重/摘要），同步补齐 shimmer 稀疏
+            // 索引到无缺口，保证 ingest 返回后立刻具备完整稀疏召回能力。
+            // blink 稠密向量仍走后台回填，与 shimmer 相对独立。
+            await syncShimmerIndexAfterIngest(logFn: logFn)
             logFn("RAG: 同步完成 — \(stats.summary)")
             // 切片正文已入库，启动后台向量/编码回填；同步到此即刻返回，软件可立即使用。
             kickBackfill()
@@ -5114,6 +5118,38 @@ public final class RAGEngine {
         while !Task.isCancelled {
             guard let done = try? retriever.indexMissing(), done > 0 else { break }
         }
+    }
+
+    /// 入库收尾同步补齐 shimmer 稀疏索引：先清理被删除/去重切片的陈旧向量，
+    /// 再循环补缺到无缺口。放在 ingest 返回前，保证静态模式同步返回即具备
+    /// 完整的稀疏召回能力，而不必等后台 onDrained 再补建。
+    /// ONNX 编码放到后台线程并在此 await，避免阻塞协作线程。
+    private func syncShimmerIndexAfterIngest(
+        logFn: @escaping (String) -> Void
+    ) async {
+        guard config.isStaticMode else { return }
+        await Task.detached(priority: .utility) { [weak self] in
+            guard let self else { return }
+            do {
+                let retriever = try self.makeShimmerRetriever()
+                let pruned = try retriever.pruneStale()
+                var built = 0
+                let started = Date()
+                while !Task.isCancelled {
+                    let done = try retriever.indexMissing()
+                    guard done > 0 else { break }
+                    built += done
+                }
+                if pruned > 0 || built > 0 {
+                    logFn("RAG: shimmer 稀疏索引已同步就绪 — 新建 \(built) 条，"
+                        + "清理 \(pruned) 条陈旧，耗时 \(Self.elapsedText(started))")
+                }
+            } catch {
+                // 模型未就绪等异常不阻塞入库返回：稀疏路会暂时退化为纯稠密检索，
+                // 后台 onDrained 仍会再尝试补建。
+                logFn("RAG: shimmer 稀疏索引同步构建失败：\(error.localizedDescription)")
+            }
+        }.value
     }
 
     /// 静态向量模式：blink int8 稠密（60%）+ shimmer 稀疏（40%）加权 RRF 融合。
