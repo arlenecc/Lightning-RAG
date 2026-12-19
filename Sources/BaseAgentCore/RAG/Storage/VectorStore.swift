@@ -1081,6 +1081,12 @@ public final class VectorStore: @unchecked Sendable {
         guard !rowIDs.isEmpty else { return 0 }
         // 删除前先确定基线；旧库没有计数器时用 MAX(rowid) 兜底。
         ensureChunkCounterLocked()
+        // 待重建的旧库（vectorEnabled=false）可能根本没有 chunk_vectors 表：
+        // 静态向量模式不走主向量表，重写切片时删除旧行不应因此报错。表不存在时
+        // 本就没有向量行可删，跳过即可；普通模式表仍在时行为不变。
+        let hasVectorTable = (try? db.scalar(
+            "SELECT 1 FROM sqlite_master WHERE name = ?",
+            [.text(Self.vectorTable)]).intValue) != nil
         var index = 0
         while index < rowIDs.count {
             let batch = Array(rowIDs[index..<min(index + deleteBatchSize, rowIDs.count)])
@@ -1088,7 +1094,9 @@ public final class VectorStore: @unchecked Sendable {
             let args = batch.map { SQLValue.int($0) }
             try db.execute("DELETE FROM \(Self.chunksTable) WHERE rowid IN (\(placeholders))", args)
             try db.execute("DELETE FROM \(Self.ftsTable) WHERE rowid IN (\(placeholders))", args)
-            try db.execute("DELETE FROM \(Self.vectorTable) WHERE rowid IN (\(placeholders))", args)
+            if hasVectorTable {
+                try db.execute("DELETE FROM \(Self.vectorTable) WHERE rowid IN (\(placeholders))", args)
+            }
             try db.execute("DELETE FROM \(Self.pendingTable) WHERE rowid IN (\(placeholders))", args)
             try deleteRerankRowsLocked(batch)
             if binaryStorageEnabled {

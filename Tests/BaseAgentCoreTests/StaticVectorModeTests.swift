@@ -201,11 +201,13 @@ final class StaticVectorModeTests: XCTestCase {
         let oldStore = try VectorStore(
             dbPath: (ragDir as NSString).appendingPathComponent("index.sqlite"),
             dimension: 1)
-        try oldStore.add(chunks: [Chunk(text: "旧切片", source: "old.md", chunkIndex: 0)],
+        // 预置切片用与待同步文档相同的 source，使 ingest 走 deleteBySource →
+        // deleteRowIDsLocked 的「删主向量表」路径，精确复现 no such table: chunk_vectors。
+        try oldStore.add(chunks: [Chunk(text: "旧切片内容", source: "virus.md", chunkIndex: 0)],
                          vectors: [[1]])
         oldStore.close()
         // 引擎以静态模式维度重开该库时，会因 1 → 256 判定 rebuildReason（日志可见）。
-        // 关键：静态模式不吃这个闸门，仍应正常同步。
+        // 关键：静态模式不吃闸门，删旧切片也不应因主向量表不存在而失败。
 
         let engine = RAGEngine(config: config, knowledgeBase: kb.path, reranker: nil)
         defer { engine.close() }
