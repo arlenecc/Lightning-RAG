@@ -425,6 +425,15 @@ public final class VectorStore: @unchecked Sendable {
             ?? existingSQL.flatMap { VectorElementType.infer(fromSchema: $0) }
             ?? (existingSQL != nil ? .fp32 : nil)
         let hasRows = (try? db.scalar("SELECT 1 FROM \(Self.chunksTable) LIMIT 1").intValue) != nil
+        // 是否真的有向量行。metadata-only 连接（colbert/decision/wiki 模式）会在空库
+        // 上落 dimension=1 + fp32 + 空指纹的占位 meta，再写入纯文本 chunks；此后正式
+        // 连接以 128 打开时曾因「维度 1 → 128」永久判待重建、向量检索一直 disabled。
+        // 库里没有向量行就没有任何向量数据需要保护，配置差异应当直接采纳，不能锁死。
+        let hasVectorRows: Bool = {
+            guard existingSQL != nil else { return false }
+            return (try? db.scalar(
+                "SELECT 1 FROM \(Self.vectorTable) LIMIT 1").intValue) != nil
+        }()
 
         var reason: String?
         if let stored {
@@ -448,18 +457,28 @@ public final class VectorStore: @unchecked Sendable {
         }
 
         if let reason {
-            if hasRows {
+            // 只有「确实存着向量行」时，配置差异才意味着真实索引需要重建：
+            // 此时保留旧 meta、关闭向量通道，等用户显式重建，绝不静默丢数据。
+            if hasVectorRows {
                 rebuildReason = reason
                 AgentLog.warning("向量库需要重建：\(reason)（旧数据保留，重建前向量检索关闭）")
+            } else if hasRows {
+                // 有正文但无向量行：典型是 metadata-only 模式写入的纯文本库，
+                // meta 是占位的 1 维/默认类型。直接采纳当前配置、保留 chunks，
+                // 只刷新 meta；向量表交给后续 ensureVectorTable 按新维度重建。
+                AgentLog.info("向量库无向量行，采用当前配置（\(reason)）；保留 \(Self.chunksTable) 正文")
             } else {
                 AgentLog.info("向量库配置变化（\(reason)），空库直接采用新配置")
                 try adoptCurrentConfigurationLocked()
             }
         }
-        // 仅在配置一致（或空库已采纳新配置）时补齐/刷新 meta 键。
+        // 仅在配置一致（或无向量行已采纳新配置）时补齐/刷新 meta 键。
         // 待重建时必须保留旧 meta：否则下次打开会把新配置误当成已生效，
         // 进而按新类型重建向量表，静默丢掉旧向量。
-        if rebuildReason == nil {
+        // metadata-only 连接读到的 dimension 是 openForMetadata 的占位值（空库
+        // 默认 1），不能把占位配置写回 meta——那正是「维度 1 → 128」的源头。
+        // 正式连接以真实维度打开时会按上面的逻辑采纳正确配置并写 meta。
+        if rebuildReason == nil, !metadataOnly {
             try writeVectorMetaLocked()
         }
     }

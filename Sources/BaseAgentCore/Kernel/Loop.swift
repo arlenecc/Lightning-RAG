@@ -1112,10 +1112,8 @@ public final class KernelLoop {
                     // update_plan(patch) 撞上上个任务的计划（实测 2026-12-18
                     // 日志：追问书名后回答「病毒星球」，patch 报 no step matched）。
                     PlanStore.clear(config)
-                    session.appendDigest(
-                        "[边界] 以上摘要均属**已结束的上一任务**背景，且上一轮只是向用户追问信息"
-                        + "（未执行任务）；本条用户消息是回答，请按回答内容开启新任务，"
-                        + "不要沿用旧计划的书名/关键词/目标。")
+                    // 跨任务隔离规则已恒定放在 system 前缀（见 CROSS_TASK_BOUNDARY_RULE），
+                    // 不再往 extraDigest 写 [边界] 行（会改写消息索引 1、击穿历史 KV）。
                     log("[kernel] 任务未起步且模型在向用户追问必要信息 → 收下提问，"
                         + "已清旧计划并交下一轮按回答重新规划")
                     exitReason = .done

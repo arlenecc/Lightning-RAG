@@ -77,6 +77,14 @@ public final class MLXLLMService: LLMService, PreloadableLLMService,
     /// prefill 好的前缀；否则并发 prefill 会踩踏 GPU 并让首轮全量重建。
     private let warmupLock = NSLock()
     private var activeWarmup: Task<Void, Error>?
+    /// 在途预热对应的签名（system prompt + tools）。同一实例内并发调用若签名
+    /// 相同就直接复用在途 Task，不再另起一段 prefill。
+    private var activeWarmupSignature: String?
+    /// 进程级预热串行门：知识同步按分区逐个卸载/加载主模型时，每次恢复都会
+    /// 新建 MLXLLMService 并各自预热。实例锁挡不住跨实例并发，三段 7k-token
+    /// prefill 同时压进 GPU 会把单次 60s 拖到 10~18 分钟（实测日志）。所有
+    /// 实例共享这把 gate，保证同一时刻全进程只有一段预热 GPU 工作在执行。
+    private static let warmupGate = AsyncGate()
     /// 预热进度回调（UI 状态栏）；只在 warmup 关键 stage 调用。
     private var warmupProgressHandler: (@Sendable (String) -> Void)?
 
@@ -128,13 +136,23 @@ public final class MLXLLMService: LLMService, PreloadableLLMService,
     /// 快照是常驻 KV 副本，上限是「折叠重建速度」与「常驻内存翻倍」的取舍。
     private static let warmupSnapshotMaxTokens = 10_240
 
-    private func setActiveWarmup(_ task: Task<Void, Error>?) {
-        warmupLock.lock(); activeWarmup = task; warmupLock.unlock()
+    private func setActiveWarmup(_ task: Task<Void, Error>?, signature: String? = nil) {
+        warmupLock.lock()
+        activeWarmup = task
+        activeWarmupSignature = signature
+        warmupLock.unlock()
     }
 
     private func currentWarmup() -> Task<Void, Error>? {
         warmupLock.lock(); defer { warmupLock.unlock() }
         return activeWarmup
+    }
+
+    /// 若已有同签名的在途预热，返回它供调用方直接 await（不另起 GPU prefill）。
+    private func matchingWarmup(signature: String) -> Task<Void, Error>? {
+        warmupLock.lock(); defer { warmupLock.unlock() }
+        guard activeWarmupSignature == signature, let task = activeWarmup else { return nil }
+        return task
     }
 
     public init(
@@ -1009,6 +1027,18 @@ public final class MLXLLMService: LLMService, PreloadableLLMService,
     /// generation prompt。工具清单参与该前缀渲染，所以也必须一起传入。
     /// **不包含** `<earlier_context>`：它每次折叠都变，会击穿快照复用。
     public func warmup(systemPrompt: String, tools: [JSONValue]) async throws {
+        // 签名 = system prompt + tools 指纹；同签名预热可安全复用。
+        let signature = systemPrompt + "\u{0}" + Self.toolsKey(tools)
+        // 同一实例已有同签名预热在跑：直接等它，不另起第二段 prefill。
+        // 知识同步恢复/折叠边界可能在极短时间内对同一 service 连发多次 warmup。
+        if let existing = matchingWarmup(signature: signature) {
+            do {
+                try await Self.awaitWarmupTask(existing, seconds: 120)
+            } catch is WarmupTimeout {
+                AgentLog.warning("[mlx-warmup] 预热等待超过 120s，GPU 工作仍在后台执行")
+            }
+            return
+        }
         // 预热放在独立 Task：它要跑完整段 prefill（首次还含 Metal shader 编译），
         // chatStream 通过 currentWarmup() 等它结束，就能让启动期间发出的第一句
         // 排队复用刚建好的前缀，而不是被 UI 丢弃或与预热并发踩踏 GPU。
@@ -1016,10 +1046,21 @@ public final class MLXLLMService: LLMService, PreloadableLLMService,
         // currentWarmup()，先建 Task 后注册会漏掉这次等待，导致正式请求与
         // 预热并发踩踏 GPU。Task 体异步调度，不会在锁内同步执行。
         warmupLock.lock()
+        // 双检：加锁期间另一个调用可能刚注册了同签名 Task。
+        if activeWarmupSignature == signature, let existing = activeWarmup {
+            warmupLock.unlock()
+            do {
+                try await Self.awaitWarmupTask(existing, seconds: 120)
+            } catch is WarmupTimeout {
+                AgentLog.warning("[mlx-warmup] 预热等待超过 120s，GPU 工作仍在后台执行")
+            }
+            return
+        }
         let task = Task {
             try await self.performWarmup(systemPrompt: systemPrompt, tools: tools)
         }
         activeWarmup = task
+        activeWarmupSignature = signature
         warmupLock.unlock()
         // GPU 工作不可取消（Metal command buffer 一旦提交只能等它结束），但
         // 调用方不能被拖死：大模型在内存紧张时 prefill 可能触发驱动超时，
@@ -1086,6 +1127,12 @@ public final class MLXLLMService: LLMService, PreloadableLLMService,
                 + "（system/tools 未变，跳过全量 prefill）")
             return
         }
+        // 进程级串行：真正要跑 GPU prefill 了才占 gate。跨实例并发预热（知识
+        // 同步逐个分区卸载/加载）曾让三段 7k-token prefill 同时压进 GPU，单次
+        // 从 60s 劣化到 10~18 分钟；这里保证同一时刻全进程只有一段预热。
+        // 快速复用快照的路径在上面已 return，不会占用 gate。
+        await Self.warmupGate.acquire()
+        defer { Self.warmupGate.release() }
         let warmupStarted = Date()
         let progress = warmupProgressHandler
         func stage(_ name: String, label: String) {

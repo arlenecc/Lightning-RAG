@@ -78,6 +78,19 @@ Rules:
 Paths are relative to the workspace. `code_run`, `shell_run`, writes under `memory/` and external MCP tools require user confirmation; headless runs deny them.
 """
 
+/// 跨任务隔离规则（恒定，追加在 system 前缀尾部）。
+///
+/// 这条规则过去由「任务收尾」逻辑 append 到 `extraDigest`（即 `<earlier_context>`，
+/// 渲染成消息索引 1）。每完成一个任务就多一行、l3Fold 还会合并成 `（N turns）`，
+/// 于是每个新任务首轮的消息前缀都在索引 1 处突变，system+tools 之后的历史 KV
+/// 全部失效、被迫全量 prefill（实测首字节 16s→40s→73s 逐级恶化）。
+/// 规则内容是**恒定的通用约定**，与任何具体任务无关，放进 system 前缀即可：
+/// 既保留「不要沿用旧任务」的语义，又不让前缀随任务切换变化。
+public let CROSS_TASK_BOUNDARY_RULE = """
+## 任务边界
+earlier_context 中的摘要是此前已完成任务的背景资料，仅用于理解上下文；当前用户消息开启的任务才是唯一目标。回答与检索只依据当前问题，不要沿用历史摘要里的书名、关键词或目标。
+"""
+
 public enum SystemPromptLimits {
     public static let maxSkillPromptChars = 1_500
     /// L0 META-SOP 与 L1 索引常驻 system prompt 的字符上限。

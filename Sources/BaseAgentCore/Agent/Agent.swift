@@ -2040,13 +2040,9 @@ public final class Agent: @unchecked Sendable {
             if session.planOpenSteps().isEmpty {
                 session.clearPlan()
                 PlanStore.clear(config)
-                // 跨任务隔离：旧任务收尾后，折叠摘要区（earlier_context）里全是
-                // 上一任务的轨迹摘要。加一条边界行明确「以下是背景、勿沿用」——
-                // 实测（2026-12-15 日志）新问题「不如去死」被上一任务的柏林谈话录
-                // 摘要带偏，首轮检索 query 直接复用了旧书名。
-                session.appendDigest(
-                    "[边界] 以上摘要均属**已完成的上一任务**背景；本条用户消息开启新任务，"
-                    + "检索/回答只依据当前问题，不要沿用旧任务的书名、关键词或目标。")
+                // 跨任务隔离规则已恒定放在 system 前缀（见 CROSS_TASK_BOUNDARY_RULE）。
+                // 不要再往 extraDigest 写 [边界] 行：它会进入 <earlier_context>（消息
+                // 索引 1），每个新任务都改写前缀、让整段历史 KV 全量重建。
                 log("[plan] 上一任务已收尾，清空计划以便重新规划")
             } else {
                 let open = session.planOpenSteps().prefix(5)
@@ -2394,6 +2390,12 @@ public final class Agent: @unchecked Sendable {
             if !l1.isEmpty {
                 text += "\n\n# [L1 Global Memory Insight]\n" + l1
             }
+        }
+        // 跨任务隔离规则恒定追加在 system 前缀尾部（随 baseSystemPrompt 一起缓存）。
+        // 过去它作为一行 digest 注入 <earlier_context>（消息索引 1），每完成任务就
+        // 改写一次前缀、击穿整段历史 KV；放进 system 后文本不再随任务切换变化。
+        if !text.isEmpty {
+            text += "\n\n" + CROSS_TASK_BOUNDARY_RULE
         }
         cachedStaticSystem = text
         cachedStaticSignature = signature

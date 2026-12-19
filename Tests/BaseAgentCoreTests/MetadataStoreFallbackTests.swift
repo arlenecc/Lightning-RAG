@@ -63,6 +63,33 @@ final class MetadataStoreFallbackTests: XCTestCase {
         XCTAssertNil(reader.rebuildReason)
     }
 
+    /// 回归：metadata-only 连接在空库上写正文后，正式向量连接以真实维度打开
+    /// 不能再把占位的 dimension=1 判成「需要重建」。此前这会让向量检索永久
+    /// disabled（只剩 FTS），日志刷「向量维度 1 → 128」。
+    func testMetadataTextOnlyStoreAdoptsRealDimensionWithoutRebuild() throws {
+        let dbPath = root.appendingPathComponent("rag/index.sqlite").path
+        // 1) 空库先由 metadata-only 连接建库并写入纯文本 chunks（colbert/decision/wiki 路径）。
+        do {
+            let meta = try VectorStore.openForMetadata(dbPath: dbPath)
+            try meta.addTextsOnly(chunks: [Chunk(text: "纯文本正文", source: "a.md", chunkIndex: 0)])
+            meta.close()
+        }
+        // 2) 正式连接以真实 128 维打开：不应判待重建，且向量表按 128 建好。
+        let store = try VectorStore(dbPath: dbPath, dimension: 128,
+                                    elementType: .int8,
+                                    indexFingerprint: "fp-128")
+        defer { store.close() }
+        XCTAssertNil(store.rebuildReason, "无向量行的纯文本库应直接采纳当前配置")
+        XCTAssertTrue(store.vectorEnabled)
+        XCTAssertEqual(store.dimension, 128)
+
+        // 3) meta 已刷新为真实配置，再开 metadata 连接读到的也是 128。
+        let reader = try VectorStore.openForMetadata(dbPath: dbPath)
+        defer { reader.close() }
+        XCTAssertEqual(reader.dimension, 128)
+        XCTAssertNil(reader.rebuildReason)
+    }
+
     /// colbert 模式下 rag_outline 的读取路径直接命中 documents/summary 表，
     /// 不走 manifest 兜底（兜底记录 docID 为空、无章节摘要）。
     func testColbertModeOutlineReadsFromMetadataStore() throws {
