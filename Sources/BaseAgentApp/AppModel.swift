@@ -176,6 +176,10 @@ final class UICallbacks: AgentCallbacks, @unchecked Sendable {
         DispatchQueue.main.async { [weak self] in self?.model?.appendContent(text) }
     }
 
+    func onContentReset() {
+        DispatchQueue.main.async { [weak self] in self?.model?.resetStreamedContent() }
+    }
+
     func onReasoning(_ text: String) {
         DispatchQueue.main.async { [weak self] in self?.model?.appendReasoning(text) }
     }
@@ -2263,6 +2267,20 @@ final class AppViewModel: ObservableObject {
 
     // MARK: 流式更新
 
+    /// 新一轮正文流开始前丢弃上一轮的流式正文（内核完成度返工会连续多轮
+    /// 生成正文）。只清正文，不动 reasoning / summaryFilter / streamingID：
+    /// 思考轨迹要完整保留，协议标签状态机跨轮连续，气泡 id 不变。
+    func resetStreamedContent() {
+        guard streamingID != nil else { return }
+        contentBuffer = ""
+        if let id = streamingID,
+           let index = chatItems.firstIndex(where: { $0.id == id }) {
+            chatItems[index].content = ""
+        }
+        didReclassifyStrayThink = false
+        streamingSawAngleBracket = false
+    }
+
     func appendContent(_ text: String) {
         guard streamingID != nil else { return }
         // `<summary>` 是内核协议标签：正文照常进对话，摘要转进思考区。
@@ -2449,7 +2467,10 @@ final class AppViewModel: ObservableObject {
             if !cleaned.isEmpty { chatItems.append(ChatItem(role: .assistant, content: cleaned)) }
             return
         }
-        if chatItems[index].content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        // 最终答案非空时权威覆盖：内核已用 onContentReset 丢弃返工轮的流式正文，
+        // 这里再兜底一次，确保气泡只显示内核选定的单份最佳答案，不残留任何
+        // 中间尝试的拼接文本。answer 为空（取消/异常）时保留已流式展示的内容。
+        if !cleaned.isEmpty {
             chatItems[index].content = cleaned
         }
         streamingID = nil

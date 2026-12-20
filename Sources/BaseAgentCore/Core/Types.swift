@@ -511,6 +511,10 @@ public protocol ShutdownableTool {
 public protocol AgentCallbacks: AnyObject {
     func isCancelled() -> Bool
     func onContent(_ text: String)
+    /// 新的一轮正文流开始前调用：UI 应丢弃上一轮已流式展示的正文。
+    /// 完成度不足的返工（nudge/reask/retry）会连续多次生成正文，若不重置，
+    /// 每轮正文都会累加进同一气泡，最终把几次质量差的尝试一起展示给用户。
+    func onContentReset()
     func onReasoning(_ text: String)
     func onToolStart(_ name: String, _ args: [String: JSONValue])
     func onToolEnd(_ name: String, _ result: ToolResult)
@@ -532,6 +536,7 @@ public protocol AgentCallbacks: AnyObject {
 public extension AgentCallbacks {
     func isCancelled() -> Bool { false }
     func onContent(_ text: String) {}
+    func onContentReset() {}
     func onReasoning(_ text: String) {}
     func onToolStart(_ name: String, _ args: [String: JSONValue]) {}
     func onToolEnd(_ name: String, _ result: ToolResult) {}

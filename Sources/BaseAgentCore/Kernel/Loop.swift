@@ -2084,6 +2084,11 @@ public final class KernelLoop {
         let toolSchemas = toolsEnabled ? schemas() : []
 
         while true {
+            // 新一轮正文流开始前让 UI 丢弃上一轮的流式正文：完成度不足的返工
+            // （finish/reask/retry/outcome_review 等 continue）会连续多次生成正文，
+            // 若不重置，每轮都会累加进同一气泡，最终把几次质量差的尝试一起展示。
+            // 思考区（reasoning）不重置，保留完整推理轨迹。
+            callbacks.onContentReset()
             contentBuf = []
             reasoningBuf = []
             calls = []
