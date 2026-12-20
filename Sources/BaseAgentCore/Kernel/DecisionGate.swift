@@ -46,6 +46,11 @@ enum DecisionScoreLog {
 /// 内核决策判定协议。返回 nil 表示判定不可用（模型未配置/加载失败/超时），
 /// 内核必须静默放行，绝不能因为决策门故障阻塞主流程。
 public protocol KernelDecisionJudge: AnyObject, Sendable {
+    /// 计划完整性：针对**计划本身**评估它是否具体、可验证、覆盖任务目标，
+    /// 不依赖任何工具执行结果（true=完整可执行；false=需修订；nil=不可用）。
+    /// 内核在计划创建后、真正执行工具**之前**调用：不通过则拦下本批工具调用，
+    /// 要求模型先完善计划。执行完成后另有 informationSufficient 评执行完成度。
+    func planComplete(goal: String, steps: [String], task: String) async -> Bool?
     /// 计划步骤是否必要合理（true=必要；false=可能不必要/多余；nil=不可用）。
     /// `context` 是内核提供的「已成功获取的工具结果概要」（几百字），
     /// 用于判断信息获取类步骤是否已有对应材料。
@@ -64,6 +69,11 @@ extension KernelDecisionJudge {
         task: String, evidence: String, draft: String
     ) async -> Bool? {
         await informationSufficient(task: task, evidence: evidence)
+    }
+
+    /// 默认不实现计划完整性门：返回 nil 让内核静默放行，兼容既有判定器/测试。
+    public func planComplete(goal: String, steps: [String], task: String) async -> Bool? {
+        nil
     }
 
     /// 请求级复位钩子。无状态判定器无需实现；有降级计数的实现必须清空。
@@ -165,6 +175,33 @@ public final class MeteorKernelJudge: KernelDecisionJudge, @unchecked Sendable {
             }
             return nil
         }
+    }
+
+    /// 执行前的计划完整性判定：只把「任务目标 + 计划 goal + 步骤列表」交给模型，
+    /// 不含任何工具结果（此时还没执行）。判的是计划能否落地，而非信息是否充分。
+    public func planComplete(goal: String, steps: [String], task: String) async -> Bool? {
+        let stepLines = steps.enumerated()
+            .map { "\($0.offset + 1). \($0.element)" }
+            .joined(separator: "\n")
+        let state = """
+        User task: \(task)
+
+        Proposed plan goal: \(goal)
+        Proposed steps:
+        \(stepLines.isEmpty ? "(no steps)" : stepLines)
+        """
+        guard let prob = await judge("plan_complete", state: state, question:
+            "Is this plan complete and actionable — are the steps specific, verifiable, "
+                + "and together sufficient to accomplish the user task? "
+                + "Judge the PLAN ONLY; no tools have been run yet. "
+                + "Answer No if steps are vague, non-verifiable, or miss key aspects of the task. "
+                + "(A: incomplete / needs revision, B: complete and actionable)") else {
+            return nil
+        }
+        let passed = prob >= planThreshold
+        DecisionScoreLog.binary(label: "plan_complete", prob: prob, threshold: planThreshold,
+                                passed: passed, question: task, subject: goal)
+        return passed
     }
 
     public func stepNecessary(goal: String, step: String, context: String) async -> Bool? {

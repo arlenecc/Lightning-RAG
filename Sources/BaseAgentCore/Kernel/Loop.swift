@@ -76,6 +76,17 @@ public struct FailureSnapshot: Sendable {
     /// 发放完整配额，等于把上限放大到段数倍。
     public var intentStall: Int
     public var shrinkGuard: Int
+    /// 跨段保留：已成功调用的重发拦截 + 同一计划原样重建拦截。
+    /// 旧实现每段 run() 都清空，自动续跑第 2/3 段从零开始，模型得以把上段
+    /// 已成功执行过的调用/计划原样重跑一遍 → 验收再次打回 → 3 段耗尽白跑。
+    /// 与 failSigs / repeatStreak 一样跨段传递，让拦截在续跑段继续生效。
+    public var successSigs: [String]
+    public var goalSuccessSigs: [String]
+    public var planCreateGoals: [String: Int]
+    /// 被截断结果的回读句柄，必须与上面的签名一起跨段传递：否则续跑段
+    /// 命中 successSigs 拦截时拿不到句柄，模型被推进「结果见上轮」的死路。
+    public var spillNotes: [String: String]
+    public var goalSpillNotes: [String: String]
 
     public init(failedTotal: Int = 0, lastFail: ToolFailure? = nil,
                 failSigs: [String] = [], failStreak: Int = 0,
@@ -84,7 +95,11 @@ public struct FailureSnapshot: Sendable {
                 reaskGuard: Int = 0, planNudged: Int = 0,
                 didWork: Bool = false, stepFails: Int = 0,
                 repeatStreak: Int = 0, lastCallSigs: [String] = [],
-                intentStall: Int = 0, shrinkGuard: Int = 0) {
+                intentStall: Int = 0, shrinkGuard: Int = 0,
+                successSigs: [String] = [], goalSuccessSigs: [String] = [],
+                planCreateGoals: [String: Int] = [:],
+                spillNotes: [String: String] = [:],
+                goalSpillNotes: [String: String] = [:]) {
         self.failedTotal = failedTotal
         self.lastFail = lastFail
         self.failSigs = failSigs
@@ -101,6 +116,11 @@ public struct FailureSnapshot: Sendable {
         self.lastCallSigs = lastCallSigs
         self.intentStall = intentStall
         self.shrinkGuard = shrinkGuard
+        self.successSigs = successSigs
+        self.goalSuccessSigs = goalSuccessSigs
+        self.planCreateGoals = planCreateGoals
+        self.spillNotes = spillNotes
+        self.goalSpillNotes = goalSpillNotes
     }
 }
 
@@ -144,6 +164,9 @@ private let finishNudgePlanMax = 3
 /// 计划与第一步永远不推进；两次之后必须收敛，不能无限提示。
 private let maxIntentStall = 2
 private let maxFailSigs = 8
+/// 跨段传递的成功调用/计划签名上限。成功调用数量通常远多于失败，给 32
+/// 足够覆盖一次请求内的真实调用，同时防止签名集合无限膨胀。
+private let maxReplayGuardSigs = 32
 private let minAttemptsBeforeBlock = 3
 private let blockNudgeMax = 2
 private let repeatCallWarn = 1
@@ -269,6 +292,20 @@ public final class KernelLoop {
     private var decisionPlanReviews = 0
     /// 已评审过的计划标识（goal+stepCount），同一计划只评审一次。
     private var decisionReviewedPlanKey = ""
+    /// 执行前计划完整性门：签名 = goal + 步骤标题。评审状态绑定「当前计划内容」，
+    /// 而非某次 create 事件，才能覆盖「create 与工具分批」「patch 修订后再执行」等路径。
+    /// 已通过的签名：后续执行同计划不再重复评审。
+    private var planApprovedKey = ""
+    /// 被拦下的签名：模型未修订就原样重发时继续拦截，不依赖其它守卫偶然兜底。
+    private var planBlockedKey = ""
+    /// 判定调用硬上限（每次评审都计数，不只 false）：防止模型反复改计划把
+    /// 决策模型调用次数拉到无界。耗尽后静默放行，避免把任务永久卡在计划阶段。
+    private var planCompleteCalls = 0
+    private static let maxPlanCompleteCalls = 8
+    /// 连续命中 blockedKey（模型未按提示修订就重发）的次数。达上限则放行，
+    /// 避免固执模型把任务卡死在计划阶段白跑 3 段；放行时记日志便于事后定位。
+    private var planBlockedStreak = 0
+    private static let maxPlanBlockedStreak = 2
     /// 成功返回过结果的调用签名：完全相同参数再发一次，结果不会变。
     /// 模型常「拿到 web_scan 结果却原样重发刷屏」，用它在 preset 阶段直接
     /// 拦截，强令基于已有结果作答或换参数，而不是等 4 次重复才终止。
@@ -443,6 +480,14 @@ public final class KernelLoop {
             lastCallSigs = Array(seed.lastCallSigs.suffix(8))
             intentStall = seed.intentStall
             shrinkGuard = seed.shrinkGuard
+            // 成功调用/计划重建的拦截签名跨段保留：续跑段不再从零开始，
+            // 上段已成功执行过的调用、已原样建过的计划会被 preset 直接拦截。
+            successSigs = Set(seed.successSigs)
+            goalSuccessSigs = Set(seed.goalSuccessSigs)
+            planCreateGoals = seed.planCreateGoals
+            // 配套的截断回读句柄同步恢复，否则拦截时拿不到被裁掉的内容。
+            spillNotesBySig = seed.spillNotes
+            goalSpillNotes = seed.goalSpillNotes
         }
         pendingSeed = nil
         turnsUsed = 0
@@ -1370,6 +1415,106 @@ public final class KernelLoop {
             _ = transition("has_calls")
             let toolCalls = resp.toolCalls
 
+            // ---- 执行前计划完整性门（阻断性）----
+            // 用户期望流程：提出计划 → 先评计划本身（不执行）→ 完整性通过才执行 →
+            // 执行完评完成度 → 不够再调整。评审状态绑定「计划签名」而非 create 事件，
+            // 才能覆盖：create 与工具分批、patch 修订后再执行、同计划原样重发。
+            // 签名 = goal + 未完成步骤标题；patch 改标题即换签名，触发重新评审。
+            var planIntegrityWarning: String?
+            var planIntegrityBlocked = false
+            /// 本轮已做过执行前完整性评审：跳过事后 stepNecessary 的重复评审，
+            /// 避免同一批 create+工具对决策模型产生 1+N 次串行调用。
+            var planCompletenessCheckedThisTurn = false
+            let hasActualWork = toolCalls.contains { $0.name != "update_plan" }
+            // 取本批要执行的「当前计划」：create 与工具同批时 session 尚未更新，
+            // 用 create 参数；否则用 session 里已存在的计划。
+            var reviewGoal = ""
+            var reviewSteps: [String] = []
+            if let createCall = toolCalls.first(where: {
+                $0.name == "update_plan" && $0.arguments["op"]?.stringValue == "create"
+            }) {
+                // 用与 PlanTool 相同的 normalizePlan 解析：覆盖字符串步骤、
+                // JSON 双重编码、120 字截断，避免合法输入格式绕过门或伪重审。
+                if let normalized = normalizePlan(.object([
+                    "goal": .string(createCall.arguments["goal"]?.stringValue ?? ""),
+                    "steps": createCall.arguments["steps"] ?? .array([]),
+                ])) {
+                    reviewGoal = normalized.goal
+                    reviewSteps = Self.planReviewTitles(normalized)
+                }
+            } else if let plan = session.getPlan() {
+                reviewGoal = plan.goal
+                reviewSteps = Self.planReviewTitles(plan)
+            }
+            // 签名只含 goal + 步骤（title+note），**不含 status**：步骤推进
+            // （pending→doing→done）不应触发重新评审；而把细节写进 note 会换签名。
+            let planKey = reviewGoal + "|" + reviewSteps.joined(separator: "|")
+            if config.kernelDecisionGateEnabled, hasActualWork,
+               !reviewGoal.isEmpty, !reviewSteps.isEmpty {
+                if planKey == planApprovedKey {
+                    // 该计划已评审通过，放行。
+                    gate("plan_complete", action: .continue,
+                         value: "steps=\(reviewSteps.count)", limit: "cached",
+                         detail: "计划已通过完整性评审")
+                } else if planKey == planBlockedKey {
+                    // 上轮已拦下、模型未修订就原样重发：继续拦，不重复调用决策模型。
+                    // 连续拦到上限则放行，避免固执模型把任务卡死白跑 3 段。
+                    planBlockedStreak += 1
+                    if planBlockedStreak >= Self.maxPlanBlockedStreak {
+                        log("[kernel] 计划完整性门：连续 \(planBlockedStreak) 次未修订，放行避免卡死")
+                        gate("plan_complete", action: .continue,
+                             value: "blocked-streak=\(planBlockedStreak)", limit: "release",
+                             detail: "计划未修订但已达上限，放行")
+                    } else {
+                        planIntegrityBlocked = true
+                        planIntegrityWarning = """
+                        [System] 这份计划上轮已被判不完整、工具调用已被拦下。请用
+                        update_plan(op="create") 重写计划，把步骤写具体（查什么/读什么/验证什么），
+                        计划完善前不要再次调用实际工具。
+                        """
+                        gate("plan_complete", action: .nudge, value: "cached-block",
+                             limit: "\(Self.maxPlanBlockedStreak) blocks",
+                             detail: "计划未修订，继续拦截")
+                    }
+                } else if let judge = decisionJudge,
+                          planCompleteCalls < Self.maxPlanCompleteCalls {
+                    planCompleteCalls += 1
+                    if let complete = await judge.planComplete(
+                        goal: reviewGoal, steps: reviewSteps, task: userInput) {
+                        if complete {
+                            planApprovedKey = planKey
+                            planBlockedKey = ""
+                            planBlockedStreak = 0
+                            planCompletenessCheckedThisTurn = true
+                            gate("plan_complete", action: .continue,
+                                 value: "steps=\(reviewSteps.count)",
+                                 limit: "\(Self.maxPlanCompleteCalls) calls",
+                                 detail: "计划完整性通过")
+                        } else {
+                            planBlockedKey = planKey
+                            planBlockedStreak = 0
+                            planIntegrityBlocked = true
+                            planIntegrityWarning = """
+                            [System] 决策模型判定这份计划还不够完整、不能直接执行：步骤可能过于笼统、
+                            不可验证，或没有覆盖任务目标的关键方面。请用 update_plan(op="create")
+                            重写计划，把步骤写具体（查什么/读什么/验证什么），把细节写进步骤标题或 note；
+                            完善后再调用实际工具。本轮的实际工具调用已被内核拦下，未执行。
+                            若确认计划已足够具体，忽略本提示。
+                            """
+                            gate("plan_complete", action: .nudge,
+                                 value: "calls=\(planCompleteCalls)/\(Self.maxPlanCompleteCalls)",
+                                 limit: "\(Self.maxPlanCompleteCalls) calls",
+                                 detail: "计划完整性未通过，拦下本批工具调用")
+                        }
+                    } else {
+                        // 判定不可用（缺失/超时）：不写任何 key、不拦，允许下轮重试。
+                        gate("plan_complete", action: .continue, value: "judge=nil",
+                             limit: "\(Self.maxPlanCompleteCalls) calls",
+                             detail: "判定不可用，静默放行")
+                    }
+                }
+            }
+
             // ---- 规划前置门：先于执行 ----
             let hasActual = toolCalls.contains { $0.name != "update_plan" }
             let hasPlanOp = toolCalls.contains { $0.name == "update_plan" }
@@ -1390,7 +1535,23 @@ public final class KernelLoop {
             for (i, tc) in toolCalls.enumerated() {
                 let sig = callSig(tc)
                 let tcOp = tc.arguments["op"]?.stringValue ?? ""
-                let isRagOutline = tc.name == "rag_tools" && tcOp == "outline"
+                // 计划完整性未通过：拦下本批所有实际工具（update_plan 放行，
+                // 让计划先在 UI 可见、供模型据提示修订）。工具未执行，不产生副作用。
+                if planIntegrityBlocked, tc.name != "update_plan" {
+                    // kind=.needsUser：这是内核拦截、不是工具能力失败，
+                    // 不进 failSigs/failStreak，避免"修好计划后同参重试"被二次锁死。
+                    preset[i] = .fail(
+                        "计划完整性评审未通过，该工具调用已被内核拦下、未执行。"
+                        + "请先用 update_plan(op=\"create\") 重写计划，把步骤写具体"
+                        + "（查什么/读什么/验证什么），完善后再调用实际工具。",
+                        kind: .needsUser)
+                    continue
+                }
+                // 控制/清单类调用（outline / status）允许跨段重复：它们是幂等的
+                // 状态查询，重复调用不改变任何东西但也无害，不能被「成功重发」
+                // 拦截（status 是内核认可的清单入口，模型常在续跑段重查一次）。
+                let isRagControl = tc.name == "rag_tools"
+                    && (tcOp == "outline" || tcOp == "status")
                 // 硬护栏：本次任务至今没有任何成功的检索结果时，不允许把
                 // 检索类计划步骤标 skipped——跳过唯一的资料来源等于在零材料
                 // 情况下强行作答。拦截 patch 并注入更强的纠正提示。
@@ -1453,7 +1614,7 @@ public final class KernelLoop {
                 let hitStrict = successSigs.contains(sig)
                 let hitGoal = gs.map { goalSuccessSigs.contains($0) } ?? false
                 if (hitStrict || hitGoal),
-                   !isRagOutline, tc.name != "update_plan" {
+                   !isRagControl, tc.name != "update_plan" {
                     // 严格签名命中用严格句柄；仅「同一目标」命中（改了分页细节）
                     // 用目标句柄。二者都取不到说明结果未截断。
                     let note = spillNotesBySig[sig] ?? gs.flatMap { goalSpillNotes[$0] }
@@ -1670,6 +1831,7 @@ public final class KernelLoop {
                     && idx < rawResults.count && rawResults[idx].success
             }
             if let judge = decisionJudge, createdPlanThisTurn,
+               !planCompletenessCheckedThisTurn,
                let plan = session.getPlan(), !plan.steps.isEmpty {
                 let key = "\(plan.goal)|\(plan.steps.count)|"
                     + plan.steps.map(\.title).joined(separator: "|")
@@ -1817,6 +1979,8 @@ public final class KernelLoop {
             // 重复调用/计划评审提醒必须在 pending 赋值前并入，否则会被整体覆盖。
             if let repeatWarning { parts.append(repeatWarning) }
             if let planReviewWarning { parts.append(planReviewWarning) }
+            // 执行前计划完整性门未通过：要求先完善计划再执行。
+            if let planIntegrityWarning { parts.append(planIntegrityWarning) }
             // 硬护栏拒绝 skip 检索步骤的强纠正提示。
             if let retrievalSkipWarning { parts.append(retrievalSkipWarning) }
 
@@ -3229,6 +3393,15 @@ public final class KernelLoop {
     /// 核验轮输出是否相对候选「没有实质改进」——小模型被要求「完善」时
     /// 常把同一句结论原样堆叠 N 遍（真机实测 2B 把一句失败说明重复 12 次），
     /// 而非真正改进。这类重复不能算完善，应直接收下干净的单次候选。
+    /// 计划完整性评审用的步骤指纹：title + note，排除 status。
+    /// - 含 note：模型按提示「把步骤写具体」时写进 note 会被评审感知到；
+    /// - 排除 status：步骤推进（pending→doing→done）不该触发重新评审。
+    static func planReviewTitles(_ plan: Plan) -> [String] {
+        plan.steps.map { step in
+            step.note.isEmpty ? step.title : "\(step.title)#\(step.note)"
+        }.filter { !$0.isEmpty }
+    }
+
     static func isNoImprovement(_ candidate: String, _ new: String) -> Bool {
         let c = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
         let n = new.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -3569,7 +3742,15 @@ public final class KernelLoop {
             repeatStreak: repeatStreak,
             lastCallSigs: Array(lastCallSigs.suffix(8)),
             intentStall: intentStall,
-            shrinkGuard: shrinkGuard
+            shrinkGuard: shrinkGuard,
+            // 用 Set 的自然迭代序取上限，不用 sorted()：字典序截断会让集合
+            // 逐段朝字典序小的一侧收缩，系统性丢掉较新的签名。
+            successSigs: Array(successSigs.prefix(maxReplayGuardSigs)),
+            goalSuccessSigs: Array(goalSuccessSigs.prefix(maxReplayGuardSigs)),
+            planCreateGoals: Dictionary(uniqueKeysWithValues:
+                planCreateGoals.prefix(maxReplayGuardSigs).map { ($0.key, $0.value) }),
+            spillNotes: spillNotesBySig,
+            goalSpillNotes: goalSpillNotes
         )
     }
 
@@ -3599,6 +3780,10 @@ public final class KernelLoop {
         ragHighConfidence = false
         decisionPlanReviews = 0
         decisionReviewedPlanKey = ""
+        planApprovedKey = ""
+        planBlockedKey = ""
+        planCompleteCalls = 0
+        planBlockedStreak = 0
     }
 
     /// 把上一段的失败上下文带进下一段 run()（自动续跑用）。
@@ -3637,6 +3822,12 @@ public final class KernelLoop {
         dynamicContextInjected = false
         repeatStreak = 0
         lastCallSigs.removeAll()
+        // 重发拦截签名与回读句柄同样属于会话运行时状态，清空对话时一并清掉。
+        successSigs.removeAll()
+        goalSuccessSigs.removeAll()
+        planCreateGoals.removeAll()
+        spillNotesBySig.removeAll()
+        goalSpillNotes.removeAll()
         acceptanceNudges = 0
         acceptanceCalls.removeAll()
         budgetWrapUpHinted = false

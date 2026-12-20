@@ -16,14 +16,24 @@ final class KernelDecisionGateTests: XCTestCase {
     private final class StubJudge: KernelDecisionJudge, @unchecked Sendable {
         let stepNecessaryResult: Bool?
         let informationSufficientResult: Bool?
+        let planCompleteResult: Bool?
         private(set) var stepCalls: [(goal: String, step: String, context: String)] = []
         private(set) var completeCalls: [(task: String, evidence: String)] = []
+        private(set) var planCompleteCalls: [(goal: String, steps: [String], task: String)] = []
         private let lock = NSLock()
 
         init(stepNecessaryResult: Bool? = nil,
-             informationSufficientResult: Bool? = nil) {
+             informationSufficientResult: Bool? = nil,
+             planCompleteResult: Bool? = nil) {
             self.stepNecessaryResult = stepNecessaryResult
             self.informationSufficientResult = informationSufficientResult
+            self.planCompleteResult = planCompleteResult
+        }
+
+        func planComplete(goal: String, steps: [String], task: String) async -> Bool? {
+            lock.lock(); defer { lock.unlock() }
+            planCompleteCalls.append((goal, steps, task))
+            return planCompleteResult
         }
 
         func stepNecessary(goal: String, step: String, context: String) async -> Bool? {
@@ -138,6 +148,163 @@ final class KernelDecisionGateTests: XCTestCase {
             PlanStep(id: "1", title: "检索相关资料", status: "doing"),
             PlanStep(id: "2", title: "总结给出答复", status: "pending"),
         ]))
+    }
+
+    // MARK: - 执行前计划完整性门
+
+    /// 计划完整性不通过：拦下本批实际工具（update_plan 仍放行以便 UI 可见），
+    /// 注入要求修订计划的提示，且判定只针对计划本身、不含工具结果。
+    func testPlanCompleteGateBlocksToolsBeforeExecution() async {
+        let judge = StubJudge(planCompleteResult: false)
+        let create = ToolCall(id: "p1", name: "update_plan", arguments: [
+            "op": .string("create"),
+            "goal": .string("查北京天气并总结"),
+            "steps": .array([
+                .object(["title": .string("搜索天气"), "status": .string("pending")]),
+                .object(["title": .string("总结答复"), "status": .string("pending")]),
+            ]),
+        ])
+        let web = ToolCall(id: "t1", name: "web_search",
+                           arguments: ["query": .string("北京天气")])
+        let model = ScriptedModel(firstTurn: {
+            [.init(kind: .done, toolCalls: [create, web])]
+        })
+        let session = Session(budget: ContextBudget(total: 60_000), rawTurns: 50)
+        var executedNames: [[String]] = []
+        let runtime = makeRuntime(model: model, session: session, onExecute: { calls in
+            executedNames.append(calls.map(\.name))
+        })
+        let loop = KernelLoop(runtime: runtime,
+                              config: makeConfig(maxPlanReviews: 2),
+                              systemPrompt: { "SYS" }, session: session, maxTurns: 6)
+        loop.decisionJudge = judge
+        _ = await loop.run("查北京天气并总结")
+
+        // 计划完整性判定被调用，且只拿到 goal/steps/task，没有工具结果。
+        XCTAssertEqual(judge.planCompleteCalls.count, 1)
+        XCTAssertEqual(judge.planCompleteCalls.first?.steps, ["搜索天气", "总结答复"])
+        // 第一批实际执行里不应含 web_search（被完整性门拦下）；update_plan 放行。
+        XCTAssertTrue(executedNames.first?.contains("web_search") != true,
+            "计划完整性未通过时实际工具不应被执行：\(executedNames)")
+        // 下一轮 prompt 必须带「完善计划」的提示。
+        XCTAssertTrue(model.userPrompts.contains { $0.contains("完善") || $0.contains("修订") },
+            "应提示模型先完善计划：\(model.userPrompts)")
+    }
+
+    /// 两批模式：第一批只 create 计划（本批无实际工具），第二批才发工具。
+    /// 门必须靠 session 里的现有计划在第二批执行前评审——不能只在 create 同批评审。
+    func testPlanCompleteGateCoversPlanFromPreviousTurn() async {
+        let judge = StubJudge(planCompleteResult: false)
+        let session = Session(budget: ContextBudget(total: 60_000), rawTurns: 50)
+        Self.installPlan(session: session)
+        let web = ToolCall(id: "t1", name: "web_search",
+                           arguments: ["query": .string("北京天气")])
+        let model = ScriptedModel(firstTurn: {
+            [.init(kind: .done, toolCalls: [web])]
+        })
+        var executedNames: [[String]] = []
+        let runtime = makeRuntime(model: model, session: session, onExecute: { calls in
+            executedNames.append(calls.map(\.name))
+        })
+        let loop = KernelLoop(runtime: runtime,
+                              config: makeConfig(maxPlanReviews: 2),
+                              systemPrompt: { "SYS" }, session: session, maxTurns: 6)
+        loop.decisionJudge = judge
+        _ = await loop.run("查北京天气并总结")
+
+        XCTAssertEqual(judge.planCompleteCalls.count, 1,
+            "第二批纯工具也必须先评审 session 里的计划：\(judge.planCompleteCalls)")
+        XCTAssertTrue(executedNames.first?.contains("web_search") != true,
+            "计划完整性未通过时第二批工具也应被拦：\(executedNames)")
+    }
+
+    /// 计划完整性通过：实际工具照常执行（不误伤正常流程）。
+    func testPlanCompleteGatePassesToolsWhenComplete() async {
+        let judge = StubJudge(planCompleteResult: true)
+        let create = ToolCall(id: "p1", name: "update_plan", arguments: [
+            "op": .string("create"),
+            "goal": .string("查北京天气并总结"),
+            "steps": .array([
+                .object(["title": .string("搜索天气"), "status": .string("pending")]),
+            ]),
+        ])
+        let web = ToolCall(id: "t1", name: "web_search",
+                           arguments: ["query": .string("北京天气")])
+        let model = ScriptedModel(firstTurn: {
+            [.init(kind: .done, toolCalls: [create, web])]
+        })
+        let session = Session(budget: ContextBudget(total: 60_000), rawTurns: 50)
+        var executedNames: [[String]] = []
+        let runtime = makeRuntime(model: model, session: session, onExecute: { calls in
+            executedNames.append(calls.map(\.name))
+        })
+        let loop = KernelLoop(runtime: runtime,
+                              config: makeConfig(maxPlanReviews: 2),
+                              systemPrompt: { "SYS" }, session: session, maxTurns: 6)
+        loop.decisionJudge = judge
+        _ = await loop.run("查北京天气并总结")
+        XCTAssertTrue(executedNames.first?.contains("web_search") == true,
+            "计划完整性通过时实际工具应正常执行：\(executedNames)")
+    }
+
+    /// patch 修订计划（标题变化 → 签名变化）后再次带着工具来，必须重新评审，
+    /// 不能因为旧计划被拦过就永久跳过、或永久拦死。
+    func testPlanCompleteGateReevaluatesAfterPatch() async {
+        let judge = StubJudge(planCompleteResult: false)
+        let makeCreate = { (title: String) in
+            ToolCall(id: "p", name: "update_plan", arguments: [
+                "op": .string("create"),
+                "goal": .string("查北京天气并总结"),
+                "steps": .array([.object(["title": .string(title), "status": .string("pending")])]),
+            ])
+        }
+        let web = ToolCall(id: "t", name: "web_search",
+                           arguments: ["query": .string("北京天气")])
+        let model = MultiTurnModel(turns: [
+            [.init(kind: .done, toolCalls: [makeCreate("笼统步骤"), web])],
+            // 第二轮：只 patch 把步骤写具体（本轮无实际工具，签名在下一轮生效）。
+            [.init(kind: .done, toolCalls: [
+                ToolCall(id: "p2", name: "update_plan", arguments: [
+                    "op": .string("patch"), "step_id": .string("1"),
+                    "title": .string("用 web_search 查北京今日天气并核对温度"),
+                ]),
+            ])],
+            // 第三轮：修订后的计划 + 工具，应触发重新评审。
+            [.init(kind: .done, toolCalls: [web])],
+            [.init(kind: .content, content: "完成"), .init(kind: .done)],
+        ])
+        let session = Session(budget: ContextBudget(total: 60_000), rawTurns: 50)
+        let runtime = KernelRuntime(
+            stream: { messages, _, _ in model.stream(messages) },
+            execute: { calls in
+                calls.map { tc in
+                    if tc.name == "update_plan", tc.arguments["op"]?.stringValue == "create",
+                       let goal = tc.arguments["goal"]?.stringValue {
+                        let titles = (tc.arguments["steps"]?.arrayValue ?? []).compactMap {
+                            $0.objectValue?["title"]?.stringValue
+                        }
+                        session.setPlan(Plan(goal: goal, steps: titles.enumerated().map {
+                            PlanStep(id: "\($0.offset + 1)", title: $0.element, status: "doing")
+                        }))
+                    } else if tc.name == "update_plan", tc.arguments["op"]?.stringValue == "patch",
+                              let title = tc.arguments["title"]?.stringValue,
+                              var plan = session.getPlan(), !plan.steps.isEmpty {
+                        plan.steps[0].title = title
+                        session.setPlan(plan)
+                    }
+                    return .ok("ok")
+                }
+            },
+            schemas: { [] },
+            log: { model.kernelLogs.append($0) }
+        )
+        let loop = KernelLoop(runtime: runtime,
+                              config: makeConfig(maxPlanReviews: 3),
+                              systemPrompt: { "SYS" }, session: session, maxTurns: 6)
+        loop.decisionJudge = judge
+        _ = await loop.run("查北京天气并总结")
+        XCTAssertGreaterThanOrEqual(judge.planCompleteCalls.count, 2,
+            "patch 改变步骤签名后应重新评审计划：\(judge.planCompleteCalls)")
     }
 
     // MARK: - complete 门

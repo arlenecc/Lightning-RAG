@@ -2118,6 +2118,17 @@ public final class Agent: @unchecked Sendable {
                     + "\(lastFail.error.prefix(200))。请先读完整错误定位原因，再换一种"
                     + "**没试过**的方法（换工具 / 换参数 / 用 code_run 写最小诊断脚本验证假设）。"
                     + "不要原样重试，也不要只回答文字。"
+            } else {
+                // 上段没有失败但仍被判提前收尾：这是「验收没过→原样重跑」的高发
+                // 路径。明确列出最近已执行过的调用目标，要求换方法/补信息，
+                // 禁止把已成功执行的调用再原样发一遍（内核 preset 也会拦截）。
+                let replayed = carry.lastCallSigs.prefix(5).joined(separator: " | ")
+                if !replayed.isEmpty {
+                    failText = "\n最近已执行过这些调用：\(replayed)。它们的结果已经拿到，"
+                        + "原样重发不会再带来新信息。本段必须**换方法**：换检索词/换目标/"
+                        + "换工具，或补充缺失的信息；若这些工作实际已完成就直接收尾，"
+                        + "不要重复执行。"
+                }
             }
 
             if result.reason == .maxTurns {

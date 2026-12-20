@@ -104,6 +104,42 @@ final class IntentStallLoopTests: XCTestCase {
                           dynamicContext: dynamicContext, maxTurns: maxTurns)
     }
 
+    /// 自动续跑跨段必须保留「成功调用重发 / 计划原样重建」的拦截签名。
+    /// 旧实现每段 run() 都清空，第 2/3 段从零开始，模型得以把上段已成功
+    /// 执行过的调用/计划原样重跑一遍——验收再次打回，白跑到额度耗尽。
+    func testFailureSnapshotPreservesReplayGuardSigs() {
+        let snapshot = FailureSnapshot(
+            successSigs: ["call-web_scan-a", "call-web_scan-b"],
+            goalSuccessSigs: ["web_scan::https://cnn.com", "rag_tools::search::news"],
+            planCreateGoals: ["goal=获取新闻;steps=...": 2]
+        )
+        XCTAssertEqual(snapshot.successSigs, ["call-web_scan-a", "call-web_scan-b"])
+        XCTAssertEqual(snapshot.goalSuccessSigs,
+                       ["web_scan::https://cnn.com", "rag_tools::search::news"])
+        XCTAssertEqual(snapshot.planCreateGoals["goal=获取新闻;steps=..."], 2)
+
+        // 默认快照的拦截字段应为空，证明这是新增的、不污染既有构造点。
+        let empty = FailureSnapshot()
+        XCTAssertTrue(empty.successSigs.isEmpty)
+        XCTAssertTrue(empty.goalSuccessSigs.isEmpty)
+        XCTAssertTrue(empty.planCreateGoals.isEmpty)
+    }
+
+    /// 段末快照必须带上本段成功调用的目标签名，req 才能在续跑段拦截原样重发。
+    func testFailureSnapshotExportsReplayGuardSigsAfterRun() async {
+        let url = "https://cnn.com/replay-guard"
+        let call = ToolCall(id: "scan", name: "web_scan",
+                            arguments: ["url": .string(url)])
+        let state = State()
+        let loop = makeLoop(state, reply: { index in
+            index == 1 ? self.callStream(call) : self.textStream("收尾")
+        }, maxTurns: 4)
+        _ = await loop.run("获取新闻", toolsEnabled: true)
+        let snap = loop.failureSnapshot()
+        XCTAssertTrue(snap.goalSuccessSigs.contains("web_scan::\(url)"),
+            "成功调用的目标签名应进段末快照：\(snap.goalSuccessSigs)")
+    }
+
     // MARK: - 纯函数
 
     func testIntentOnlyDetection() {
