@@ -339,6 +339,14 @@ public final class KernelLoop {
     private var acceptanceCalls: [AcceptanceToolCall] = []
     /// 请求级预算「即将耗尽」提醒是否已注入（本请求只提醒一次）。
     private var budgetWrapUpHinted = false
+    /// 技能执行协议：本请求已发出的「按步骤推进」监督提醒次数（上限 2）。
+    private var skillSupervisionCount = 0
+    /// B1：已取得的「信息目标」签名（按目标归一，忽略 top_k/limit 等分页细节），
+    /// 以及上次收尾打回时的快照；用于判断打回后是否真正带来新信息。
+    private var informationSigs: Set<String> = []
+    private var finishBlockBaseline: Set<String>?
+    /// C1：本请求是否已为「收尾打回」延后过一次周期折叠（避免永久跳过折叠）。
+    private var finishBlockDeferredConsolidation = false
     private var toolCallCounter = 0
     /// 当前检索预算已用次数；只在 beginRequest（每次 run()）清零，
     /// rag_tools(op="outline") 不再重置，避免反复 outline 无限刷新预算。
@@ -916,9 +924,9 @@ public final class KernelLoop {
                                 + "查内容用 rag_tools({\"op\": \"search\", "
                                 + "\"query\": \"\(Self.jsonExampleString(userInput))\"})。"
                             : ""
-                        // 问技能库时给语义检索示例；问本地文件时给读取示例。
+                        // 问技能库时给混合检索示例；问本地文件时给读取示例。
                         let skillExample = Self.looksLikeSkillQuestion(userInput)
-                            ? "\n可直接照抄：skill_tools({\"op\": \"semantic_search\", "
+                            ? "\n可直接照抄：skill_tools({\"op\": \"search\", "
                                 + "\"query\": \"\(Self.jsonExampleString(userInput))\"})。"
                             : ""
                         let fileExample = Self.firstLocalPath(in: userInput).map { path in
@@ -1209,6 +1217,26 @@ public final class KernelLoop {
                 // 「步骤 X 已完成，无需调用工具」与「你必须调用工具」的死循环，并可能把
                 // 这句元陈述当成最终答复返回。直接放行到无工具即结束分支收下答案。
                 let turnedTextAnswer = resp.toolCalls.isEmpty && didWork
+                // 技能执行协议监督：技能计划由内核按 SKILL.md 步骤生成，
+                // 模型不能只复述文档或给出「建议开始」就收尾。最多提醒 2 次。
+                if let skillPlan = session.getPlan(),
+                   SkillExecutionProtocol.isSkillExecutionPlan(skillPlan),
+                   !skillPlan.isComplete,
+                   resp.toolCalls.isEmpty,
+                   skillSupervisionCount < 2 {
+                    skillSupervisionCount += 1
+                    session.finishTurn(rec, assistantText: resp.content,
+                                       summary: l2Summary(resp.content),
+                                       rawContent: resp.rawContent)
+                    pending = SkillExecutionProtocol.supervisionHint(
+                        plan: skillPlan, remaining: 3 - skillSupervisionCount)
+                    log("[kernel] 技能执行监督 \(skillSupervisionCount)/2：要求按步骤推进")
+                    gate("skill_supervision", action: .nudge,
+                         value: "\(skillSupervisionCount)/2",
+                         limit: "2 nudges",
+                         detail: "技能计划未闭合，阻止只总结不执行")
+                    continue
+                }
                 if !openSteps.isEmpty && finishNudge < nudgeBudget && !turnedTextAnswer {
                     finishNudge += 1
                     let todo = openSteps.prefix(5)
@@ -1301,7 +1329,9 @@ public final class KernelLoop {
                 if toolsEnabled, didWork, hasToolSuccess,
                    !decisionPrechecked,
                    reviewRounds == 0,
-                   !isEnumerationWithMultiCandidates(userInput),
+                   !isCompleteGateExempt(task: userInput,
+                                         draft: stripSummaryTags(resp.content)),
+                   (decisionFinishBlocks == 0 || hasNewInformationSinceFinishBlock()),
                    let judge = decisionJudge,
                    decisionFinishBlocks < config.kernelDecisionGateMaxFinishBlocks {
                     let sufficient = await judge.informationSufficient(
@@ -1310,16 +1340,18 @@ public final class KernelLoop {
                         draft: stripSummaryTags(resp.content))
                     if sufficient == false {
                         decisionFinishBlocks += 1
+                        snapshotFinishBlockBaseline()
                         // 提交本轮保持 KV cache 与 Session 历史前缀一致（与
                         // 反思门同款），拦截提示作为下一轮 pending 注入。
                         session.finishTurn(rec, assistantText: resp.content,
                                            summary: l2Summary(resp.content),
                                            rawContent: resp.rawContent)
-                        pending = """
-                        [System] 决策模型判定当前收集的信息可能不足以完整回答任务（第 \(decisionFinishBlocks)/\(config.kernelDecisionGateMaxFinishBlocks) 次拦截）。
-                        请继续调用工具补齐缺失信息（换关键词检索、读取其它来源、检查遗漏的必要数据点）；
-                        若确认无法获取，请在答复中明确说明缺失的部分与原因后再收尾，不要编造。
-                        """
+                        let draft = stripSummaryTags(resp.content)
+                        let reason = finishBlockReason(task: userInput, draft: draft)
+                        pending = finishBlockHint(
+                            reason: reason,
+                            block: decisionFinishBlocks,
+                            max: config.kernelDecisionGateMaxFinishBlocks)
                         log("[kernel] 决策门：拦截收尾 "
                             + "\(decisionFinishBlocks)/\(config.kernelDecisionGateMaxFinishBlocks)（信息不足）")
                         gate("decision_finish", action: .nudge,
@@ -1790,11 +1822,30 @@ public final class KernelLoop {
                     log("[kernel] 计划纠正耗尽，内核代建最小计划（最后兜底）")
                 }
             }
+            // 技能执行协议：模型选定并加载技能后，内核按 SKILL.md 的步骤结构
+            // 生成执行计划并回注 UI；后续由 finishNudge / 技能监督跟进推进。
+            for (i, tc) in toolCalls.enumerated() where i < rawResults.count {
+                guard Self.isSkillLoadCall(tc), rawResults[i].success else { continue }
+                let skillName = tc.arguments["name"]?.stringValue ?? ""
+                let pathArg = tc.arguments["path"]?.stringValue ?? ""
+                let label = skillName.isEmpty
+                    ? ((pathArg as NSString).lastPathComponent as String) : skillName
+                if let plan = SkillExecutionProtocol.makePlan(
+                    skillName: label, body: rawResults[i].output) {
+                    session.setPlan(plan)
+                    try? PlanStore.save(plan, config: config)
+                    callbacks.onPlanUpdated(plan)
+                    log("[kernel] 技能执行协议：按 \(label) 生成 \(plan.steps.count) 步执行计划")
+                } else {
+                    log("[kernel] 技能执行协议：\(label) 未解析出 ≥2 条步骤，跳过建计划")
+                }
+            }
             // 记录成功签名：成功返回的调用，下次原样重发时在 preset 阶段直接拦截。
             for (i, tc) in toolCalls.enumerated() {
                 if i < rawResults.count, rawResults[i].success {
                     successSigs.insert(callSig(tc))
                     if let gs = goalSig(tc) { goalSuccessSigs.insert(gs) }
+                    if let infoSig = informationSignature(tc) { informationSigs.insert(infoSig) }
                     if let planSig = Self.planCreateSignature(tc) {
                         planCreateGoals[planSig, default: 0] += 1
                     }
@@ -2051,18 +2102,27 @@ public final class KernelLoop {
                         gate("decision_pregen", action: .continue,
                              value: "enumeration=multi",
                              limit: "\(config.kernelDecisionGateMaxFinishBlocks) blocks")
-                    } else if decisionFinishBlocks < config.kernelDecisionGateMaxFinishBlocks,
+                    } else if Self.isOpenEndedAdvisory(userInput), hasToolSuccess {
+                        // C2：开放式咨询/建议类有工具结果即可作答，质量交给 outcome_review。
+                        decisionPrechecked = true
+                        log("[kernel] 决策门（生成前）：开放式咨询且有工具结果，直接放行")
+                        gate("decision_pregen", action: .continue,
+                             value: "advisory=true",
+                             limit: "\(config.kernelDecisionGateMaxFinishBlocks) blocks")
+                    } else if !isCompleteGateExempt(task: userInput, draft: ""),
+                              (decisionFinishBlocks == 0 || hasNewInformationSinceFinishBlock()),
+                              decisionFinishBlocks < config.kernelDecisionGateMaxFinishBlocks,
                               let judge = decisionJudge {
                         let sufficient = await judge.informationSufficient(
                             task: userInput,
                             evidence: decisionEvidence())
                         if sufficient == false {
                             decisionFinishBlocks += 1
-                            parts.append("""
-                            [System] 决策模型判定当前收集的信息可能不足以完整回答任务（第 \(decisionFinishBlocks)/\(config.kernelDecisionGateMaxFinishBlocks) 次拦截）。
-                            本轮不要直接写最终答案；请继续调用工具补齐缺失信息（换关键词/换来源、检查遗漏的必要数据点），不要重复上一轮相同的检索。
-                            若确认无法获取，请在答复中明确说明缺失的部分与原因后再收尾，不要编造。
-                            """)
+                            snapshotFinishBlockBaseline()
+                            parts.append(finishBlockHint(
+                                reason: finishBlockReason(task: userInput, draft: ""),
+                                block: decisionFinishBlocks,
+                                max: config.kernelDecisionGateMaxFinishBlocks))
                             log("[kernel] 决策门（生成前）：拦截 "
                                 + "\(decisionFinishBlocks)/\(config.kernelDecisionGateMaxFinishBlocks)（信息不足）")
                             gate("decision_pregen", action: .nudge,
@@ -2135,14 +2195,21 @@ public final class KernelLoop {
         if exitReason == .done && finalTurnNoTool && didWork {
             if let plan = session.getPlan(),
                plan.steps.contains(where: { $0.status == "pending" || $0.status == "doing" }) {
+                // 技能执行协议生成的计划不能自动标 done：否则模型只复述技能文档
+                // 就收尾时，未执行的步骤会被伪装成已完成。改为标 blocked 并写明原因。
+                let isSkillPlan = SkillExecutionProtocol.isSkillExecutionPlan(plan)
+                let autoStatus = isSkillPlan ? "blocked" : "done"
+                let autoNote = isSkillPlan
+                    ? "技能执行协议：未按步骤完成，未自动闭合"
+                    : "自动标记完成（无工具收尾）"
                 var completed = plan
                 var autoDone = 0
                 for i in completed.steps.indices {
                     if completed.steps[i].status == "pending"
                         || completed.steps[i].status == "doing" {
-                        completed.steps[i].status = "done"
+                        completed.steps[i].status = autoStatus
                         if completed.steps[i].note.isEmpty {
-                            completed.steps[i].note = "自动标记完成（无工具收尾）"
+                            completed.steps[i].note = autoNote
                         }
                         autoDone += 1
                     }
@@ -2223,6 +2290,13 @@ public final class KernelLoop {
         // 「每轮折 1 轮 + 每轮丢 KV + 每轮全量 prefill」。
         if budget.needsAutoShrink { return true }
         if turn > 0 && turn % consolidateEvery == 0 && turn != lastConsolidatedTurn {
+            // C1：刚被收尾打回时若立刻周期折叠，会形成「打回 + KV 全量重建 +
+            // 整段重跑」三连击。延后本轮折叠一次（>90% 紧急收缩不延后，避免爆上下文）。
+            if decisionFinishBlocks > 0 && !finishBlockDeferredConsolidation {
+                finishBlockDeferredConsolidation = true
+                log("[kernel] CONSOLIDATE 与收尾打回错峰：延后本轮周期折叠")
+                return false
+            }
             return true
         }
         return false
@@ -2863,13 +2937,28 @@ public final class KernelLoop {
             }
             // L0：先兜住病态长度；L1：再按 RAW 区余额裁到真正要注入的长度。
             let rawText = res.toMessage()
+            let isSpillRead = Self.isSpillReadCall(tc)
+            // 模型选定的技能 SKILL.md 必须完整注入，不裁剪、不落 spill：
+            // 技能正文是执行协议的步骤来源，截断会让模型拿到半份流程并反复回读。
+            // SkillManager.readLimited 已把正文限制在 200k 字符以内，安全可控。
+            if Self.isSkillLoadCall(tc), res.success {
+                out.append(Self.outcome(data: rawText, result: res))
+                continue
+            }
             let captured = l0Capture(rawText, hardCap: l0HardCap)
-            let data = l1Trim(captured, maxChars: maxChars)
+            // 回读 spill 文件本身就代表「已被裁掉、需要完整注入」的那部分内容：
+            // 若再按段内余量二次裁剪并二次落盘，会生成新的 spill 句柄，模型
+            // 不断追读新文件（实测同一 7988 字符连读 4 轮）。这里给足预算一次
+            // 返回，并跳过二次落盘，把链式回读终止在这一轮。
+            let effectiveMax = isSpillRead
+                ? max(maxChars, min(captured.count, ToolOutputSpill.maxSpillChars))
+                : maxChars
+            let data = l1Trim(captured, maxChars: effectiveMax)
             // 非 shell/code 工具被裁掉的部分没有 log_id 可回查，而「原样重调」
             // 又会被 successSigs 拦掉 —— 模型只剩残缺正文。完整原文落盘并给出
             // 回读尾注（渲染在数据边界之外），把死路变成一次 file_tools(read)。
             // 落盘失败或裁掉的内容太少时返回 nil，行为与改动前一致。
-            if res.success,
+            if res.success, !isSpillRead,
                let note = ToolOutputSpill.noteIfTruncated(
                    name: tc.name, raw: rawText, trimmed: data,
                    workspace: config.workspace) {
@@ -2907,6 +2996,25 @@ public final class KernelLoop {
     private func callSig(_ tc: ToolCall) -> String {
         let args = JSONValue.object(tc.arguments).jsonString()
         return "\(tc.name)::\(String(args.prefix(500)))"
+    }
+
+    /// 是否为技能加载调用（`skill_tools(op="load")`）。
+    static func isSkillLoadCall(_ tc: ToolCall) -> Bool {
+        guard tc.name == "skill_tools" else { return false }
+        return (tc.arguments["op"]?.stringValue ?? "") == "load"
+    }
+
+    /// 是否为回读内核 spill 落盘文件的 `file_tools(op="read")` 调用。
+    /// 回读是裁剪链路的最后一环，不得再次裁剪/落盘，否则形成链式 spill。
+    private static func isSpillReadCall(_ tc: ToolCall) -> Bool {
+        guard tc.name == "file_tools",
+              (tc.arguments["op"]?.stringValue ?? "").lowercased() == "read" else {
+            return false
+        }
+        let path = (tc.arguments["path"]?.stringValue ?? "")
+            .replacingOccurrences(of: "\\", with: "/")
+        let marker = ToolOutputSpill.directoryName + "/"
+        return path.contains(marker)
     }
 
     /// 「同一目标」签名：用于重复/空转拦截，忽略不影响目标的分页细节。
@@ -3556,12 +3664,158 @@ public final class KernelLoop {
     /// 列举类技能问题且工具已返回多个候选：0.8B 判定模型在这种开放式清单
     /// 任务上持续给低分（实测 prob=0.126~0.191 vs thr=0.45），反复 BLOCK
     /// 逼模型无效补搜。已拿到多候选就视为完成度达成，不再拦截。
+    /// 技能交付类任务：已成功加载技能正文、且已给出实质答复时，不再由 complete
+    /// 门以「信息不足」反复打回。技能本质是写给模型的指令文本而非数据源，决策
+    /// 模型常把「未交互式执行技能流程」判成「材料不足」；补搜无法改变这一点，
+    /// 只会把同一份答复重复生成并触发折叠/KV 重建。
+    private func isSkillDeliverySatisfied(task: String, draft: String) -> Bool {
+        let lower = task.lowercased()
+        guard lower.contains("skill") || lower.contains("技能") else { return false }
+        // 技能执行协议已生成步骤计划且未闭合时，由执行监督跟进，不在此放行。
+        if let plan = session.getPlan(),
+           SkillExecutionProtocol.isSkillExecutionPlan(plan), !plan.isComplete {
+            return false
+        }
+        guard draft.trimmingCharacters(in: .whitespacesAndNewlines).count >= 400,
+              !Self.isCompletionMetaStatement(draft) else { return false }
+        let raw = session.windows().raw
+        let loaded = raw.flatMap(\.toolCalls).contains { call in
+            guard call.name == "skill_tools" else { return false }
+            return (call.arguments["op"]?.stringValue ?? "") == "load"
+        }
+        guard loaded else { return false }
+        let hasBody = raw.flatMap(\.toolResults).contains { result in
+            result.name == "skill_tools" && result.content.count >= 500
+                && !result.content.hasPrefix("ERROR:")
+        }
+        if hasBody {
+            log("[kernel] 技能已加载且有实质答复，跳过 complete 门信息不足拦截")
+        }
+        return hasBody
+    }
+
     private func isEnumerationWithMultiCandidates(_ task: String) -> Bool {
         guard SkillQueryIntent.isEnumeration(task) else { return false }
         return acceptanceCalls.contains { call in
             guard call.success, call.name == "skill_tools" else { return false }
-            // search/semantic_search/list 的输出都是 JSON 数组，含多个 "name" 字段。
+            // search/list 的输出都是 JSON 数组，含多个 "name" 字段。
             return call.output.components(separatedBy: "\"name\"").count >= 3
+        }
+    }
+
+    // MARK: 完成度门反过度拦截（A1/B1/B2/C2）
+
+    /// 打回低分的原因分流（确定性规则，零额外模型推理）。
+    private enum FinishBlockReason {
+        case missingFacts
+        case unexecutedSteps
+        case needsUserInteraction
+    }
+
+    /// C2：开放式咨询/建议类任务（如何、怎么、方法、建议…），不含需要精确事实/实时数据的词。
+    static func isOpenEndedAdvisory(_ task: String) -> Bool {
+        let lower = task.lowercased()
+        let advisory = [
+            "如何", "怎么", "怎样", "方法", "建议", "认识自己", "提升", "改善", "培养",
+            "为什么", "怎么办", "策略", "技巧", "指导", "规划",
+            "how to", "how can", "what should", "advice", "suggest", "tips", "improve",
+        ]
+        guard advisory.contains(where: { lower.contains($0) }) else { return false }
+        let factual = [
+            "今天", "最新", "现在", "昨天", "新闻", "股价", "天气", "是多少", "几号",
+            "列出", "有多少", "查一下", "检索", "下载", "文件", "路径",
+            "today", "latest", "news", "price", "weather", "list all",
+        ]
+        return !factual.contains(where: { lower.contains($0) })
+    }
+
+    /// C2：任务类型豁免——这些场景的完成度由更确定的门负责，不走 complete 门。
+    private func isCompleteGateExempt(task: String, draft: String) -> Bool {
+        if isEnumerationWithMultiCandidates(task) { return true }
+        if isSkillDeliverySatisfied(task: task, draft: draft) { return true }
+        // 技能执行协议已生成步骤计划且未闭合时，由 skill_supervision 跟进。
+        if let plan = session.getPlan(),
+           SkillExecutionProtocol.isSkillExecutionPlan(plan), !plan.isComplete {
+            return true
+        }
+        // C2：开放式咨询/建议类，已有实质长答复即放行，质量交给 outcome_review。
+        if Self.isOpenEndedAdvisory(task),
+           draft.trimmingCharacters(in: .whitespacesAndNewlines).count >= 400,
+           !Self.isCompletionMetaStatement(draft) {
+            return true
+        }
+        return false
+    }
+
+    /// B1：信息目标签名——按「目标」归一，忽略 top_k/limit/offset 等分页细节，
+    /// 也忽略不产生新事实材料的控制类调用。模型仅改一个检索参数重跑同一目标，
+    /// 不应被误判为「有新信息」而再次打回。
+    private func informationSignature(_ tc: ToolCall) -> String? {
+        if let gs = goalSig(tc) { return gs }
+        switch tc.name {
+        case "skill_tools":
+            // search 按 query 归一；load/list/save 不提供新的事实材料。
+            guard (tc.arguments["op"]?.stringValue ?? "") == "search" else { return nil }
+            let q = tc.arguments["query"]?.stringValue ?? ""
+            return q.isEmpty ? nil : "skill_tools::search::\(q)"
+        case "update_plan", "ask_user", "start_long_term_update",
+             "update_working_checkpoint", "schedule_task":
+            return nil
+        default:
+            return callSig(tc)
+        }
+    }
+
+    /// B1：上次打回后是否出现了新的信息目标（新 query / 新 URL / 新文件），
+    /// 若没有任何新信息就再打回，只会让模型重复劳动。
+    private func hasNewInformationSinceFinishBlock() -> Bool {
+        guard let baseline = finishBlockBaseline else { return true }
+        return !informationSigs.isSubset(of: baseline)
+    }
+
+    /// 记录打回瞬间的信息目标基线，供下一轮 B1 判断是否有信息增量。
+    private func snapshotFinishBlockBaseline() {
+        finishBlockBaseline = informationSigs
+    }
+
+    /// B2：按低分原因分流，避免一律逼模型「补搜」。
+    private func finishBlockReason(task: String, draft: String) -> FinishBlockReason {
+        let lower = task.lowercased()
+        let interactive = [
+            "访谈", "问卷", "打卡", "每天问", "陪我", "向我提问", "问我", "互动",
+            "interview", "ask me", "daily question", "quiz me",
+        ]
+        if interactive.contains(where: { lower.contains($0) }) || looksLikeAskingUser(draft) {
+            return .needsUserInteraction
+        }
+        // 内核代建的两步模板计划（「取数据 + 整理答复」）不代表多步执行未完成，
+        // 只有真实多步计划或技能执行计划未闭合时才归到 .unexecutedSteps。
+        if let plan = session.getPlan(),
+           (plan.steps.count >= 3 || SkillExecutionProtocol.isSkillExecutionPlan(plan)),
+           plan.steps.contains(where: { ["pending", "doing"].contains($0.status) }) {
+            return .unexecutedSteps
+        }
+        return .missingFacts
+    }
+
+    private func finishBlockHint(reason: FinishBlockReason, block: Int, max: Int) -> String {
+        let header = "[System] 决策模型判定当前收集的信息可能不足以完整回答任务（第 \(block)/\(max) 次拦截）。"
+        switch reason {
+        case .needsUserInteraction:
+            return header + """
+            该任务需要用户参与（如访谈/提问/逐步反馈），单方面补搜无法替代。
+            请直接向用户提出当前应问的第一个问题或说明需要的输入，然后收尾等待答复。
+            """
+        case .unexecutedSteps:
+            return header + """
+            计划中仍有未完成步骤，请继续按计划调用工具推进，完成一步就用 update_plan 标记；
+            不要只写文字总结或重复检索已有内容。
+            """
+        case .missingFacts:
+            return header + """
+            请继续调用工具补齐缺失信息（换关键词/换来源、检查遗漏的必要数据点）；
+            不要重复上一轮相同的检索。若确认无法获取，请在答复中明确说明缺失的部分与原因后再收尾。
+            """
         }
     }
 
@@ -3885,12 +4139,16 @@ public final class KernelLoop {
         acceptanceNudges = 0
         acceptanceCalls.removeAll()
         budgetWrapUpHinted = false
+        skillSupervisionCount = 0
         // 本请求实质正文回退的起点；autoContinue 各段共享同一请求，不重置。
         requestTurnFloor = session.turns.count
     }
 
     private func resetDecisionGateState() {
         decisionFinishBlocks = 0
+        informationSigs.removeAll()
+        finishBlockBaseline = nil
+        finishBlockDeferredConsolidation = false
         decisionPrechecked = false
         ragHighConfidence = false
         decisionPlanReviews = 0
@@ -3946,6 +4204,7 @@ public final class KernelLoop {
         acceptanceNudges = 0
         acceptanceCalls.removeAll()
         budgetWrapUpHinted = false
+        skillSupervisionCount = 0
         resetDecisionGateState()
         pendingSeed = nil
         requestTurnFloor = session.turns.count

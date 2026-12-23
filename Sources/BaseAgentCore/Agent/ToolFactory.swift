@@ -100,7 +100,8 @@ public enum AgentToolFactory {
                 + "- op=\"search\": hybrid search of all skills (blink int8 dense 60% + "
                 + "shimmer-multilingual sparse 40% weighted RRF, top3); "
                 + "use the user's original wording for query.\n"
-                + "- op=\"load\": load a skill's full instructions by directory (path, entry).\n"
+                + "- op=\"load\": load the chosen skill's full SKILL.md (path or name, entry). "
+                + "The kernel injects it untruncated and generates an execution plan from its steps.\n"
                 + "- op=\"save\": save a reusable workflow as a skill "
                 + "(name, description, steps, when_to_use, pitfalls, tags).\n"
                 + "- op=\"list\": list all saved skills (no arguments).",

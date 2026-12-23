@@ -73,7 +73,7 @@ final class CompositeToolParamConflictTests: XCTestCase {
         }
         let ops = tool.parameters.objectValue?["properties"]?.objectValue?["op"]?
             .objectValue?["enum"]?.arrayValue?.compactMap(\.stringValue) ?? []
-        XCTAssertEqual(Set(ops), ["search", "semantic_search", "load", "save", "list"])
+        XCTAssertEqual(Set(ops), ["search", "load", "save", "list"])
 
         let listed = try await tool.run(["op": .string("list")])
         XCTAssertTrue(listed.success, "op=list 应可路由：\(listed.error)")

@@ -59,7 +59,8 @@ public protocol KernelDecisionJudge: AnyObject, Sendable {
     /// `evidence` 是最终交给生成模型的材料（工具结果原文 + 会话状态），
     /// 实现方不得再截断或摘要——被裁掉的部分可能正是判定依据。
     func informationSufficient(task: String, evidence: String) async -> Bool?
-    /// 带草稿答案的判定：生成前传空串（只判材料是否足够），生成后兜底时传候选答案。
+    /// 判定「材料是否足以回答任务」的三参兼容签名：实现只依据 `task` 与 `evidence`，
+    /// 忽略 `draft`；候选答复的质量由 outcome_review / 确定性验收门负责。
     func informationSufficient(task: String, evidence: String, draft: String) async -> Bool?
 }
 
@@ -237,35 +238,19 @@ public final class MeteorKernelJudge: KernelDecisionJudge, @unchecked Sendable {
     public func informationSufficient(
         task: String, evidence: String, draft: String
     ) async -> Bool? {
-        let trimmedDraft = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        let state: String
-        let question: String
-        if trimmedDraft.isEmpty {
-            state = """
-            User task: \(task)
+        // A1：本门只判「材料是否足以回答任务」，不再把草稿质量/答案是否足够完整
+        // 混进来打分——否则开放式建议、交互式技能等任务会因「答案不够完美」拿到
+        // 0.1x 并被逼去补搜，而补搜根本解决不了问题。草稿/成果质量由 outcome_review
+        // 专家核验与确定性验收门负责。
+        let state = """
+        User task: \(task)
 
-            Material given to the answer model:
-            \(evidence)
-            """
-            question =
-                "Is this material sufficient to fully answer the user's task? "
-                + "(A: insufficient, more information is needed, B: sufficient)"
-        } else {
-            state = """
-            User task: \(task)
-
-            Draft answer (candidate response, not yet shown to the user):
-            \(trimmedDraft)
-
-            Material given to the answer model:
-            \(evidence)
-            """
-            question =
-                "Is the draft answer complete, accurate, and supported by the material for "
-                + "the user's task? (A: incomplete or unsupported, needs more work, B: sufficient)"
-        }
-        // 判定输入就是生成的输入：材料与草稿都必须完整送入，任何截断都会让
-        // 「证据是否足够」的结论偏离真实生成条件。
+        Material given to the answer model:
+        \(evidence)
+        """
+        let question =
+            "Is this material sufficient to fully answer the user's task? "
+            + "(A: insufficient, more information is needed, B: sufficient)"
         guard let prob = await judge("complete", state: state, question: question,
                                      maxStateChars: Int.max) else {
             return nil

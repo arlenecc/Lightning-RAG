@@ -325,14 +325,14 @@ final class KernelDecisionGateTests: XCTestCase {
             print("PROMPT[\(i)]: \(p.prefix(600))")
         }
 
-        // 两次拦截后第三次文本放行。
-        XCTAssertEqual(judge.completeCalls.count, 2,
-                       "预算内应判定 2 次（生成前 + 收尾），第 3 轮预算耗尽直接放行")
+        // B1：打回后脚本模型没有产生新工具调用（无信息增量），不再二次判定/拦截。
+        XCTAssertEqual(judge.completeCalls.count, 1,
+                       "无新信息时不应再打回一次，避免白跑一轮")
         XCTAssertTrue(model.userPrompts.contains {
             $0.contains("决策模型判定当前收集的信息可能不足")
         }, "拦截提示应作为 pending 注入下一轮 user 提示")
-        // 首轮工具 → 生成前拦截（不产生草稿）→ 1 次文本被收尾门拦截 → 1 次放行文本 = 3 次调用。
-        XCTAssertEqual(model.callCount, 3)
+        // 首轮工具 → 生成前拦截 → 1 次放行文本 = 2 次调用。
+        XCTAssertEqual(model.callCount, 2)
     }
 
     /// 信息足够：判定放行，不额外消耗轮次。
@@ -444,9 +444,9 @@ final class KernelDecisionGateTests: XCTestCase {
         loop.decisionJudge = judge
         _ = await loop.run("苹果是什么颜色")
 
-        XCTAssertEqual(judge.completeCalls.count, 2,
-                       "低置信检索仍应在生成前 + 收尾各判定一次")
-        XCTAssertEqual(model.callCount, 3)
+        XCTAssertEqual(judge.completeCalls.count, 1,
+                       "低置信检索仍应触发生成前判定；打回后无新信息则不再二次判定")
+        XCTAssertEqual(model.callCount, 2)
     }
 
     /// 向量检索：最高分只有 0.02（如重排关闭的 RRF），但相关度判定确认存在
@@ -512,9 +512,9 @@ final class KernelDecisionGateTests: XCTestCase {
         loop.decisionJudge = judge
         _ = await loop.run("苹果是什么颜色")
 
-        XCTAssertEqual(judge.completeCalls.count, 2,
-                       "未确认相关切片时仍应在生成前 + 收尾各判定一次")
-        XCTAssertEqual(model.callCount, 3)
+        XCTAssertEqual(judge.completeCalls.count, 1,
+                       "未确认相关切片时仍应触发生成前判定；打回后无新信息则不再二次判定")
+        XCTAssertEqual(model.callCount, 2)
     }
 
     /// 判定不可用（nil）：静默放行，主流程不受影响。
@@ -788,6 +788,157 @@ final class KernelDecisionGateTests: XCTestCase {
             trueOption: "sufficient", falseOption: "insufficient")
         XCTAssertGreaterThan(enough, 0.5, "证据充分时 sufficient 概率应 > 0.5（实测 \(enough)）")
         XCTAssertLessThan(partial, 0.5, "证据缺失时 sufficient 概率应 < 0.5（实测 \(partial)）")
+    }
+
+    // MARK: - A1 / B1 / B2 / C1 / C2 反过度拦截回归
+
+    private final class CapturingScorer: BinaryDecisionScoring, @unchecked Sendable {
+        let isReady = true
+        let isModelAvailable = true
+        private(set) var lastState = ""
+        private(set) var lastQuestion = ""
+        func judgeBinary(state: String, question: String,
+                         trueOption: String, falseOption: String,
+                         maxStateChars: Int) async throws -> Double {
+            lastState = state; lastQuestion = question
+            return 0.9
+        }
+        func score(query: String, passages: [String], coreSentenceCount: Int,
+                   useCoreSentences: Bool, progress: ((Int, Int) -> Void)?) async throws -> [Double] {
+            passages.map { _ in 0.5 }
+        }
+        func warmup() {}
+    }
+
+    /// A1：完成度门只判「材料是否足以回答任务」，草稿质量不得混入打分输入。
+    func testA1InformationSufficientDoesNotIncludeDraft() async {
+        let scorer = CapturingScorer()
+        let judge = MeteorKernelJudge(scorer: scorer, finishThreshold: 0.45)
+        let ok = await judge.informationSufficient(
+            task: "提供认识自己的方法",
+            evidence: "材料：日记法、正念练习、自我反思。",
+            draft: "这是一份质量很差、不完整、没有执行技能的草稿 ANSWER_MARKER")
+        XCTAssertEqual(ok, true)
+        XCTAssertFalse(scorer.lastState.contains("ANSWER_MARKER"),
+                       "草稿不得进入完成度门的判定输入")
+        XCTAssertFalse(scorer.lastState.contains("Draft answer"))
+        XCTAssertTrue(scorer.lastQuestion.contains("material sufficient"),
+                      "问题应只问材料充分性")
+    }
+
+    /// C2：开放式咨询/建议类已有实质长答复时，不触发 complete 门拦截。
+    func testC2OpenEndedAdvisoryWithLongDraftIsExempt() async {
+        XCTAssertTrue(KernelLoop.isOpenEndedAdvisory("如何能够更好地认识自己？"))
+        XCTAssertFalse(KernelLoop.isOpenEndedAdvisory("今天 CNN 的前 5 条新闻是什么"))
+        let judge = StubJudge(informationSufficientResult: false)
+        let longAnswer = String(repeating: "结合心理学与哲学给出具体可执行的自我认知建议。", count: 20)
+        let model = ScriptedModel(firstTurn: { Self.events(Self.toolTurnEvents()) },
+                                  textAnswer: longAnswer)
+        let session = Session(budget: ContextBudget(total: 60_000), rawTurns: 50)
+        let loop = KernelLoop(runtime: makeRuntime(model: model, session: session),
+                              config: makeConfig(maxFinishBlocks: 2),
+                              systemPrompt: { "SYS" }, session: session, maxTurns: 6)
+        loop.decisionJudge = judge
+        _ = await loop.run("如何能够更好地认识自己？")
+        XCTAssertEqual(judge.completeCalls.count, 0,
+                       "开放式咨询有实质答复应完全豁免 complete 门")
+        XCTAssertEqual(model.callCount, 2, "不应被打回重跑")
+    }
+
+    /// B1 对照：打回后若换了新目标检索（带来新信息），仍允许二次判定/拦截。
+    func testB1NewTargetAfterBlockAllowsSecondJudgement() async {
+        let judge = StubJudge(informationSufficientResult: false)
+        let model = MultiTurnModel(turns: [
+            Self.toolTurnEvents(),
+            [.init(kind: .done, toolCalls: [
+                ToolCall(id: "t2", name: "web_search",
+                         arguments: ["query": .string("换一个新关键词")]),
+            ])],
+            Self.textAnswerTurn(),
+        ])
+        let session = Session(budget: ContextBudget(total: 60_000), rawTurns: 50)
+        let runtime = KernelRuntime(
+            stream: { _, _, _ in model.stream([]) },
+            execute: { calls in calls.map { _ in .ok("新来源的工具结果") } },
+            schemas: { [] },
+            log: { model.kernelLogs.append($0) })
+        let loop = KernelLoop(runtime: runtime, config: makeConfig(maxFinishBlocks: 2),
+                              systemPrompt: { "SYS" }, session: session, maxTurns: 8)
+        loop.decisionJudge = judge
+        _ = await loop.run("北京今天的天气怎么样")
+        XCTAssertEqual(judge.completeCalls.count, 2,
+                       "打回后带来新信息时应允许第二次完成度判定")
+    }
+
+    /// B1 防绕过：打回后只改 count/top_k 重搜同一目标，不算新信息，不再二次打回。
+    func testB1SameTargetDifferentParamIsNotNewInformation() async {
+        let judge = StubJudge(informationSufficientResult: false)
+        let model = MultiTurnModel(turns: [
+            Self.toolTurnEvents(),
+            [.init(kind: .done, toolCalls: [
+                ToolCall(id: "t2", name: "web_search",
+                         arguments: ["query": .string("测试查询"),
+                                     "count": .int(10)]),
+            ])],
+            Self.textAnswerTurn(),
+        ])
+        let session = Session(budget: ContextBudget(total: 60_000), rawTurns: 50)
+        let runtime = KernelRuntime(
+            stream: { _, _, _ in model.stream([]) },
+            execute: { calls in calls.map { _ in .ok("同一目标的结果") } },
+            schemas: { [] },
+            log: { model.kernelLogs.append($0) })
+        let loop = KernelLoop(runtime: runtime, config: makeConfig(maxFinishBlocks: 2),
+                              systemPrompt: { "SYS" }, session: session, maxTurns: 8)
+        loop.decisionJudge = judge
+        _ = await loop.run("北京今天的天气怎么样")
+        XCTAssertEqual(judge.completeCalls.count, 1,
+                       "仅改检索参数重跑同一目标不应触发二次完成度判定")
+    }
+
+    /// B2：交互式任务打回时提示向用户提问，而不是逼模型补搜。
+    func testB2InteractiveTaskHintAsksUser() async {
+        let judge = StubJudge(informationSufficientResult: false)
+        let model = ScriptedModel(firstTurn: { Self.events(Self.toolTurnEvents()) })
+        let session = Session(budget: ContextBudget(total: 60_000), rawTurns: 50)
+        let loop = KernelLoop(runtime: makeRuntime(model: model, session: session),
+                              config: makeConfig(maxFinishBlocks: 2),
+                              systemPrompt: { "SYS" }, session: session, maxTurns: 6)
+        loop.decisionJudge = judge
+        _ = await loop.run("使用21天自我访谈技能每天向我提问")
+        let prompts = model.userPrompts.joined(separator: "\n")
+        XCTAssertTrue(prompts.contains("向用户提出"), prompts)
+        XCTAssertFalse(prompts.contains("补齐缺失信息"), "交互式任务不应逼补搜")
+    }
+
+    /// C1：收尾打回后若撞上周期折叠点，延后本轮 CONSOLIDATE，避免 KV 重建三连击。
+    func testC1FinishBlockDefersPeriodicConsolidation() async {
+        let judge = StubJudge(informationSufficientResult: false)
+        // 第 1 轮工具 → 打回 1/2；第 2 轮换目标工具 → 打回 2/2；
+        // 第 3 轮 THINK 前 turn=2 命中 consolidateEvery=2，应被 C1 错峰延后。
+        let model = MultiTurnModel(turns: [
+            Self.toolTurnEvents(),
+            [.init(kind: .done, toolCalls: [
+                ToolCall(id: "t2", name: "web_search",
+                         arguments: ["query": .string("另一来源")]),
+            ])],
+            Self.textAnswerTurn(),
+        ])
+        let session = Session(budget: ContextBudget(total: 60_000), rawTurns: 50)
+        var config = makeConfig(maxFinishBlocks: 2)
+        config.kernelConsolidateEvery = 2
+        let runtime = KernelRuntime(
+            stream: { _, _, _ in model.stream([]) },
+            execute: { calls in calls.map { _ in .ok("新来源的工具结果") } },
+            schemas: { [] },
+            log: { model.kernelLogs.append($0) })
+        let loop = KernelLoop(runtime: runtime, config: config,
+                              systemPrompt: { "SYS" }, session: session, maxTurns: 8)
+        loop.decisionJudge = judge
+        _ = await loop.run("北京今天的天气怎么样")
+        let logs = model.kernelLogs.joined(separator: "\n")
+        XCTAssertTrue(logs.contains("CONSOLIDATE 与收尾打回错峰"), logs)
+        XCTAssertFalse(logs.contains("CONSOLIDATE (每"), "打回后不应周期折叠")
     }
 }
 

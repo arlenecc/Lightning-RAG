@@ -38,7 +38,7 @@ public final class AgentToolDispatcher: @unchecked Sendable {
         case "rag_tools":
             return ["search", "outline", "status"].contains(op)
         case "skill_tools":
-            return ["search", "semantic_search", "list"].contains(op)
+            return ["search", "list"].contains(op)
         case "long_memory":
             return op == "search"
         default:
@@ -2459,44 +2459,37 @@ public final class Agent: @unchecked Sendable {
         // 再放一份会让首个请求重复占两份 token。
 
         // 每次用户请求（建计划前）自动做一次技能混合检索（blink int8 稠密 +
-        // shimmer 稀疏加权 RRF，top3），通过符合度判定的技能注入上下文供模型参考。
-        // 这样 SQLite 中存储的技能能在每次任务开始时真正发挥作用，而不是仅在
-        // 模型恰好主动调用 skill_tools 时才被命中。
+        // shimmer 稀疏加权 RRF，top3）。通过符合度判定的候选只把名称、描述、
+        // 文件路径放进上下文，由模型决定最终使用哪个；选定后用
+        // skill_tools(op="load") 加载完整 SKILL.md（内核保证不截断）。
         if !lastUserText.isEmpty, let retriever = skillStaticRetriever {
             let hits = await retriever.search(query: lastUserText,
                                               topK: SkillStaticStore.defaultTopK)
             let state = currentPlanState()
-            var injected = 0
-            for hit in hits where injected < 2 {
+            var candidates: [String] = []
+            for hit in hits {
                 let candidate = (name: hit.name, description: hit.description, tags: hit.tags)
                 let allowed = await Self.evaluateAutoSkillInjection(
                     judge: skillJudge, skill: candidate,
                     question: lastUserText, conversationState: state)
                 guard allowed else {
-                    AgentLog.info("[skill] 判定不合适，跳过自动注入 name=\(hit.name) "
+                    AgentLog.info("[skill] 判定不合适，跳过候选 name=\(hit.name) "
                         + "score=\(String(format: "%.4f", hit.score))")
                     continue
                 }
-                // skillKey 是 absolutePath（绝对路径）；directory 只是相对扫描根的路径，
-                // 直接拿它当 readFile 的 base 会拼到 cwd 下导致读不到技能正文。
-                // 外部软链接技能由 resolveSkillDirectory 兜底解析成绝对路径。
-                let skillDir = hit.skillKey.isEmpty
-                    ? (skills.resolveSkillDirectory(hit.directory) ?? hit.directory)
-                    : hit.skillKey
-                guard let body = skills.readFile(inDirectory: skillDir, entry: hit.entry)
-                    ?? skills.readFile(inDirectory: skillDir, entry: "SKILL.md") else {
-                    continue
-                }
-                var prompt = body
-                if prompt.count > SystemPromptLimits.maxSkillPromptChars {
-                    prompt = String(prompt.prefix(SystemPromptLimits.maxSkillPromptChars))
-                        + "\n…（已截断，用 skill_tools(op=\"load\") 读取完整技能内容）"
-                }
-                sections.append("# Active skill: \(hit.name)\n\(prompt)")
-                injected += 1
-                AgentLog.info("[skill] 自动注入 name=\(hit.name) "
-                    + "score=\(String(format: "%.4f", hit.score)) "
-                    + "chars=\(prompt.count) dir=\(skillDir)")
+                let path = hit.directory.isEmpty ? hit.skillKey : hit.directory
+                let desc = hit.description.trimmingCharacters(in: .whitespacesAndNewlines)
+                candidates.append("- \(hit.name): \(desc.isEmpty ? "（无描述）" : desc) | path=\(path)")
+                AgentLog.info("[skill] 候选入上下文 name=\(hit.name) "
+                    + "score=\(String(format: "%.4f", hit.score)) path=\(path)")
+            }
+            if !candidates.isEmpty {
+                sections.append("""
+                # Candidate skills（已检索并通过符合度判定；按任务需要选用其中一个，\
+                用 skill_tools(op="load", name|path=...) 加载完整 SKILL.md，\
+                加载后内核会按技能步骤生成执行计划并监督推进）
+                \(candidates.joined(separator: "\n"))
+                """)
             }
         }
 

@@ -44,7 +44,7 @@ public final class DelegateTaskTool: AgentTool {
     private static let allowedTools: [(name: String, ops: Set<String>?)] = [
         ("file_tools", ["read", "list", "search"]),
         ("rag_tools", ["search", "outline", "status"]),
-        ("skill_tools", ["search", "semantic_search", "list"]),
+        ("skill_tools", ["search", "list"]),
         ("long_memory", ["search"]),
         ("web_search", nil),
         ("recall_history", nil),

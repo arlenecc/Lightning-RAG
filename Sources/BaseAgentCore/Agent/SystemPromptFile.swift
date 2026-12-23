@@ -67,9 +67,31 @@ public enum SystemPromptFile {
             guard !text.isEmpty else {
                 return fallback("文件内容为空，本次使用内置提示词（文件未改动）")
             }
-            return Resolved(text: text, path: file, status: .loaded, note: "")
+            // 旧版自定义提示词里的 `skill_tools(op="semantic_search")` 已随
+            // 混合检索改造废弃：用户文件不会随 App 升级自动替换，若照抄会让
+            // 模型反复调用不存在的 op。仅做定点替换，不动用户其它编辑。
+            let migrated = Self.migrateDeprecatedOps(text)
+            if migrated != text {
+                try? AtomicFile.write((migrated + "\n").data(using: .utf8) ?? Data(),
+                                      to: file)
+                AgentLog.info("[prompt] 已迁移自定义 system prompt 中的废弃 skill_tools op")
+            }
+            return Resolved(text: migrated, path: file, status: .loaded, note: "")
         } catch {
             return fallback("读取失败：\(error.localizedDescription)")
         }
+    }
+
+    /// 只替换已知的废弃 op 片段，保持用户自定义提示词的其余内容逐字节不变。
+    static func migrateDeprecatedOps(_ text: String) -> String {
+        var out = text
+        let legacySequence = "先 `skill_tools(op=\"semantic_search\")`、无果再 `skill_tools(op=\"search\")`"
+        if out.contains(legacySequence) {
+            out = out.replacingOccurrences(of: legacySequence,
+                                           with: "用 `skill_tools(op=\"search\")` 混合检索")
+        }
+        out = out.replacingOccurrences(of: "`skill_tools(op=\"semantic_search\")`",
+                                       with: "`skill_tools(op=\"search\")`")
+        return out
     }
 }

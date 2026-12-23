@@ -77,7 +77,7 @@ public final class SkillRetriever {
 
     private let k1 = 1.5
     private let b = 0.75
-    /// 向量同步串行化：`skill_tools` 的 semantic_search 可并行执行，首次
+    /// 向量同步串行化：技能检索可并行执行，首次
     /// （或缓存失效后）并发检索若各自重算同一批 2000+ 技能向量，会把
     /// embedding 开销翻倍。这里用单许可信号量让后来者等待，并在获得许可后
     /// 重新计算缺失集合，直接复用前一次的结果。

@@ -122,4 +122,24 @@ final class SystemPromptFileTests: XCTestCase {
         XCTAssertTrue(agent.systemPrompt().hasPrefix(BASE_SYSTEM_PROMPT))
         XCTAssertFalse(FileManager.default.fileExists(atPath: file))
     }
+
+    /// 旧版自定义 prompt 残留废弃 op 时自动定点迁移，保留用户其它编辑。
+    func testDeprecatedSkillOpIsMigratedInPlace() throws {
+        let custom = """
+        # 自定义规则
+        - 外置经验：先 `skill_tools(op="semantic_search")`、无果再 `skill_tools(op="search")`、命中后 `skill_tools(op="load")`
+        1. Semantic search queries (`long_memory(op="search")`/`skill_tools(op="semantic_search")`/`rag_tools(op="search")`): use natural phrasing.
+        """
+        try FileManager.default.createDirectory(
+            atPath: (file as NSString).deletingLastPathComponent,
+            withIntermediateDirectories: true)
+        try custom.write(toFile: file, atomically: true, encoding: .utf8)
+        let resolved = SystemPromptFile.resolve(workspace: workspace)
+        XCTAssertEqual(resolved.status, .loaded)
+        XCTAssertFalse(resolved.text.contains("semantic_search"))
+        XCTAssertTrue(resolved.text.contains("# 自定义规则"))
+        XCTAssertTrue(resolved.text.contains("用 `skill_tools(op=\"search\")` 混合检索"))
+        let onDisk = try String(contentsOfFile: file, encoding: .utf8)
+        XCTAssertEqual(onDisk.trimmingCharacters(in: .whitespacesAndNewlines), resolved.text)
+    }
 }

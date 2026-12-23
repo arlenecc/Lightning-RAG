@@ -146,15 +146,12 @@ public final class SkillSearchTool: AgentTool {
         if hits.isEmpty {
             return .ok("找不到匹配的技能。")
         }
+        // 只给候选的名称、描述与文件路径，由模型自行决定最终使用哪一个。
         let payload: JSONValue = .array(hits.map { hit in
             .object([
                 "name": .string(hit.name),
                 "description": .string(hit.description),
-                "keywords": .array(hit.keywords.map { .string($0) }),
-                "tags": .array(hit.tags.map { .string($0) }),
                 "path": .string(hit.directory),
-                "entry": .string(hit.entry),
-                "score": .double(rounded(hit.score)),
             ])
         })
         return .ok(payload.jsonString(pretty: true))
@@ -232,7 +229,7 @@ private func listAllSkills(_ manager: SkillManager) -> ToolResult {
 /// 技能加载工具：等价于 Python `SkillLoadTool`。
 public final class SkillLoadTool: AgentTool {
     public let name = "skill_load"
-    public let description = "按目录加载技能的完整说明（默认 SKILL.md）。path 必须是技能目录相对路径。"
+    public let description = "按目录加载技能的完整说明（默认 SKILL.md）。path 为技能目录相对路径，也可传 name 按技能名解析。"
     public let parameters: JSONValue = .object([
         "type": .string("object"),
         "properties": .object([
@@ -264,7 +261,16 @@ public final class SkillLoadTool: AgentTool {
     }
 
     public func run(_ args: [String: JSONValue]) async throws -> ToolResult {
-        let rawPath = args.trimmedString("path")
+        var rawPath = args.trimmedString("path")
+        if rawPath.isEmpty {
+            // CompositeTool 把所有子命令参数合并进同一 schema，`save` 的 `name`
+            // 与 `load` 的 `path` 同时可见；模型按用户口吻填 `name` 时，解析成
+            // 对应技能目录的相对路径，避免 "缺少参数: path" 白跑一轮。
+            let name = args.trimmedString("name")
+            if !name.isEmpty {
+                rawPath = manager.load(name: name)?.directory ?? name
+            }
+        }
         guard !rawPath.isEmpty else { return .fail("缺少参数: path") }
         // 兜底判定：即使模型跳过 search 直接 load，也要按问句/对话状态判定是否合适。
         if let judge, let ctx = contextProvider?(),

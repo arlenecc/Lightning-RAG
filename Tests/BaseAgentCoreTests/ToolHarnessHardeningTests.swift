@@ -717,6 +717,43 @@ final class ToolHarnessHardeningTests: XCTestCase {
         XCTAssertGreaterThan(budget.timeoutSeconds, 0)
         XCTAssertLessThanOrEqual(budget.timeoutSeconds, 30)
     }
+
+    /// 回读 spill 文件本身不得再次裁剪/二次落盘，否则同一内容会沿新句柄
+    /// 链式追读多轮（实测 7988 字符连读 4 轮）。
+    func testSpillReadDoesNotCreateAnotherSpill() async throws {
+        let workspace = tempWorkspace("spillread")
+        defer { try? FileManager.default.removeItem(atPath: workspace) }
+        try FileManager.default.createDirectory(atPath: workspace,
+                                                withIntermediateDirectories: true)
+        let spillDir = workspace + "/" + ToolOutputSpill.directoryName
+        try FileManager.default.createDirectory(atPath: spillDir,
+                                                withIntermediateDirectories: true)
+        let body = String(repeating: "技能正文行。", count: 1_000)
+        try body.write(toFile: spillDir + "/seed.txt", atomically: true, encoding: .utf8)
+
+        var config = AgentConfig()
+        config.workspace = workspace
+        let counter = CallCounter()
+        let call = ToolCall(id: "c1", name: "file_tools",
+                            arguments: ["op": .string("read"),
+                                        "path": .string(".agent/spill/seed.txt")])
+        let runtime = KernelRuntime(
+            stream: { _, _, _ in
+                counter.next() == 1 ? self.callStream(call) : self.textStream("已读完。")
+            },
+            execute: { calls in calls.map { _ in ToolResult.ok(body) } },
+            schemas: { [self.toolSchema("file_tools")] },
+            log: { _ in })
+        let loop = KernelLoop(runtime: runtime, config: config, callbacks: nil,
+                              systemPrompt: { BASE_SYSTEM_PROMPT }, maxTurns: 6)
+        _ = await loop.run("读 spill 文件", toolsEnabled: true)
+
+        let record = try XCTUnwrap(loop.session.turns.first?.toolResults.first)
+        XCTAssertNil(record.kernelNote, "回读 spill 不应再生成新回读句柄")
+        XCTAssertEqual(record.content, body, "回读应一次拿到完整原文")
+        let files = (try? FileManager.default.contentsOfDirectory(atPath: spillDir)) ?? []
+        XCTAssertEqual(files.count, 1, "不应产生链式 spill 文件")
+    }
 }
 
 

@@ -163,6 +163,29 @@ final class SkillDecisionGateTests: XCTestCase {
         XCTAssertTrue(result.success, "判定不可用时应放行")
         XCTAssertTrue(result.output.contains("Alpha skill") || result.output.contains("alpha"))
     }
+
+    /// 模型按技能名而不是 path 调用 op=load 时，应解析到对应技能目录而非报错。
+    func testLoadBySkillNameFallback() async throws {
+        let (registry, root, _) = try makeRegistry(judge: nil)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let result = try await registry.execute("skill_tools", [
+            "op": .string("load"), "name": .string("alpha")
+        ])
+        XCTAssertTrue(result.success, result.error)
+        XCTAssertTrue(result.output.contains("Alpha skill") || result.output.contains("alpha"))
+    }
+
+    /// 检索只给候选名称、描述、路径，由模型自行决定最终使用哪个。
+    func testSearchReturnsOnlyCandidateIdentityFields() async throws {
+        let (registry, root, _) = try makeRegistry(judge: nil)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let result = try await registry.execute("skill_tools", [
+            "op": .string("search"), "query": .string("test")
+        ])
+        XCTAssertTrue(result.success, result.error)
+        let obj = try XCTUnwrap(JSONValue.parse(result.output)?.arrayValue?.first?.objectValue)
+        XCTAssertEqual(Set(obj.keys), ["name", "description", "path"])
+    }
 }
 
 private final class NoopCallbacks: AgentCallbacks {}
