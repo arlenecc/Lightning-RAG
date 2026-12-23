@@ -104,6 +104,34 @@ final class IntentStallLoopTests: XCTestCase {
                           dynamicContext: dynamicContext, maxTurns: maxTurns)
     }
 
+    /// 回归 2026-12-22 CNN 定时任务：实质结果已输出后，后续轮次模型只给
+    /// 「任务已完成，我已经在对话中输出了…」的确认语 + <review>pass</review>，
+    /// 内核不得把确认语当最终答复，必须保留实质新闻列表。
+    func testOutcomeReviewDoesNotDeliverCompletionMetaStatement() async {
+        let news = """
+        1. US House approves bill | https://edition.cnn.com/2026/12/21/politics/chip-smuggling
+        2. Nvidia CEO email | https://edition.cnn.com/2026/12/21/tech/nvidia-email
+        """
+        let meta = "任务已完成。我已经在对话中输出了前5条 CNN 新闻的标题和链接。"
+        let state = State()
+        let loop = makeLoop(state, reply: { index in
+            switch index {
+            case 1:
+                let call = ToolCall(id: "scan", name: "web_scan",
+                                    arguments: ["url": .string("https://www.cnn.com")])
+                return self.callStream(call)
+            case 2: return self.textStream(news)
+            case 3: return self.textStream(meta)
+            default: return self.textStream("<review>pass</review>")
+            }
+        }, maxTurns: 8)
+        let result = await loop.run("抓取 https://www.cnn.com 的今日热点新闻，列出前5条标题和链接")
+        XCTAssertTrue(result.text.contains("https://edition.cnn.com"),
+            "最终答复应保留实质新闻列表，而非完成确认语：\(result.text)")
+        XCTAssertFalse(KernelLoop.isCompletionMetaStatement(result.text),
+            "最终答复不得是元陈述：\(result.text)")
+    }
+
     /// 自动续跑跨段必须保留「成功调用重发 / 计划原样重建」的拦截签名。
     /// 旧实现每段 run() 都清空，第 2/3 段从零开始，模型得以把上段已成功
     /// 执行过的调用/计划原样重跑一遍——验收再次打回，白跑到额度耗尽。
@@ -138,6 +166,49 @@ final class IntentStallLoopTests: XCTestCase {
         let snap = loop.failureSnapshot()
         XCTAssertTrue(snap.goalSuccessSigs.contains("web_scan::\(url)"),
             "成功调用的目标签名应进段末快照：\(snap.goalSuccessSigs)")
+    }
+
+    /// 2026-12-22 CNN 定时任务事故：模型在 outcome_review 输出「任务已完成。
+    /// 我已经在对话中输出了前5条…」这类确认语，被记成 reviewCandidate 后
+    /// <review>pass</review> 直接交付，真正的 5 条新闻却被 onContentReset 清掉。
+    func testCompletionMetaStatementDetection() {
+        let metas = [
+            "任务已完成。我已经在对话中输出了前5条 CNN 新闻的标题和链接（2026-12-21的最新内容）。",
+            "已经完成，结果已输出，无需重复。",
+            "系统告诉我计划不够完整，我需要重写计划。",
+            "任务已经完成。已输出。",
+            "已完成抓取，结果见上文。",
+            "已为您整理好，以上即为所需内容。",
+        ]
+        for text in metas {
+            XCTAssertTrue(KernelLoop.isCompletionMetaStatement(text),
+                "应判为完成确认语：\(text)")
+        }
+        let substantive = [
+            "1. US House approves bill | https://edition.cnn.com/2026/12/21/politics/x",
+            "CNN 今日头条：\n1. 第一条\n2. 第二条\n3. 第三条",
+            "北京今日晴，气温 5 到 15 摄氏度，西北风三级。",
+        ]
+        for text in substantive {
+            XCTAssertFalse(KernelLoop.isCompletionMetaStatement(text),
+                "不应误判实质答复：\(text)")
+        }
+    }
+
+    /// 回退历史实质正文不得跨用户请求串台：请求 2 只输出确认语且自身无实质
+    /// 正文时，绝不能把请求 1 的结果当成请求 2 的答复交付。
+    func testSubstantiveFallbackDoesNotLeakAcrossRequests() async {
+        let firstResult = "CNN 今日新闻：\n1. 标题一 | https://edition.cnn.com/2026/12/21/a"
+        let state = State()
+        let loop = makeLoop(state, reply: { index in
+            index == 1 ? self.textStream(firstResult)
+                       : self.textStream("任务已完成。我已经在对话中输出了结果。")
+        }, maxTurns: 4)
+        _ = await loop.run("抓取 CNN 今日新闻")
+        loop.beginUserRequest()
+        let second = await loop.run("帮我写个脚本")
+        XCTAssertFalse(second.text.contains("edition.cnn.com"),
+            "第二个用户请求不得串台拿到第一个请求的新闻：\(second.text)")
     }
 
     // MARK: - 纯函数

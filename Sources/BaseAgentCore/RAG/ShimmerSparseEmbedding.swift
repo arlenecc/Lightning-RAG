@@ -18,6 +18,10 @@ public final class ShimmerSparseEmbedding: @unchecked Sendable {
     private let tokenizer: ShimmerWordPiece
     public let maxLength: Int
     public let modelDirectory: URL
+    /// 稀疏索引签名（与 ShimmerSparseRetriever.makeModelID 同格式）。
+    public var modelID: String {
+        "\(modelDirectory.standardizedFileURL.path)|\(maxLength)|v1"
+    }
 
     public init(modelDirectory: URL, maxLength: Int? = nil) throws {
         let fm = FileManager.default

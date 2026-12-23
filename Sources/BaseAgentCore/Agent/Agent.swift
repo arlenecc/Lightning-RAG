@@ -643,6 +643,9 @@ public final class Agent: @unchecked Sendable {
     public let skills: SkillManager
     public let skillIndex: SkillIndex
     public let skillRetriever: SkillRetriever
+    /// SQLite 技能静态向量库（blink int8 + shimmer 稀疏加权 RRF）。
+    /// 替代 skillIndex(_index.json) 与 skillRetriever(skill_vectors.json) 作为检索路径。
+    public let skillStaticRetriever: SkillStaticRetriever?
     /// 技能加载判定器（复用决策模型；nil = 判定不可用，全部放行）。
     /// 供自动注入摘要与 skill_tools 检索/加载两条路径共用。
     private let skillJudge: SkillDecisionJudge?
@@ -685,7 +688,14 @@ public final class Agent: @unchecked Sendable {
     /// 计划被显式清空的次数：`runIsolated` 据此判断执行期间用户是否手动清空过计划，
     /// 有则不要再用旧快照覆盖。
     private var planEpoch = 0
-    private var lastUserText = ""
+    /// 本轮真实用户输入（不含 [WORKING MEMORY] 等内核锚点）。用引用盒让
+    /// init 里的 skillContextProvider 闭包在其后读取到最新值，而不必捕获 self。
+    private final class UserTextRef: @unchecked Sendable { var text = "" }
+    private let userTextRef = UserTextRef()
+    private var lastUserText: String {
+        get { userTextRef.text }
+        set { userTextRef.text = newValue }
+    }
     /// 动态上下文按「一次用户请求」冻结：同一轮内的多次工具循环复用同一段，
     /// 保证 system + 历史前缀稳定，KV cache 才能跨调用命中。
     private var cachedDynamicContext: String?
@@ -768,6 +778,7 @@ public final class Agent: @unchecked Sendable {
         let reranker = LocalModelFactory.shared.makeReranker(config: config)
         self.skillRetriever = SkillRetriever(manager: self.skills, embedding: embedding,
                                              reranker: reranker)
+        self.skillStaticRetriever = try? SkillStaticRetriever(config: config, manager: self.skills)
         self.ragEngine = RAGEngine(config: config, embedding: embedding, reranker: reranker)
         // 多知识分区：默认分区用 ragEngine；每个额外挂载分区独立建 engine，
         // 共享同一 embedding/reranker provider（工厂按 config 缓存，避免重复加载权重）。
@@ -826,9 +837,13 @@ public final class Agent: @unchecked Sendable {
             let referenceRegistry = self.referenceRegistry
             let capturedSession = self.session
             let skillJudge = self.skillJudge
+            let userTextRef = self.userTextRef
             let skillContextProvider: (() -> (question: String, state: String))? = skillJudge == nil
                 ? nil : {
-                    let question = capturedSession.turns.last?.prompt ?? ""
+                    // 用本轮真实用户输入，而不是 turns.last?.prompt 的渲染文本：
+                    // 后者在多轮后是 [WORKING MEMORY] / [System] 等内核锚点，
+                    // 会让 skill_fit 判定基于噪音打分、把合理加载拦掉。
+                    let question = userTextRef.text
                     let plan = capturedSession.getPlan()
                     let state = plan.map { "Plan: \($0.goal)" } ?? ""
                     return (question, state)
@@ -837,6 +852,7 @@ public final class Agent: @unchecked Sendable {
                 config: config, callbacks: callbacks, session: self.session,
                 ragEngine: self.ragEngine, skillManager: self.skills,
                 skillIndex: self.skillIndex, skillRetriever: self.skillRetriever,
+                skillStaticRetriever: self.skillStaticRetriever,
                 checkpointCompressor: { text in
                     await compressorForward?(text)
                 },
@@ -2442,28 +2458,45 @@ public final class Agent: @unchecked Sendable {
         // 工作检查点不在这里注入：Session.anchorPrompt 每轮已带 <key_info>，
         // 再放一份会让首个请求重复占两份 token。
 
-        // 命中技能：截断并提示用 skill_tools(op="load") 读全文。
-        // 至少 3 分才注入：名称命中(3) 或关键词/tags 命中(2)+描述，
-        // 单个常见词或两个描述词命中不足以代表任务与技能相关，
-        // 误注入错误技能会污染上下文（正确技能可由 semantic_search 召回）。
-        if !lastUserText.isEmpty, let matched = skills.matchScored(lastUserText),
-           matched.score >= 3 {
-            let skill = matched.skill
-            // 自动注入也走决策模型判定：关键词命中只是词面信号，需按用户问句与
-            // 对话状态确认该技能确实合适，避免把不相关的摘要技能塞进上下文。
-            let allowed = await shouldInjectAutoSkill(skill, question: lastUserText)
-            if allowed {
-                var prompt = skill.body
+        // 每次用户请求（建计划前）自动做一次技能混合检索（blink int8 稠密 +
+        // shimmer 稀疏加权 RRF，top3），通过符合度判定的技能注入上下文供模型参考。
+        // 这样 SQLite 中存储的技能能在每次任务开始时真正发挥作用，而不是仅在
+        // 模型恰好主动调用 skill_tools 时才被命中。
+        if !lastUserText.isEmpty, let retriever = skillStaticRetriever {
+            let hits = await retriever.search(query: lastUserText,
+                                              topK: SkillStaticStore.defaultTopK)
+            let state = currentPlanState()
+            var injected = 0
+            for hit in hits where injected < 2 {
+                let candidate = (name: hit.name, description: hit.description, tags: hit.tags)
+                let allowed = await Self.evaluateAutoSkillInjection(
+                    judge: skillJudge, skill: candidate,
+                    question: lastUserText, conversationState: state)
+                guard allowed else {
+                    AgentLog.info("[skill] 判定不合适，跳过自动注入 name=\(hit.name) "
+                        + "score=\(String(format: "%.4f", hit.score))")
+                    continue
+                }
+                // skillKey 是 absolutePath（绝对路径）；directory 只是相对扫描根的路径，
+                // 直接拿它当 readFile 的 base 会拼到 cwd 下导致读不到技能正文。
+                // 外部软链接技能由 resolveSkillDirectory 兜底解析成绝对路径。
+                let skillDir = hit.skillKey.isEmpty
+                    ? (skills.resolveSkillDirectory(hit.directory) ?? hit.directory)
+                    : hit.skillKey
+                guard let body = skills.readFile(inDirectory: skillDir, entry: hit.entry)
+                    ?? skills.readFile(inDirectory: skillDir, entry: "SKILL.md") else {
+                    continue
+                }
+                var prompt = body
                 if prompt.count > SystemPromptLimits.maxSkillPromptChars {
                     prompt = String(prompt.prefix(SystemPromptLimits.maxSkillPromptChars))
                         + "\n…（已截断，用 skill_tools(op=\"load\") 读取完整技能内容）"
                 }
-                sections.append("# Active skill: \(skill.name)\n\(prompt)")
-                AgentLog.info("[skill] 自动注入 name=\(skill.name) score=\(matched.score) "
-                    + "chars=\(prompt.count) dir=\(skill.directory)")
-            } else {
-                AgentLog.info("[skill] 判定不合适，跳过自动注入 name=\(skill.name) "
-                    + "score=\(matched.score)")
+                sections.append("# Active skill: \(hit.name)\n\(prompt)")
+                injected += 1
+                AgentLog.info("[skill] 自动注入 name=\(hit.name) "
+                    + "score=\(String(format: "%.4f", hit.score)) "
+                    + "chars=\(prompt.count) dir=\(skillDir)")
             }
         }
 
@@ -2539,12 +2572,21 @@ public final class Agent: @unchecked Sendable {
     static func evaluateAutoSkillInjection(judge: SkillDecisionJudge?,
                                            skill: Skill, question: String,
                                            conversationState: String) async -> Bool {
+        await evaluateAutoSkillInjection(
+            judge: judge,
+            skill: (name: skill.name, description: skill.description, tags: skill.tags),
+            question: question, conversationState: conversationState)
+    }
+
+    /// 轻量元组版：混合检索命中只有 name/description/tags，无需构造完整 `Skill`。
+    static func evaluateAutoSkillInjection(
+        judge: SkillDecisionJudge?,
+        skill: (name: String, description: String, tags: [String]),
+        question: String, conversationState: String) async -> Bool {
         guard let judge else { return true }
         guard let fit = await judge.isAppropriate(
             question: question, conversationState: conversationState,
-            skill: (name: skill.name, description: skill.description, tags: skill.tags)) else {
-            return true
-        }
+            skill: skill) else { return true }
         return fit
     }
 

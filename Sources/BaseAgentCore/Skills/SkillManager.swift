@@ -136,6 +136,31 @@ public final class SkillManager {
         return (best, bestScore)
     }
 
+    /// 与 `matchScored` 同一打分规则，但返回全部命中（按分数降序），
+    /// 供中文关键词检索在英文 token 索引 hits=0 时补召回。
+    public func matchScoredAll(_ text: String) -> [(skill: Skill, score: Int)] {
+        let query = Set(TextAnalyzer.words(text)).subtracting(Self.matchStopwords)
+        guard !query.isEmpty else { return [] }
+        var scored: [(skill: Skill, score: Int)] = []
+        for skill in list() {
+            let profile = matchProfile(for: skill)
+            var score = 0
+            score += Set(profile.name).intersection(query).count * 3
+            score += Set(profile.keywords).intersection(query).count * 2
+            score += Set(profile.tags).intersection(query).count * 2
+            let descriptionWords = Set(profile.description)
+                .subtracting(Self.matchStopwords)
+            score += descriptionWords.intersection(query)
+                .filter { $0.count >= 2 }.count
+            if skill.description.localizedCaseInsensitiveContains(text)
+                || text.localizedCaseInsensitiveContains(skill.description) {
+                score += 1
+            }
+            if score > 0 { scored.append((skill, score)) }
+        }
+        return scored.sorted { $0.score > $1.score }
+    }
+
     /// 读取（或按需计算）技能的预分词匹配档案。
     private func matchProfile(for skill: Skill) -> MatchProfile {
         lock.lock()

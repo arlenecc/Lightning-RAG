@@ -306,6 +306,9 @@ public final class KernelLoop {
     /// 避免固执模型把任务卡死在计划阶段白跑 3 段；放行时记日志便于事后定位。
     private var planBlockedStreak = 0
     private static let maxPlanBlockedStreak = 2
+    /// 本用户请求开始时 session.turns 的长度。用于 lastSubstantiveAssistantText()
+    /// 限定回退范围，避免跨请求串台取到旧任务的实质正文。
+    private var requestTurnFloor = 0
     /// 成功返回过结果的调用签名：完全相同参数再发一次，结果不会变。
     /// 模型常「拿到 web_scan 结果却原样重发刷屏」，用它在 preset 阶段直接
     /// 拦截，强令基于已有结果作答或换参数，而不是等 4 次重复才终止。
@@ -1298,6 +1301,7 @@ public final class KernelLoop {
                 if toolsEnabled, didWork, hasToolSuccess,
                    !decisionPrechecked,
                    reviewRounds == 0,
+                   !isEnumerationWithMultiCandidates(userInput),
                    let judge = decisionJudge,
                    decisionFinishBlocks < config.kernelDecisionGateMaxFinishBlocks {
                     let sufficient = await judge.informationSufficient(
@@ -1339,19 +1343,35 @@ public final class KernelLoop {
                     && isMultistep(userInput) {
                     if reviewRounds == 0 {
                         // 第一轮核验：把当前答复记为候选，注入专家核验提示。
-                        // 保持默认请求通道：请求级关闭 thinking 会新建
-                        // isolated 副本、丢掉 KV 前缀（真机每轮全量 prefill
-                        // 约 80s）。核验轮无输出/只吐元标记都有收候选保护。
-                        reviewCandidate = resp.content
-                        reviewRounds = 1
+                        // 若模型只输出「任务已完成、我已经输出了…」这类元陈述，
+                        // 绝不能记成候选（否则 pass 轮会把它当最终答复交付，
+                        // 而真正的历史答复已被 onContentReset 清掉）。
+                        let deliverable = resolvedDeliverable(from: resp.content)
+                        if let deliverable {
+                            reviewCandidate = deliverable
+                            reviewRounds = 1
+                            session.finishTurn(rec, assistantText: resp.content,
+                                               summary: l2Summary(resp.content),
+                                               rawContent: resp.rawContent)
+                            pending = Self.expertReviewHint(round: 1, max: reviewMax)
+                            log("[kernel] 成果核验反思 1/\(reviewMax)：专家视角审视结果")
+                            gate("outcome_review", action: .nudge,
+                                 value: "1/\(reviewMax)", limit: "\(reviewMax) rounds",
+                                 detail: "专家视角审视结果")
+                            continue
+                        }
+                        // 既没有实质正文、历史里也找不到：要求模型直接重述完整结果。
                         session.finishTurn(rec, assistantText: resp.content,
                                            summary: l2Summary(resp.content),
                                            rawContent: resp.rawContent)
-                        pending = Self.expertReviewHint(round: 1, max: reviewMax)
-                        log("[kernel] 成果核验反思 1/\(reviewMax)：专家视角审视结果")
-                        gate("outcome_review", action: .nudge,
-                             value: "1/\(reviewMax)", limit: "\(reviewMax) rounds",
-                             detail: "专家视角审视结果")
+                        pending = """
+                        [System] 你上一条只是确认「已完成」或复述系统提示，没有给出任何可交付的结果正文。
+                        请直接在对话里完整输出本任务的最终结果（例如全部标题与链接、完整结论），
+                        不要只说「已经输出过」或「任务已完成」，也不要写进 <summary> 标签。
+                        """
+                        log("[kernel] 成果核验：无实质候选，要求模型重述完整结果")
+                        gate("outcome_review", action: .nudge, value: "empty-candidate",
+                             limit: "\(reviewMax) rounds", detail: "要求重述完整结果")
                         continue
                     }
                     if Self.isReviewPass(resp.content)
@@ -1359,7 +1379,8 @@ public final class KernelLoop {
                         // pass 或只吐 `<review>fix</review>` 这类元标记：绝不
                         // 能把元标记当最终答复（2026-11-09 cnn.com 实测把整份
                         // 新闻总结覆盖成一句 fix），收下候选。
-                        finalText = reviewCandidate
+                        finalText = resolvedDeliverable(from: reviewCandidate)
+                            ?? resp.content
                         if !Self.isReviewPass(resp.content) {
                             log("[kernel] 成果核验：模型只输出元标记，收下候选")
                         }
@@ -1371,15 +1392,18 @@ public final class KernelLoop {
                     } else if Self.isNoImprovement(reviewCandidate, resp.content) {
                         // 反思没带来实质改进（只是把候选重复堆叠），收下干净的
                         // 单次候选，不再为「完善」而反复刷屏。
-                        finalText = reviewCandidate
+                        finalText = resolvedDeliverable(from: reviewCandidate)
+                            ?? resp.content
                         log("[kernel] 成果核验：反思未带来实质改进，收下候选")
                         gate("outcome_review", action: .continue,
                              value: "\(reviewRounds)/\(reviewMax)",
                              limit: "\(reviewMax) rounds",
                              detail: "无实质改进，收下候选")
                     } else if reviewRounds < reviewMax {
-                        // 专家给出完善后的答复，再核验一轮。
-                        reviewCandidate = resp.content
+                        // 专家给出完善后的答复，再核验一轮；若本轮是元陈述，
+                        // 不覆盖候选，回退到历史实质正文。
+                        reviewCandidate = resolvedDeliverable(from: resp.content)
+                            ?? reviewCandidate
                         reviewRounds += 1
                         session.finishTurn(rec, assistantText: resp.content,
                                            summary: l2Summary(resp.content),
@@ -1393,15 +1417,17 @@ public final class KernelLoop {
                              detail: "继续完善")
                         continue
                     } else {
-                        // 达到上限：收下本轮答复。
-                        finalText = resp.content
+                        // 达到上限：收下本轮答复；元陈述则回退历史实质正文。
+                        finalText = resolvedDeliverable(from: resp.content)
+                            ?? resolvedDeliverable(from: reviewCandidate)
+                            ?? resp.content
                         gate("outcome_review", action: .exit,
                              value: "\(reviewRounds)/\(reviewMax)",
                              limit: "\(reviewMax) rounds",
                              detail: "反思预算用尽，收下本轮答复")
                     }
                 } else {
-                    finalText = resp.content
+                    finalText = resolvedDeliverable(from: resp.content) ?? resp.content
                 }
                 session.finishTurn(rec, assistantText: resp.content,
                                    summary: l2Summary(resp.content),
@@ -2019,6 +2045,12 @@ public final class KernelLoop {
                         gate("decision_pregen", action: .continue,
                              value: "kbStructure=true",
                              limit: "\(config.kernelDecisionGateMaxFinishBlocks) blocks")
+                    } else if isEnumerationWithMultiCandidates(userInput) {
+                        decisionPrechecked = true
+                        log("[kernel] 决策门（生成前）：列举类已返回多候选，直接放行")
+                        gate("decision_pregen", action: .continue,
+                             value: "enumeration=multi",
+                             limit: "\(config.kernelDecisionGateMaxFinishBlocks) blocks")
                     } else if decisionFinishBlocks < config.kernelDecisionGateMaxFinishBlocks,
                               let judge = decisionJudge {
                         let sufficient = await judge.informationSufficient(
@@ -2154,6 +2186,15 @@ public final class KernelLoop {
                     + "已降级为 skipped，不能视为已完成。"
                 log("[kernel] 零实际工具调用，计划中 \(downgraded) 个 done 降级为 skipped")
             }
+        }
+
+        // 统一兜底：最终答案不能是「任务已完成/我已经输出了…」这类元陈述。
+        // 一旦命中，回退到会话历史里最后一次实质正文，避免 UI 的
+        // finalizeStreaming 把真正的结果覆盖成确认语（2026-12-22 CNN 定时任务事故）。
+        if Self.isCompletionMetaStatement(finalText),
+           let substantive = lastSubstantiveAssistantText() {
+            log("[kernel] 最终答复为元陈述，回退历史实质正文 chars=\(substantive.count)")
+            finalText = substantive
         }
 
         if emitFinished {
@@ -3390,6 +3431,66 @@ public final class KernelLoop {
         return text.count < 40 && text.contains("pass")
     }
 
+    /// 模型「声称已完成/已输出过」的元陈述，而非可交付的实质答复。
+    /// 典型（2026-12-22 CNN 定时任务实测）：
+    ///   「任务已完成。我已经在对话中输出了前5条 CNN 新闻的标题和链接。」
+    /// 这类文本在 outcome_review 被记成 reviewCandidate 后，模型下一轮直接
+    /// <review>pass</review> 就会把它当最终答复交付，真正的结果却因
+    /// onContentReset 被清掉 → 用户界面只剩这句确认语。
+    /// 判定保守：必须同时命中确认语 + 不含实质证据（URL / 多条目 / 长正文）。
+    public static func isCompletionMetaStatement(_ text: String) -> Bool {
+        let cleaned = stripSummaryTags(text)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty, cleaned.count < 240 else { return false }
+        // 含 URL 或明显的多条目列表 → 是实质交付，不是确认语。
+        if cleaned.contains("http://") || cleaned.contains("https://") { return false }
+        let listLines = cleaned.components(separatedBy: .newlines)
+            .filter { KernelRegex.search("^\\s*\\d+[.、)]", $0) }.count
+        if listLines >= 2 { return false }
+
+        let patterns = [
+            "任务已完成", "任务已经完成", "已完成该任务", "已经完成",
+            "已完成抓取", "已完成检索", "已完成获取", "已完成分析",
+            "已经在对话中输出", "已在对话中输出", "已经输出了", "已输出了",
+            "已在前文输出", "已在上面输出", "已输出", "结果已输出",
+            "已为您输出", "已为您整理", "已整理好",
+            "结果见上文", "见上文", "以上即为", "以上就是",
+            "不需要再写", "无需重复", "不再重复输出", "无需重复输出",
+            "系统告诉我", "系统提示我",
+        ]
+        return patterns.contains { cleaned.contains($0) }
+    }
+
+    /// 从会话历史倒序取最后一次「实质正文」（非元陈述、非元标记、非空），
+    /// 用于 outcome_review 的候选回退：不让确认语覆盖掉之前真正交付过的结果。
+    private func lastSubstantiveAssistantText() -> String? {
+        // 只在本用户请求内的 turn 中回退：session.turns 跨请求累积，
+        // 若不限定起点，当前请求没产出实质正文时会把**上一个任务**的结果
+        // 当成当前答复交付（跨请求串台）。折叠会 removeFirst，故用 min 夹住。
+        let start = min(requestTurnFloor, session.turns.count)
+        for turn in session.turns[start...].reversed() {
+            let text = turn.assistantText
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty,
+                  !Self.isCompletionMetaStatement(text),
+                  !Self.isReviewMetaOnly(text),
+                  !Self.isReviewPass(text) else { continue }
+            return turn.assistantText
+        }
+        return nil
+    }
+
+    /// 把候选/最终文本解析为可交付的实质答复：若传入的是「任务已完成 / 我已经
+    /// 在对话中输出了…」这类元陈述，回退到会话历史里最后一次实质正文。
+    /// 返回 nil 表示既没有实质文本、历史里也找不到，应要求模型重述。
+    private func resolvedDeliverable(from candidate: String) -> String? {
+        if !Self.isCompletionMetaStatement(candidate) {
+            return candidate
+        }
+        log("[kernel] 成果核验：检测到完成确认语，回退历史实质答复")
+        return lastSubstantiveAssistantText()
+    }
+
     /// 核验轮输出是否相对候选「没有实质改进」——小模型被要求「完善」时
     /// 常把同一句结论原样堆叠 N 遍（真机实测 2B 把一句失败说明重复 12 次），
     /// 而非真正改进。这类重复不能算完善，应直接收下干净的单次候选。
@@ -3452,6 +3553,18 @@ public final class KernelLoop {
     ///   否则判定依据会少于生成依据，结论自然不准；
     /// - 会话状态取 `anchorPrompt()`，即下一轮 user 消息里回注给模型的
     ///   WORKING MEMORY / key_info / PLAN / facts 同一份。
+    /// 列举类技能问题且工具已返回多个候选：0.8B 判定模型在这种开放式清单
+    /// 任务上持续给低分（实测 prob=0.126~0.191 vs thr=0.45），反复 BLOCK
+    /// 逼模型无效补搜。已拿到多候选就视为完成度达成，不再拦截。
+    private func isEnumerationWithMultiCandidates(_ task: String) -> Bool {
+        guard SkillQueryIntent.isEnumeration(task) else { return false }
+        return acceptanceCalls.contains { call in
+            guard call.success, call.name == "skill_tools" else { return false }
+            // search/semantic_search/list 的输出都是 JSON 数组，含多个 "name" 字段。
+            return call.output.components(separatedBy: "\"name\"").count >= 3
+        }
+    }
+
     private func decisionEvidence() -> String {
         let records = session.windows().raw
             .flatMap { $0.toolResults }
@@ -3772,6 +3885,8 @@ public final class KernelLoop {
         acceptanceNudges = 0
         acceptanceCalls.removeAll()
         budgetWrapUpHinted = false
+        // 本请求实质正文回退的起点；autoContinue 各段共享同一请求，不重置。
+        requestTurnFloor = session.turns.count
     }
 
     private func resetDecisionGateState() {
@@ -3833,6 +3948,7 @@ public final class KernelLoop {
         budgetWrapUpHinted = false
         resetDecisionGateState()
         pendingSeed = nil
+        requestTurnFloor = session.turns.count
         resume = false
         state = .think
     }

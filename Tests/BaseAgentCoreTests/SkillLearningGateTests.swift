@@ -98,9 +98,7 @@ final class SkillLearningGateTests: XCTestCase {
         let tool = SkillSaveTool(
             config: config,
             registry: registry,
-            manager: manager,
-            retriever: SkillRetriever(manager: manager),
-            index: SkillIndex(workspace: root))
+            manager: manager)
 
         let args: [String: JSONValue] = [
             "name": .string("季度报告整理"),

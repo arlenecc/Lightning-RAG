@@ -32,6 +32,33 @@ private func rounded(_ value: Double) -> Double {
     (value * 10_000).rounded() / 10_000
 }
 
+// MARK: - 技能检索意图
+
+/// 区分「列举有哪些技能」与「挑一个技能来使用」两种意图。
+/// 前者应返回 topK 全部候选，不能被 pickSkill 裁成 1 个（实测用户问
+/// 「你有哪些辅助思考类的技能」时，语义检索已召回 5 个，却被裁成 1 个
+/// 反复返回同一个 bdi-mental-states，空跑 17 分钟结论反而更差）。
+enum SkillQueryIntent {
+    /// 列举 / 清单类问题：跳过 pickSkill 裁剪与「列举类完成度拦截」。
+    static func isEnumeration(_ text: String) -> Bool {
+        let lower = text.lowercased()
+        let patterns = [
+            "有哪些", "有哪几", "什么技能", "哪些技能", "列出", "列举",
+            "全部技能", "所有技能", "技能清单", "技能列表", "目录",
+            "都有什么", "都有哪", "show all", "list all", "list skills",
+            "what skills", "which skills", "enumerate",
+        ]
+        if patterns.contains(where: { lower.contains($0) }) { return true }
+        // 单独的 "list" 词（如 "list" / "skill list"）
+        return lower == "list" || lower.hasSuffix(" list") || lower.contains("skill list")
+    }
+
+    /// query 含中日韩字符：关键词索引（英文 token）易 hits=0，需补召回。
+    static func hasCJK(_ text: String) -> Bool {
+        text.unicodeScalars.contains { (0x4E00...0x9FFF).contains($0.value) }
+    }
+}
+
 // MARK: - skill_search
 
 /// 关键词技能检索工具：等价于 Python `SkillSearchTool`。
@@ -42,13 +69,13 @@ private func rounded(_ value: Double) -> Double {
 /// 这里只做关键词检索。
 public final class SkillSearchTool: AgentTool {
     public let name = "skill_search"
-    public let description = "关键词搜索全部技能（已保存 + 下载/内置）；按 query 打分（名称 > 关键词/tags > 描述）。"
+    public let description = "混合检索全部技能（blink int8 稠密 60% + shimmer-multilingual 稀疏 40% 加权 RRF）；返回 top3 名称/描述/路径。"
     public let parameters: JSONValue = .object([
         "type": .string("object"),
         "properties": .object([
             "query": .object([
                 "type": .string("string"),
-                "description": .string("搜索关键词"),
+                "description": .string("用用户原始措辞描述要找的技能"),
             ]),
             "top_k": .object([
                 "type": .string("integer"),
@@ -58,7 +85,8 @@ public final class SkillSearchTool: AgentTool {
         "required": .array([.string("query")]),
     ])
 
-    private let index: SkillIndex
+    private let manager: SkillManager
+    private let staticRetriever: SkillStaticRetriever?
     /// 决策模型判定器：检索结果在返回模型加载使用前，按问句/对话状态筛选。
     private let judge: SkillDecisionJudge?
     private let contextProvider: (() -> (question: String, state: String))?
@@ -66,10 +94,12 @@ public final class SkillSearchTool: AgentTool {
     public init(config: AgentConfig,
                 callbacks: AgentCallbacks? = nil,
                 registry: ToolRegistry? = nil,
-                index: SkillIndex? = nil,
+                manager: SkillManager? = nil,
+                staticRetriever: SkillStaticRetriever? = nil,
                 judge: SkillDecisionJudge? = nil,
                 contextProvider: (() -> (question: String, state: String))? = nil) {
-        self.index = index ?? SkillIndex(workspace: config.workspace)
+        self.manager = manager ?? SkillManager(workspace: config.workspace)
+        self.staticRetriever = staticRetriever
         self.judge = judge
         self.contextProvider = contextProvider
     }
@@ -78,45 +108,74 @@ public final class SkillSearchTool: AgentTool {
         // 兼容旧调用方：若仍传 op=list / skill_op=list，转发给共享实现。
         let legacy = args.trimmedString("skill_op").isEmpty
             ? args.trimmedString("op") : args.trimmedString("skill_op")
-        if legacy == "list" { return listAllSkills(index) }
+        if legacy == "list" { return listAllSkills(manager) }
 
         let query = args.trimmedString("query")
         guard !query.isEmpty else { return .fail("缺少参数: query") }
-        let topK = args.boundedInt("top_k", default: 3, range: 1...5)
-        var results = index.search(query: query, topK: topK)
-        let names = results.map(\.name).joined(separator: ",")
-        AgentLog.info("[skill] 关键词检索 query=\(String(query.prefix(80))) top=\(topK) "
-            + "hits=\(results.count) names=\(names)")
-        // 决策判定：多技能选一个、单技能判合适性；不合适禁止返回给模型加载。
-        if let judge, !results.isEmpty, let ctx = contextProvider?() {
-            let candidates = results.map { (name: $0.name, description: $0.description, tags: $0.tags) }
+        let topK = args.boundedInt("top_k", default: SkillStaticStore.defaultTopK, range: 1...5)
+        var hits = await staticRetriever?.search(query: query, topK: topK) ?? []
+        if hits.isEmpty {
+            // 静态向量库未就绪（blink/shimmer 模型尚未就绪）时兜底：直接从技能
+            // 目录扫描 + 词面匹配。候选来自 SKILL.md 内存扫描（非旧 json 索引），
+            // 仍交给判定器二次筛选，避免技能系统在模型缺失时彻底失效。
+            hits = fallbackHits(query: query, topK: topK)
+        }
+
+        let names = hits.map(\.name).joined(separator: ",")
+        AgentLog.info("[skill] 混合检索 query=\(String(query.prefix(80))) top=\(topK) "
+            + "hits=\(hits.count) names=\(names)")
+        // 列举类问题（有哪些/列出/list）返回全部候选，不能被 pickSkill 裁成 1 个；
+        // 只有「挑一个技能来使用」的场景才做单技能选择。
+        let ctx = contextProvider?()
+        let isEnumeration = ctx.map { SkillQueryIntent.isEnumeration($0.question) } ?? false
+        if let judge, !hits.isEmpty, !isEnumeration, let ctx {
+            let candidates = hits.map {
+                (name: $0.name, description: $0.description, tags: $0.tags)
+            }
             if let picked = await judge.pickSkill(question: ctx.question,
                                                   conversationState: ctx.state,
                                                   candidates: candidates) {
-                if picked < 0 || picked >= results.count {
+                if picked < 0 || picked >= hits.count {
                     AgentLog.info("[skill] 判定结果：无合适技能，拦截加载")
                     return .ok("根据当前问句和对话状态，没有合适的技能需要使用。")
                 }
-                results = [results[picked]]
-                AgentLog.info("[skill] 判定选中 name=\(results[0].name)")
+                hits = [hits[picked]]
+                AgentLog.info("[skill] 判定选中 name=\(hits[0].name)")
             }
         }
-        if results.isEmpty {
+        if hits.isEmpty {
             return .ok("找不到匹配的技能。")
         }
-        let payload: JSONValue = .array(results.map { entryJSON($0) })
+        let payload: JSONValue = .array(hits.map { hit in
+            .object([
+                "name": .string(hit.name),
+                "description": .string(hit.description),
+                "keywords": .array(hit.keywords.map { .string($0) }),
+                "tags": .array(hit.tags.map { .string($0) }),
+                "path": .string(hit.directory),
+                "entry": .string(hit.entry),
+                "score": .double(rounded(hit.score)),
+            ])
+        })
         return .ok(payload.jsonString(pretty: true))
     }
 
-    private func entryJSON(_ entry: SkillIndexEntry) -> JSONValue {
-        .object([
-            "name": .string(entry.name),
-            "description": .string(entry.description),
-            "keywords": .array(entry.keywords.map { .string($0) }),
-            "tags": .array(entry.tags.map { .string($0) }),
-            "path": .string(entry.path),
-            "entry": .string(entry.entry),
-        ])
+    /// 静态向量库未就绪时的兜底：从技能目录扫描并按词面分数排序。
+    /// 返回的候选仍会经过 judge 二次筛选，保持与混合检索一致的加载门槛。
+    private func fallbackHits(query: String, topK: Int) -> [SkillSearchHit] {
+        let scored = manager.matchScoredAll(query)
+        var ordered = scored.map(\.skill)
+        let seen = Set(ordered.map(\.id))
+        ordered.append(contentsOf: manager.list().filter { !seen.contains($0.id) })
+        AgentLog.info("[skill] 静态检索未就绪，回退词面扫描 query=\(String(query.prefix(80))) "
+            + "candidates=\(ordered.count)")
+        return Array(ordered.prefix(topK)).map { skill in
+            SkillSearchHit(
+                skillKey: skill.id, name: skill.name, description: skill.description,
+                keywords: skill.keywords, tags: skill.tags,
+                directory: skill.directory, entry: skill.entry,
+                score: 0, denseScore: 0, sparseScore: 0)
+        }
     }
 }
 
@@ -133,118 +192,39 @@ public final class SkillListTool: AgentTool {
         "required": .array([]),
     ])
 
-    private let index: SkillIndex
+    private let manager: SkillManager
 
     public init(config: AgentConfig,
                 callbacks: AgentCallbacks? = nil,
                 registry: ToolRegistry? = nil,
-                index: SkillIndex? = nil) {
-        self.index = index ?? SkillIndex(workspace: config.workspace)
+                manager: SkillManager? = nil) {
+        self.manager = manager ?? SkillManager(workspace: config.workspace)
     }
 
     public func run(_ args: [String: JSONValue]) async throws -> ToolResult {
-        listAllSkills(index)
+        listAllSkills(manager)
     }
 }
 
 /// `list` 动作的共享实现（原 `SkillSearchTool(op="list")` 分支）。
-private func listAllSkills(_ index: SkillIndex) -> ToolResult {
-    index.scan(force: true)
-    let entries = index.listAll()
-    AgentLog.info("[skill] 列出技能 total=\(entries.count)")
-    if entries.isEmpty {
+private func listAllSkills(_ manager: SkillManager) -> ToolResult {
+    let skills = manager.scan(force: true)
+    AgentLog.info("[skill] 列出技能 total=\(skills.count)")
+    if skills.isEmpty {
         return .ok("暂无已保存的技能。")
     }
-    let compact: [JSONValue] = entries.prefix(50).map { entry in
+    let compact: [JSONValue] = skills.prefix(50).map { skill in
         .object([
-            "name": .string(entry.name),
-            "path": .string(entry.path),
-            "description": .string(String(entry.description.prefix(100))),
+            "name": .string(skill.name),
+            "path": .string(skill.directory),
+            "description": .string(String(skill.description.prefix(100))),
         ])
     }
     var output = JSONValue.array(compact).jsonString(pretty: true)
-    if entries.count > 50 {
-        output += "\n… (共 \(entries.count) 个技能，仅显示前 50 个；用 skill_tools(op=\"search\") + query 精确查找)"
+    if skills.count > 50 {
+        output += "\n… (共 \(skills.count) 个技能，仅显示前 50 个；用 skill_tools(op=\"search\") + query 精确查找)"
     }
     return .ok(output)
-}
-
-// MARK: - skill_semantic_search
-
-/// 语义/混合技能检索工具：等价于 Python `SkillSemanticSearchTool`。
-public final class SkillSemanticSearchTool: AgentTool {
-    public let name = "skill_semantic_search"
-    public let description = "用自然语言语义检索 skills 目录下的 SKILL.md（向量 + BM25 混合）。query 请使用用户原始措辞，不要翻译或音译。返回技能目录、名称、tags、描述与匹配分数。"
-    public let parameters: JSONValue = .object([
-        "type": .string("object"),
-        "properties": .object([
-            "query": .object([
-                "type": .string("string"),
-                "description": .string("自然语言任务描述"),
-            ]),
-            "top_k": .object([
-                "type": .string("integer"),
-                "description": .string("返回条数，默认 3，范围 1-5"),
-            ]),
-        ]),
-        "required": .array([.string("query")]),
-    ])
-
-    private let retriever: SkillRetriever
-    private let judge: SkillDecisionJudge?
-    private let contextProvider: (() -> (question: String, state: String))?
-
-    public init(config: AgentConfig,
-                callbacks: AgentCallbacks? = nil,
-                registry: ToolRegistry? = nil,
-                retriever: SkillRetriever? = nil,
-                judge: SkillDecisionJudge? = nil,
-                contextProvider: (() -> (question: String, state: String))? = nil) {
-        self.retriever = retriever ?? SkillRetriever(
-            workspace: config.workspace,
-            embedding: LocalModelFactory.shared.makeEmbedding(config: config))
-        self.judge = judge
-        self.contextProvider = contextProvider
-    }
-
-    public func run(_ args: [String: JSONValue]) async throws -> ToolResult {
-        let query = args.trimmedString("query")
-        guard !query.isEmpty else { return .fail("缺少参数: query") }
-        let topK = args.boundedInt("top_k", default: 3, range: 1...5)
-        var skills = await retriever.retrieve(query: query, topK: topK)
-        let hitText = skills.map {
-            "\($0.name)(\(String(format: "%.3f", $0.score)))"
-        }.joined(separator: ",")
-        AgentLog.info("[skill] 语义检索 query=\(String(query.prefix(80))) top=\(topK) "
-            + "hits=\(skills.count) \(hitText)")
-        // 决策判定：同关键词检索——多技能选一、单技能判合适性。
-        if let judge, !skills.isEmpty, let ctx = contextProvider?() {
-            let candidates = skills.map { (name: $0.name, description: $0.description, tags: $0.tags) }
-            if let picked = await judge.pickSkill(question: ctx.question,
-                                                  conversationState: ctx.state,
-                                                  candidates: candidates) {
-                if picked < 0 || picked >= skills.count {
-                    AgentLog.info("[skill] 判定结果：无合适技能，拦截加载")
-                    return .ok("根据当前问句和对话状态，没有合适的技能需要使用。")
-                }
-                skills = [skills[picked]]
-                AgentLog.info("[skill] 判定选中 name=\(skills[0].name)")
-            }
-        }
-        guard !skills.isEmpty else {
-            return .ok("找不到匹配的技能。")
-        }
-        let payload: JSONValue = .array(skills.map { skill in
-            .object([
-                "dir": .string(skill.dir),
-                "name": .string(skill.name),
-                "tags": .array(skill.tags.map { .string($0) }),
-                "description": .string(String(skill.description.prefix(200))),
-                "score": .double(rounded(skill.score)),
-            ])
-        })
-        return .ok(payload.jsonString(pretty: true))
-    }
 }
 
 // MARK: - skill_load
@@ -268,20 +248,17 @@ public final class SkillLoadTool: AgentTool {
         "required": .array([.string("path")]),
     ])
 
-    private let retriever: SkillRetriever
-    private let index: SkillIndex
+    private let manager: SkillManager
     private let judge: SkillDecisionJudge?
     private let contextProvider: (() -> (question: String, state: String))?
 
     public init(config: AgentConfig,
                 callbacks: AgentCallbacks? = nil,
                 registry: ToolRegistry? = nil,
-                retriever: SkillRetriever? = nil,
-                index: SkillIndex? = nil,
+                manager: SkillManager? = nil,
                 judge: SkillDecisionJudge? = nil,
                 contextProvider: (() -> (question: String, state: String))? = nil) {
-        self.retriever = retriever ?? SkillRetriever(workspace: config.workspace)
-        self.index = index ?? SkillIndex(workspace: config.workspace)
+        self.manager = manager ?? SkillManager(workspace: config.workspace)
         self.judge = judge
         self.contextProvider = contextProvider
     }
@@ -291,7 +268,9 @@ public final class SkillLoadTool: AgentTool {
         guard !rawPath.isEmpty else { return .fail("缺少参数: path") }
         // 兜底判定：即使模型跳过 search 直接 load，也要按问句/对话状态判定是否合适。
         if let judge, let ctx = contextProvider?(),
-           let skill = index.listAll().first(where: { $0.path == rawPath }) {
+           let skill = manager.list().first(where: {
+               $0.directory == rawPath || $0.name == rawPath
+           }) {
             let candidate = (name: skill.name, description: skill.description, tags: skill.tags)
             if let ok = await judge.isAppropriate(question: ctx.question,
                                                   conversationState: ctx.state,
@@ -312,28 +291,19 @@ public final class SkillLoadTool: AgentTool {
             return .fail("entry 必须是技能目录内的相对文件名")
         }
 
-        if let directory = retriever.readSkillDir(rawPath) {
+        if let directory = manager.resolveSkillDirectory(rawPath) {
             var candidates = [entry]
             if entry == "SKILL.md" { candidates.append("prompt.md") }
             for name in candidates {
-                if let content = retriever.manager.readFile(inDirectory: directory, entry: name) {
-                    let base = URL(fileURLWithPath: retriever.skillsDirectory)
+                if let content = manager.readFile(inDirectory: directory, entry: name) {
+                    let resolvedBase = URL(fileURLWithPath: manager.skillsDirectory)
                         .resolvingSymlinksInPath().path
-                    let external = !(directory == base || directory.hasPrefix(base + "/"))
+                    let external = !(directory == resolvedBase || directory.hasPrefix(resolvedBase + "/"))
                     AgentLog.info("[skill] 加载 path=\(rawPath) entry=\(name) "
                         + "chars=\(content.count) external=\(external)")
                     return .ok(external ? "[external skill: \(directory)]\n\n\(content)" : content)
                 }
             }
-        }
-
-        if let content = index.readSkillContent(path: rawPath, entry: entry) {
-            AgentLog.info("[skill] 加载(索引) path=\(rawPath) entry=\(entry) chars=\(content.count)")
-            return .ok(content)
-        }
-        if entry != "SKILL.md", let content = index.readSkillContent(path: rawPath, entry: "SKILL.md") {
-            AgentLog.info("[skill] 加载(索引回退) path=\(rawPath) entry=SKILL.md chars=\(content.count)")
-            return .ok(content)
         }
         AgentLog.info("[skill] 加载失败 path=\(rawPath) entry=\(entry)")
         return .fail("技能不存在或入口文件缺失: \(rawPath)")
@@ -383,8 +353,7 @@ public final class SkillSaveTool: AgentTool {
     ])
 
     private let manager: SkillManager
-    private let retriever: SkillRetriever
-    private let index: SkillIndex
+    private let staticRetriever: SkillStaticRetriever?
     private weak var registry: ToolRegistry?
     private let legacySkillsDirectory: String
 
@@ -392,8 +361,7 @@ public final class SkillSaveTool: AgentTool {
                 callbacks: AgentCallbacks? = nil,
                 registry: ToolRegistry? = nil,
                 manager: SkillManager? = nil,
-                retriever: SkillRetriever? = nil,
-                index: SkillIndex? = nil) {
+                staticRetriever: SkillStaticRetriever? = nil) {
         let resolvedManager = manager ?? SkillManager(workspace: config.workspace)
         self.manager = resolvedManager
         self.registry = registry
@@ -401,10 +369,7 @@ public final class SkillSaveTool: AgentTool {
             .appendingPathComponent(".agent")
             .appendingPathComponent("skills")
             .path
-        self.retriever = retriever ?? SkillRetriever(manager: resolvedManager,
-                                                     embedding: LocalModelFactory.shared
-                                                        .makeEmbedding(config: config))
-        self.index = index ?? SkillIndex(workspace: config.workspace)
+        self.staticRetriever = staticRetriever
     }
 
     public func run(_ args: [String: JSONValue]) async throws -> ToolResult {
@@ -444,13 +409,12 @@ public final class SkillSaveTool: AgentTool {
                                          steps: steps,
                                          pitfalls: pitfalls,
                                          tags: tags)
-            retriever.markStale()
-            index.scan(force: true)
+            staticRetriever?.markStale()
             let mirrored = URL(fileURLWithPath: legacySkillsDirectory)
                 .appendingPathComponent(skill.directory)
                 .appendingPathComponent("SKILL.md")
                 .path
-            var note = "下次可用 skill_tools(op=\"semantic_search\") 或 skill_tools(op=\"search\") 召回（索引会自动增量同步）"
+            var note = "下次可用 skill_tools(op=\"search\") 混合检索召回（SQLite 索引会自动增量同步）"
             if FileManager.default.fileExists(atPath: mirrored) {
                 note += "；已镜像到 \(mirrored) 以便关键词检索命中"
             }

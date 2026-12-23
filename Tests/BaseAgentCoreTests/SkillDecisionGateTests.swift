@@ -30,7 +30,10 @@ final class SkillDecisionGateTests: XCTestCase {
         func embedQuery(_ t: String) async throws -> [Float] { [1,0,0,0] }
     }
 
-    private func makeRegistry(judge: SkillDecisionJudge?) throws -> (ToolRegistry, URL, SkillIndex) {
+    private func makeRegistry(
+        judge: SkillDecisionJudge?,
+        question: String = "测试问句"
+    ) throws -> (ToolRegistry, URL, SkillIndex) {
         let root = URL(fileURLWithPath: NSTemporaryDirectory())
             .appendingPathComponent("skill-gate-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -62,8 +65,30 @@ final class SkillDecisionGateTests: XCTestCase {
                                  embedding: Emb(), reranker: nil),
             skillManager: manager, skillIndex: index, skillRetriever: retriever,
             skillJudge: judge,
-            skillContextProvider: { ("测试问句", "Plan: test") })
+            skillContextProvider: { (question, "Plan: test") })
         return (registry, root, index)
+    }
+
+    /// 列举类问题（有哪些/列出/list）跳过 pickSkill 裁剪，返回全部候选。
+    func testEnumerationIntentSkipsPickSkill() async throws {
+        XCTAssertTrue(SkillQueryIntent.isEnumeration("你有哪些辅助思考类的技能"))
+        XCTAssertTrue(SkillQueryIntent.isEnumeration("列出所有技能"))
+        XCTAssertTrue(SkillQueryIntent.isEnumeration("list skills"))
+        XCTAssertFalse(SkillQueryIntent.isEnumeration("用写作技能帮我润色"))
+        XCTAssertTrue(SkillQueryIntent.hasCJK("有哪些技能"))
+        XCTAssertFalse(SkillQueryIntent.hasCJK("list skills"))
+
+        let judge = StubJudge(pick: 0)
+        let (registry, root, _) = try makeRegistry(judge: judge,
+                                                   question: "你有哪些辅助思考类的技能")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let result = try await registry.execute("skill_tools", [
+            "op": .string("search"), "query": .string("辅助思考"), "top_k": .int(5)
+        ])
+        XCTAssertTrue(result.success)
+        XCTAssertEqual(judge.pickCalls, 0, "列举类不得调用 pickSkill 裁剪候选")
+        XCTAssertTrue(result.output.contains("alpha"))
+        XCTAssertTrue(result.output.contains("beta"), "列举类应返回全部候选")
     }
 
     /// 多技能：判定选中第 0 个，检索结果只返回选中的技能。

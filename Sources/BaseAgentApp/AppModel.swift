@@ -2468,9 +2468,15 @@ final class AppViewModel: ObservableObject {
             return
         }
         // 最终答案非空时权威覆盖：内核已用 onContentReset 丢弃返工轮的流式正文，
-        // 这里再兜底一次，确保气泡只显示内核选定的单份最佳答案，不残留任何
-        // 中间尝试的拼接文本。answer 为空（取消/异常）时保留已流式展示的内容。
-        if !cleaned.isEmpty {
+        // 确保气泡只显示内核选定的单份最佳答案。
+        // 例外：若 answer 是「任务已完成/我已经输出了…」这类元陈述，而气泡里
+        // 还留着实质正文（例如内联流式尚未被 reset 清空），则保留实质正文，
+        // 不让确认语顶掉真正的结果（2026-12-22 CNN 定时任务事故）。
+        let existing = chatItems[index].content
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let isMeta = KernelLoop.isCompletionMetaStatement(cleaned)
+        if !cleaned.isEmpty && !(isMeta && !existing.isEmpty
+            && !KernelLoop.isCompletionMetaStatement(existing)) {
             chatItems[index].content = cleaned
         }
         streamingID = nil

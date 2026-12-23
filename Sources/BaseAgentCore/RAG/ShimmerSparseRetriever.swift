@@ -294,7 +294,7 @@ public final class ShimmerSparseRetriever: @unchecked Sendable {
         }
     }
 
-    private static func encodeInt64(_ values: [Int64]) -> Data {
+    public static func encodeInt64(_ values: [Int64]) -> Data {
         var data = Data()
         data.reserveCapacity(values.count * MemoryLayout<Int64>.stride)
         for value in values {
@@ -304,7 +304,7 @@ public final class ShimmerSparseRetriever: @unchecked Sendable {
         return data
     }
 
-    private static func decodeInt64(_ data: Data) -> [Int64] {
+    public static func decodeInt64(_ data: Data) -> [Int64] {
         let count = data.count / MemoryLayout<Int64>.stride
         var result = [Int64](repeating: 0, count: count)
         result.withUnsafeMutableBytes { output in
@@ -316,7 +316,7 @@ public final class ShimmerSparseRetriever: @unchecked Sendable {
         return result.map(\.littleEndian)
     }
 
-    private static func encodeFloat(_ values: [Float]) -> Data {
+    public static func encodeFloat(_ values: [Float]) -> Data {
         var data = Data()
         data.reserveCapacity(values.count * MemoryLayout<Float>.stride)
         for value in values {
@@ -326,7 +326,7 @@ public final class ShimmerSparseRetriever: @unchecked Sendable {
         return data
     }
 
-    private static func decodeFloat(_ data: Data) -> [Float] {
+    public static func decodeFloat(_ data: Data) -> [Float] {
         let count = data.count / MemoryLayout<Float>.stride
         var bits = [UInt32](repeating: 0, count: count)
         bits.withUnsafeMutableBytes { output in

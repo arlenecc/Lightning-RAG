@@ -12,6 +12,7 @@ public enum AgentToolFactory {
                              skillManager: SkillManager,
                              skillIndex: SkillIndex,
                              skillRetriever: SkillRetriever,
+                             skillStaticRetriever: SkillStaticRetriever? = nil,
                              checkpointCompressor: ((String) async -> String?)? = nil,
                              multiZoneSearch: RagSearchTool.SearchHandler? = nil,
                              extraOutlineEngines: [RAGEngine] = [],
@@ -88,13 +89,16 @@ public enum AgentToolFactory {
                 ("search", MemorySearchTool(config: config, callbacks: callbacks, registry: registry)),
             ]))
 
-        // 技能 → skill_tools（op: search/load/semantic_search/save/list）。
+        // 技能 → skill_tools（op: search/load/save/list）。
+        // search 统一走 blink int8 + shimmer 稀疏加权 RRF 混合检索，不再区分关键词/语义。
+        let staticSkillRetriever = skillStaticRetriever
+            ?? (try? SkillStaticRetriever(config: config, manager: skillManager))
         tools.append(CompositeTool(
             name: "skill_tools",
             description:
                 "Reusable skills. Choose via `op`:\n"
-                + "- op=\"search\": keyword search of all skills (saved + downloaded) (query, top_k).\n"
-                + "- op=\"semantic_search\": semantic/BM25 hybrid search of SKILL.md (query, top_k); "
+                + "- op=\"search\": hybrid search of all skills (blink int8 dense 60% + "
+                + "shimmer-multilingual sparse 40% weighted RRF, top3); "
                 + "use the user's original wording for query.\n"
                 + "- op=\"load\": load a skill's full instructions by directory (path, entry).\n"
                 + "- op=\"save\": save a reusable workflow as a skill "
@@ -102,20 +106,17 @@ public enum AgentToolFactory {
                 + "- op=\"list\": list all saved skills (no arguments).",
             subcommands: [
                 ("search", SkillSearchTool(config: config, callbacks: callbacks, registry: registry,
-                                           index: skillIndex, judge: skillJudge,
+                                           manager: skillManager,
+                                           staticRetriever: staticSkillRetriever, judge: skillJudge,
                                            contextProvider: skillContextProvider)),
                 ("list", SkillListTool(config: config, callbacks: callbacks, registry: registry,
-                                       index: skillIndex)),
-                ("semantic_search", SkillSemanticSearchTool(
-                    config: config, callbacks: callbacks, registry: registry,
-                    retriever: skillRetriever, judge: skillJudge,
-                    contextProvider: skillContextProvider)),
+                                       manager: skillManager)),
                 ("load", SkillLoadTool(config: config, callbacks: callbacks, registry: registry,
-                                       retriever: skillRetriever, index: skillIndex,
+                                       manager: skillManager,
                                        judge: skillJudge, contextProvider: skillContextProvider)),
                 ("save", SkillSaveTool(config: config, callbacks: callbacks, registry: registry,
-                                       manager: skillManager, retriever: skillRetriever,
-                                       index: skillIndex)),
+                                       manager: skillManager,
+                                       staticRetriever: staticSkillRetriever)),
             ]))
 
         // 知识库 → rag_tools（op: search/outline/status/ingest）。
