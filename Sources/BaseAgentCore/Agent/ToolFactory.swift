@@ -20,6 +20,7 @@ public enum AgentToolFactory {
                              zoneSummaryProvider: RagStatusTool.ZoneSummaryProvider? = nil,
                              skillJudge: SkillDecisionJudge? = nil,
                              skillContextProvider: (() -> (question: String, state: String))? = nil,
+                             memWikiStore: MemWikiStore? = nil,
                              sopTracker: SOPReadTracker = SOPReadTracker()) -> ToolRegistry {
         let registry = ToolRegistry(config: config, callbacks: callbacks)
         registry.session = session
@@ -72,21 +73,27 @@ public enum AgentToolFactory {
             ],
             defaultOp: "scan"))
 
-        // 长期记忆 → long_memory（op: graph/search）。
+        // 长期记忆 → long_memory（op: search/read/list/write/graph）。
+        // search/read/list/write 走 memwiki 的 FTS5 BM25 加权检索并回读 markdown 原文；
+        // graph 保留旧实体关系图兼容。
+        let wikiStore = memWikiStore ?? (try? MemWikiStore(workspace: config.workspace))
         tools.append(CompositeTool(
             name: "long_memory",
             description:
-                "Long-term memory (knowledge graph + semantic recall). Choose via `op`:\n"
-                + "- op=\"graph\": manipulate the entity/relation/observation graph "
-                + "(graph_op: create_entity / add_observations / create_relation / list_entities / "
-                + "get_entity / delete_entity / snapshot / clear).\n"
-                + "- op=\"search\": returns <=1000 chars of JSON. Priority: the 5 most "
-                + "recent matched observations (hits), then their entities and directly "
-                + "connected relations; one-hop neighbor expansion only if budget remains, "
-                + "otherwise expansion is dropped. Use the user's original wording for query.",
+                "Long-term memory wiki (FTS5 BM25 weighted). Choose via `op`:\n"
+                + "- op=\"search\": jieba MixSegment + bm25(title 10 / tags 5 / links 3 / body 1) "
+                + "search of memwiki, returning full markdown originals for model reference. "
+                + "Use the user's original wording for query.\n"
+                + "- op=\"read\": read one wiki markdown by path.\n"
+                + "- op=\"list\": list wiki entries.\n"
+                + "- op=\"write\": save a reusable memory as a wiki entry.\n"
+                + "- op=\"graph\": legacy entity/relation/observation graph operations.",
             subcommands: [
+                ("search", MemWikiSearchTool(store: wikiStore)),
+                ("read", MemWikiReadTool(store: wikiStore)),
+                ("list", MemWikiListTool(store: wikiStore)),
+                ("write", MemWikiWriteTool(store: wikiStore)),
                 ("graph", MemoryGraphTool(config: config, callbacks: callbacks, registry: registry)),
-                ("search", MemorySearchTool(config: config, callbacks: callbacks, registry: registry)),
             ]))
 
         // 技能 → skill_tools（op: search/load/save/list）。

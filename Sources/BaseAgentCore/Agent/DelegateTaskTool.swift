@@ -45,7 +45,7 @@ public final class DelegateTaskTool: AgentTool {
         ("file_tools", ["read", "list", "search"]),
         ("rag_tools", ["search", "outline", "status"]),
         ("skill_tools", ["search", "list"]),
-        ("long_memory", ["search"]),
+        ("long_memory", ["search", "read", "list"]),
         ("web_search", nil),
         ("recall_history", nil),
     ]

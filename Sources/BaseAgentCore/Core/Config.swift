@@ -359,6 +359,9 @@ public struct AgentConfig: Sendable {
     /// 产物目前没有下游消费者；且辅助小模型常输出不合规格式，导致整理失败后
     /// 每轮重试、白跑后台模型。需要时再打开。
     public var memoryTidyEnabled: Bool = false
+    /// 记忆 Wiki 的 Dreaming 定期整理（遗忘/归档/矛盾抽检）：默认开启，
+    /// 按 24h 节流，独立于旧的 memoryTidyEnabled（后者默认关闭且无下游消费者）。
+    public var memoryWikiDreamingEnabled: Bool = true
     /// L1 工具结果字符上限。与 RAG 输出总上限（ragSearchMaxTotalChars=20000）
     /// 取较小值生效：默认 12000 让 RAG 结果不会被内核二次静默截断。
     public var kernelMaxToolChars: Int = 12_000
@@ -962,6 +965,7 @@ public struct AgentConfig: Sendable {
         if let v = int("kernel_consolidate_every") { kernelConsolidateEvery = v }
         if let v = bool("memory_history_insight_enabled") { memoryHistoryInsightEnabled = v }
         if let v = bool("memory_tidy_enabled") { memoryTidyEnabled = v }
+        if let v = bool("memory_wiki_dreaming_enabled") { memoryWikiDreamingEnabled = v }
         if let v = bool("guided_tool_arguments") { guidedToolArguments = v }
         if let v = int("kernel_max_tool_chars") { kernelMaxToolChars = v }
         if let v = int("kernel_rag_history_chars") { kernelRagHistoryChars = v }
@@ -1576,6 +1580,7 @@ public struct AgentConfig: Sendable {
             "kernel_consolidate_every": kernelConsolidateEvery,
             "memory_history_insight_enabled": memoryHistoryInsightEnabled,
             "memory_tidy_enabled": memoryTidyEnabled,
+            "memory_wiki_dreaming_enabled": memoryWikiDreamingEnabled,
             "guided_tool_arguments": guidedToolArguments,
             "kernel_max_tool_chars": kernelMaxToolChars,
             "kernel_rag_history_chars": kernelRagHistoryChars,

@@ -40,7 +40,7 @@ public final class AgentToolDispatcher: @unchecked Sendable {
         case "skill_tools":
             return ["search", "list"].contains(op)
         case "long_memory":
-            return op == "search"
+            return ["search", "read", "list"].contains(op)
         default:
             return false
         }
@@ -646,6 +646,8 @@ public final class Agent: @unchecked Sendable {
     /// SQLite 技能静态向量库（blink int8 + shimmer 稀疏加权 RRF）。
     /// 替代 skillIndex(_index.json) 与 skillRetriever(skill_vectors.json) 作为检索路径。
     public let skillStaticRetriever: SkillStaticRetriever?
+    /// 记忆 Wiki（`<workspace>/memwiki`）SQLite FTS5 BM25 索引。
+    public let memWikiStore: MemWikiStore?
     /// 技能加载判定器（复用决策模型；nil = 判定不可用，全部放行）。
     /// 供自动注入摘要与 skill_tools 检索/加载两条路径共用。
     private let skillJudge: SkillDecisionJudge?
@@ -730,6 +732,8 @@ public final class Agent: @unchecked Sendable {
     /// 后台事实抽取的文件游标：每 4 小时一次，增量读当天 raw_session 记录。
     /// 状态全部持久化在 cursor 文件里，不占用会话内存、与折叠边界无关。
     private let factExtractionWorker: FactExtractionWorker
+    /// 记忆 Wiki Dreaming 上次运行时间（24h 节流，失败/取消不推进以便下轮重试）。
+    private var memWikiLastDreamAt: Date?
     /// 备用模型惰性构造器（App 按配置注入；nil = 不启用降级）。
     /// 惰性构造避免启动时同时加载两份本地模型。
     public var fallbackLLMProvider: (() -> LLMService?)?
@@ -779,6 +783,7 @@ public final class Agent: @unchecked Sendable {
         self.skillRetriever = SkillRetriever(manager: self.skills, embedding: embedding,
                                              reranker: reranker)
         self.skillStaticRetriever = try? SkillStaticRetriever(config: config, manager: self.skills)
+        self.memWikiStore = try? MemWikiStore(workspace: config.workspace)
         self.ragEngine = RAGEngine(config: config, embedding: embedding, reranker: reranker)
         // 多知识分区：默认分区用 ragEngine；每个额外挂载分区独立建 engine，
         // 共享同一 embedding/reranker provider（工厂按 config 缓存，避免重复加载权重）。
@@ -910,6 +915,7 @@ public final class Agent: @unchecked Sendable {
                 },
                 skillJudge: skillJudge,
                 skillContextProvider: skillContextProvider,
+                memWikiStore: self.memWikiStore,
                 sopTracker: sharedSOPTracker)
             // 可选子代理工具：默认不注册（工具 schema 变化会让 KV 前缀重建）。
             // 工具弱引用 owner，运行时取当前 auxLLM/llm，不捕获 init 时的实例。
@@ -2458,6 +2464,40 @@ public final class Agent: @unchecked Sendable {
         // 工作检查点不在这里注入：Session.anchorPrompt 每轮已带 <key_info>，
         // 再放一份会让首个请求重复占两份 token。
 
+        // 长期记忆 Wiki：用户画像常驻，其余按需检索（相关性阈值 + 结构化过滤 +
+        // 相关性/新近度/重要性/使用率融合打分，最多 5 条），命中后回读 markdown 原文。
+        if let wiki = memWikiStore {
+            try? wiki.sync()
+            var injected = 0
+            let maxItems = MemWikiStore.defaultAutoInjectLimit
+            // ① 画像常驻（profile 类型，active 状态）。
+            let profiles = wiki.allPages(status: .active, type: .profile)
+            for page in profiles where injected < maxItems {
+                guard let markdown = wiki.readOriginal(filePath: page.filePath) else { continue }
+                sections.append("# Memory profile: \(page.1)\n"
+                    + String(markdown.prefix(1_200)))
+                injected += 1
+            }
+            // ② 按需检索：回复生成前自动检索，低于阈值不注入，避免无关记忆污染上下文。
+            if !lastUserText.isEmpty, injected < maxItems {
+                let hits = (try? wiki.search(query: lastUserText,
+                                            limit: maxItems - injected,
+                                            includeArchived: false)) ?? []
+                let selected = hits.filter { hit in
+                    hit.score >= MemWikiStore.defaultAutoInjectThreshold
+                        && !hit.meta.type.isAlwaysInjected
+                        && hit.meta.status == .active
+                }
+                for hit in selected where injected < maxItems {
+                    guard let markdown = wiki.readOriginal(filePath: hit.filePath) else { continue }
+                    sections.append("# Memory[\(hit.meta.type.rawValue)]: \(hit.title)\n"
+                        + String(markdown.prefix(1_200)))
+                    injected += 1
+                }
+                wiki.recordUse(filePaths: selected.map(\.filePath))
+            }
+        }
+
         // 每次用户请求（建计划前）自动做一次技能混合检索（blink int8 稠密 +
         // shimmer 稀疏加权 RRF，top3）。通过符合度判定的候选只把名称、描述、
         // 文件路径放进上下文，由模型决定最终使用哪个；选定后用
@@ -2675,6 +2715,19 @@ public final class Agent: @unchecked Sendable {
     /// `raw_session/<date>.txt` 里新增的完整 SESSION 块，只用辅助模型、只写
     /// memory graph。既不逐轮跑、也绝不回退主模型，因此不会与前台抢 GPU。
     /// 其它后台工作（历史提炼 / 记忆整理 / L4 蒸馏）仍按原策略执行。
+    private func shouldRunMemWikiDream() -> Bool {
+        guard memWikiStore != nil, config.memoryWikiDreamingEnabled else { return false }
+        backgroundTaskLock.lock(); defer { backgroundTaskLock.unlock() }
+        return memWikiLastDreamAt == nil
+            || Date().timeIntervalSince(memWikiLastDreamAt!) >= MemWikiLifecycle.dreamingInterval
+    }
+
+    private func markMemWikiDreamDone() {
+        backgroundTaskLock.lock()
+        memWikiLastDreamAt = Date()
+        backgroundTaskLock.unlock()
+    }
+
     func fireFinished(text: String, distillRequested: Bool? = nil,
                       substantive: Bool = true) {
         let user = lastUserText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2698,7 +2751,9 @@ public final class Agent: @unchecked Sendable {
         // + 至少有一个可用模型（辅助模型，或支持 isolated 的主模型兜底）。
         let factModelReady = auxLLM != nil || llm.supportsConcurrentIsolatedRequests
         let factDue = factModelReady && factExtractionWorker.isDue()
+        let memWikiDreamDue = shouldRunMemWikiDream()
         let hasLLMWork = factDue || hasPending || shouldTidy || shouldDistill
+            || memWikiDreamDue
         guard hasLLMWork else { return }
 
         // 其余后台 LLM 工作影响整体功能：辅助优先、主模型 isolated 兜底；
@@ -2748,6 +2803,18 @@ public final class Agent: @unchecked Sendable {
                     // 会保留待办，下一轮重试，不会"标记已消费却没干活"。
                     self.markMemoryTidyDone(turn: self.session.currentTurn)
                 }
+            }
+            // 记忆 Wiki：抽取统一由 4h FactExtractionWorker 负责；这里按 24h 节流
+            // 做 Dreaming 整理（遗忘/归档/矛盾复核），避免重复抽取同一段对话。
+            guard !Task.isCancelled else { return }
+            if memWikiDreamDue, let wiki = self.memWikiStore {
+                let collect: ([ChatMessage], Double) async -> String = { messages, temperature in
+                    guard self.beginBackgroundIfIdle() else { return "" }
+                    defer { self.endBackground() }
+                    return await self.collectChat(messages, temperature: temperature)
+                }
+                _ = await MemWikiLifecycle.dream(store: wiki, collect: collect)
+                if !Task.isCancelled { self.markMemWikiDreamDone() }
             }
         }
         backgroundTask = task
@@ -2852,11 +2919,38 @@ public final class Agent: @unchecked Sendable {
             factExtractionWorker.commit(batch)
             return
         }
+        // 每 4 小时自动处理当前对话历史：memwiki 就绪时走 wiki 抽取链路，
+        // 对比已有记忆去重防矛盾、记录双时间轴与分类 TTL、允许空输出。
+        if let wiki = memWikiStore {
+            let done = await extractMemWikiFacts(conversation: text, store: wiki)
+            guard done, !Task.isCancelled else { return }
+            factExtractionWorker.commit(batch)
+            AgentLog.info("[memory] 记忆 Wiki 抽取完成 sessions=\(batch.sessionCount) "
+                + "offset=\(batch.newOffset)（4h 节流）")
+            return
+        }
         let done = await extractFacts(conversation: text)
         guard done, !Task.isCancelled else { return }
         factExtractionWorker.commit(batch)
         AgentLog.info("[memory] 事实抽取完成 sessions=\(batch.sessionCount) "
             + "offset=\(batch.newOffset)（4h 节流）")
+    }
+
+    /// 4h 事实抽取的 memwiki 实现：复用辅助模型后台通道，结果落 `<workspace>/memwiki`。
+    private func extractMemWikiFacts(conversation: String, store: MemWikiStore) async -> Bool {
+        guard beginBackgroundIfIdle() else { return false }
+        defer { endBackground() }
+        if auxLLM == nil {
+            log("[memory] 辅助模型不可用，记忆 Wiki 抽取改用主模型 isolated 兜底"
+                + "（抽取期间系统响应会变慢）")
+        }
+        let text = String(conversation.prefix(FactExtractionWorker.maxTranscriptChars))
+        _ = await MemWikiLifecycle.extract(transcript: text, store: store) {
+            [weak self] messages, temperature in
+            guard let self else { return "" }
+            return await self.collectChat(messages, temperature: temperature)
+        }
+        return !Task.isCancelled
     }
 
     /// 返回 true 表示这批对话已抽取过（模型有响应，无论是否解析出事实），
