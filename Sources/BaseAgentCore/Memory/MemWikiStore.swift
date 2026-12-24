@@ -156,6 +156,7 @@ public final class MemWikiStore: @unchecked Sendable {
         try db.execute("""
         CREATE TABLE IF NOT EXISTS memory_meta (
             file_path TEXT PRIMARY KEY,
+            title_key TEXT NOT NULL DEFAULT '',
             user TEXT NOT NULL DEFAULT '',
             scope TEXT NOT NULL DEFAULT 'global',
             type TEXT NOT NULL DEFAULT 'episode',
@@ -181,8 +182,21 @@ public final class MemWikiStore: @unchecked Sendable {
         CREATE INDEX IF NOT EXISTS idx_memory_meta_filter
         ON memory_meta(status, type, last_used_at)
         """)
-        // 兼容旧库：缺列时补上，避免重启后全量重读。
+        // 兼容旧库：缺列时先补列，再建索引（顺序不能反），并清掉 stat_sig 触发回填。
         try? db.execute("ALTER TABLE memory_sync ADD COLUMN stat_sig TEXT NOT NULL DEFAULT ''")
+        var hasTitleKeyColumn = false
+        try? db.stream("PRAGMA table_info(memory_meta)") { row in
+            if row.text(1) == "title_key" { hasTitleKeyColumn = true }
+            return true
+        }
+        if !hasTitleKeyColumn {
+            try db.execute("ALTER TABLE memory_meta ADD COLUMN title_key TEXT NOT NULL DEFAULT ''")
+            try db.execute("UPDATE memory_sync SET stat_sig = ''")
+        }
+        try db.execute("""
+        CREATE INDEX IF NOT EXISTS idx_memory_meta_title_key
+        ON memory_meta(title_key)
+        """)
     }
 
     private func loadSyncedHashes() {
@@ -204,7 +218,11 @@ public final class MemWikiStore: @unchecked Sendable {
         let enumerator = fm.enumerator(atPath: directory)
         var files: [String] = []
         while let item = enumerator?.nextObject() as? String {
-            guard item.hasSuffix(".md"), !item.hasPrefix(".") else { continue }
+            // `_index.md` 等 `_` 开头的元信息文件只供外部软件查看/编辑导航，
+            // 不是记忆词条，绝不入库污染检索（同 WikiBuilder 的排除规则）。
+            guard item.hasSuffix(".md"), !item.hasPrefix("."), !item.hasPrefix("_") else {
+                continue
+            }
             files.append((directory as NSString).appendingPathComponent(item))
         }
         var current: [String: String] = [:]
@@ -229,7 +247,7 @@ public final class MemWikiStore: @unchecked Sendable {
         let removed = lock.withLock { Set(syncedHashes.keys).subtracting(current.keys) }
 
         // 分词较重，放在锁与事务之外。
-        let rows = changed.map { item -> (String, String, String, String, String, MemWikiMeta) in
+        let rows = changed.map { item -> (String, String, String, String, String, String, MemWikiMeta) in
             let record = WikiPageParser.parse(markdown: item.markdown, filePath: item.path)
             let meta = Self.parseMeta(markdown: item.markdown, type: .episode)
             return (
@@ -237,7 +255,9 @@ public final class MemWikiStore: @unchecked Sendable {
                 TextAnalyzer.ftsIndexText(record.tags.joined(separator: " ")),
                 TextAnalyzer.ftsIndexText(record.links.joined(separator: " ")),
                 TextAnalyzer.ftsIndexText(record.body),
-                item.path, meta
+                item.path,
+                MemWikiLifecycle.normalizedTitleKey(record.title),
+                meta
             )
         }
 
@@ -256,7 +276,7 @@ public final class MemWikiStore: @unchecked Sendable {
                 INSERT INTO \(Self.tableName)(title, tags, links, body, file_path)
                 VALUES(?, ?, ?, ?, ?)
                 """, [.text(row.0), .text(row.1), .text(row.2), .text(row.3), .text(row.4)])
-                try Self.writeMeta(row.5, for: row.4, db: db)
+                try Self.writeMeta(row.6, titleKey: row.5, for: row.4, db: db)
                 let sig = changed.first { $0.path == row.4 }?.hash ?? ""
                 try db.execute("""
                 INSERT OR REPLACE INTO memory_sync(file_path, content_hash, stat_sig)
@@ -264,6 +284,13 @@ public final class MemWikiStore: @unchecked Sendable {
                 """, [.text(row.4), .text(sig), .text(sig)])
                 syncedHashes[row.4] = sig
             }
+        }
+        // `_index.md` 只在词条确有增删或索引文件缺失时重建：
+        // dynamicContextPrompt 每轮都会调 sync()，无变化时不重复读全库与写盘。
+        let indexPath = (directory as NSString).appendingPathComponent("_index.md")
+        if !removed.isEmpty || !rows.isEmpty
+            || !FileManager.default.fileExists(atPath: indexPath) {
+            rebuildIndexLocked()
         }
         return rows.count
     }
@@ -448,6 +475,7 @@ public final class MemWikiStore: @unchecked Sendable {
         }
         forgotten = expiredPaths.count
         archived = idlePaths.count
+        if forgotten > 0 || archived > 0 { rebuildIndexLocked() }
         return (forgotten, archived)
     }
 
@@ -458,6 +486,24 @@ public final class MemWikiStore: @unchecked Sendable {
             n = Int(row.int(0)); return false
         }
         return n
+    }
+
+    /// 标题归一化键对应的词条路径（跨 slug 精确判重，避免同一事实散成多个词条）。
+    /// 排除 `_index.md` 等元信息文件，且可指定忽略自身路径。
+    public func path(forTitleKey key: String, excluding filePath: String? = nil) -> String? {
+        guard !key.isEmpty else { return nil }
+        lock.lock(); defer { lock.unlock() }
+        var found: String?
+        let sql = filePath == nil
+            ? "SELECT file_path FROM memory_meta WHERE title_key = ? LIMIT 1"
+            : "SELECT file_path FROM memory_meta WHERE title_key = ? AND file_path != ? LIMIT 1"
+        let bindings: [SQLValue] = filePath == nil ? [.text(key)] : [.text(key), .text(filePath!)]
+        try? db.stream(sql, bindings) { row in found = row.text(0); return false }
+        return found
+    }
+
+    public func hasTitleKey(_ key: String, excluding filePath: String? = nil) -> Bool {
+        path(forTitleKey: key, excluding: filePath) != nil
     }
 
     public func allPages(status: MemWikiStatus? = nil,
@@ -486,6 +532,65 @@ public final class MemWikiStore: @unchecked Sendable {
         return out
     }
 
+    // MARK: 人工/外部软件导航索引
+
+    /// 确定性重建 `_index.md`（调用方须已持有 lock）。
+    /// 供外部软件或人工查看、修改记忆：链接指向真实词条文件，编辑/新增/删除
+    /// 词条后由 `sync()` 自动更新 FTS5 与本索引。索引文件本身不参与检索。
+    private func rebuildIndexLocked() {
+        let pages = allPages()
+        var counts: [MemWikiStatus: Int] = [:]
+        for page in pages { counts[page.2.status, default: 0] += 1 }
+        var lines: [String] = [
+            "---",
+            "title: 记忆 Wiki 索引",
+            "type: index",
+            "---",
+            "",
+            "# 记忆 Wiki 索引",
+            "",
+            "> 本文件由内核按词条确定性重建，供外部软件/人工查看与修改记忆；请勿直接编辑本文件。",
+            "",
+            "## 使用说明",
+            "- 查看：点击下方词条链接读取对应 markdown 原文。",
+            "- 修改：编辑对应 `.md`（保留 YAML frontmatter 的 title / tags / type / known_at / effective_at / ttl_days），保存后内核自动增量同步。",
+            "- 新增：在本目录新建 `.md`（文件名不要以 `_` 或 `.` 开头），填好 frontmatter 与正文，可用 `[[实体]]` 双链关联其它词条。",
+            "- 删除：删除对应 `.md`，FTS5 索引与本目录会自动清理。",
+            "- 状态：`active` 正常参与自动注入；`archived` 归档（可主动搜索、不自动注入）；`forgotten` 已过期遗忘（不参与检索）。",
+            "- `CONFLICT:` 标记表示该词条与相关记忆存在冲突，需人工复核。",
+            "",
+            "## 统计",
+            "共 \(pages.count) 条（active \(counts[.active] ?? 0) / archived \(counts[.archived] ?? 0) / forgotten \(counts[.forgotten] ?? 0)）",
+            "",
+        ]
+        let typeLabels: [MemWikiType: String] = [
+            .profile: "稳定画像（常驻注入）", .preference: "偏好与价值观",
+            .correction: "纠正与指令", .constraint: "约束与负面记忆",
+            .procedure: "流程与工具配方", .entity: "实体与别名",
+            .episode: "情节摘要", .taskStatus: "任务状态",
+        ]
+        for type in MemWikiType.allCases {
+            let group = pages.filter { $0.2.type == type }
+            guard !group.isEmpty else { continue }
+            lines.append("## \(typeLabels[type] ?? type.rawValue) (\(group.count))")
+            lines.append("")
+            for page in group {
+                let fileName = (page.filePath as NSString).lastPathComponent
+                let markdown = readOriginal(filePath: page.filePath) ?? ""
+                let record = WikiPageParser.parse(markdown: markdown, filePath: page.filePath)
+                let title = record.title
+                let tags = record.tags.isEmpty ? "—" : record.tags.joined(separator: ", ")
+                let meta = page.2
+                lines.append("- [\(title)](\(fileName)) — \(meta.status.rawValue) | 重要度 "
+                    + "\(String(format: "%.2f", meta.importance)) | 使用 \(meta.useCount) 次 | "
+                    + "TTL \(String(format: "%.1f", meta.ttlDays)) 天 | 标签 \(tags)")
+            }
+            lines.append("")
+        }
+        let indexPath = (directory as NSString).appendingPathComponent("_index.md")
+        try? AtomicFile.write(lines.joined(separator: "\n"), to: indexPath)
+    }
+
     // MARK: 元数据解析辅助
 
     private static func parseMeta(markdown: String, type: MemWikiType) -> MemWikiMeta {
@@ -511,21 +616,23 @@ public final class MemWikiStore: @unchecked Sendable {
             statusReason: fields["status_reason"] ?? "")
     }
 
-    private static func writeMeta(_ meta: MemWikiMeta, for path: String,
-                                  db: SQLiteDatabase) throws {
+    private static func writeMeta(_ meta: MemWikiMeta, titleKey: String,
+                                  for path: String, db: SQLiteDatabase) throws {
         // 只更新来自 frontmatter 的静态字段；运行时字段（importance/use_count/
         // last_used_at/status/status_reason）由 maintain/recordUse 维护，
         // 避免 CONFLICT 标注或用户编辑触发 sync 时把遗忘/归档/提权状态清零。
         try db.execute("""
-        INSERT INTO memory_meta(file_path, user, scope, type, known_at,
+        INSERT INTO memory_meta(file_path, title_key, user, scope, type, known_at,
             effective_at, expires_at, ttl_days, importance, use_count, last_used_at,
             status, status_reason)
-        VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(file_path) DO UPDATE SET
+            title_key = excluded.title_key,
             user = excluded.user, scope = excluded.scope, type = excluded.type,
             known_at = excluded.known_at, effective_at = excluded.effective_at,
             expires_at = excluded.expires_at, ttl_days = excluded.ttl_days
-        """, [.text(path), .text(meta.user), .text(meta.scope), .text(meta.type.rawValue),
+        """, [.text(path), .text(titleKey), .text(meta.user), .text(meta.scope),
+              .text(meta.type.rawValue),
               .double(meta.knownAt.timeIntervalSince1970),
               .double(meta.effectiveAt.timeIntervalSince1970),
               .double(meta.expiresAt.timeIntervalSince1970),
@@ -566,7 +673,9 @@ public final class MemWikiStore: @unchecked Sendable {
     }
 
     public static func slugify(_ title: String) -> String {
-        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_"))
+        // 不允许 `_` 开头： memwiki 目录下 `_` 开头的 md 是元信息（_index.md），
+        // 记忆词条绝不能覆盖它。
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-"))
         let scalar = title.unicodeScalars.map { s -> Character in
             allowed.contains(s) ? Character(s) : "-"
         }

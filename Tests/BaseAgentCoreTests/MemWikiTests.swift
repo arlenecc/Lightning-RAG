@@ -278,8 +278,8 @@ final class MemWikiTests: XCTestCase {
         XCTAssertFalse(loaded.memoryWikiDreamingEnabled)
     }
 
-    /// Dreaming 标注重复时补入相关记忆双链，且保持 frontmatter 完好。
-    func testDreamingAddsRelatedWikilinks() async throws {
+    /// Dreaming：duplicate 不写元评论污染正文；conflict 补相关双链且无自指。
+    func testDreamingDoesNotPolluteOnDuplicateAndLinksOnConflict() async throws {
         let workspace = tempWorkspace("dreamlinks")
         defer { try? FileManager.default.removeItem(atPath: workspace) }
         let store = try makeStore(workspace)
@@ -288,14 +288,55 @@ final class MemWikiTests: XCTestCase {
                                  tags: ["偏好"], type: .preference)
         _ = try store.write(title: "主题冲突", body: "用户偏好浅色主题",
                             tags: ["偏好"], type: .preference)
-        let collect: ([ChatMessage], Double) async -> String = { _, _ in
-            "{\"conflict\": false, \"duplicate\": true, \"reason\": \"语义重复\"}"
+        // duplicate=true 时不得把模型元评论写进正文。
+        let dup: ([ChatMessage], Double) async -> String = { _, _ in
+            "{\"conflict\": false, \"duplicate\": true, \"reason\": \"与提供的相关记忆第一条完全一致\"}"
         }
-        _ = await MemWikiLifecycle.dream(store: store, collect: collect)
+        _ = await MemWikiLifecycle.dream(store: store, collect: dup)
+        let afterDup = store.readOriginal(filePath: p1) ?? ""
+        XCTAssertFalse(afterDup.contains("DUPLICATE:"))
+        XCTAssertFalse(afterDup.contains("相关记忆第一条"))
+
+        // conflict=true 时补入相关记忆双链，且不含自指 [[主题偏好]]。
+        let conflict: ([ChatMessage], Double) async -> String = { _, _ in
+            "{\"conflict\": true, \"duplicate\": false, \"reason\": \"主题相反\"}"
+        }
+        _ = await MemWikiLifecycle.dream(store: store, collect: conflict)
         let marked = store.readOriginal(filePath: p1) ?? ""
-        XCTAssertTrue(marked.contains("DUPLICATE:"))
-        XCTAssertTrue(marked.contains("[["), "应补入相关记忆双链")
+        XCTAssertTrue(marked.contains("CONFLICT:"))
+        XCTAssertTrue(marked.contains("[[主题冲突]]"), "应补入相关记忆双链")
+        XCTAssertFalse(marked.contains("[[主题偏好]]"), "不得补自指双链")
         XCTAssertEqual(WikiPageParser.parse(markdown: marked, filePath: p1).title, "主题偏好")
+    }
+
+    /// 输入清洗与硬校验：系统提示/工具清单不进记忆，profile 不得误标助手能力。
+    func testSanitizeTranscriptAndSystemPromptRejection() async {
+        let raw = """
+        @@SESSION-BEGIN
+        @@SYSTEM
+        You are base-agent, 工具列表与能力概览...
+        @@TURN-PROMPT
+        [System] 知识库分区说明
+        @@USER
+        我是一名 iOS 工程师，平时偏好深色主题，之后写 Swift 代码请用中文注释。
+        @@TOOL
+        {"output": "工具原始输出"}
+        @@ASSISTANT-RESPONSE
+        好的，已记录。
+        @@SESSION-END
+        """
+        let cleaned = MemWikiLifecycle.sanitizeTranscript(raw)
+        XCTAssertTrue(cleaned.contains("我是一名 iOS 工程师"))
+        XCTAssertFalse(cleaned.contains("base-agent"))
+        XCTAssertFalse(cleaned.contains("工具原始输出"))
+        XCTAssertFalse(cleaned.contains("[System]"))
+
+        XCTAssertTrue(MemWikiLifecycle.shouldExclude("工具列表与能力概览"))
+        XCTAssertTrue(MemWikiLifecycle.shouldExclude("作为基座智能体，具备代码执行、文件操作能力"))
+        XCTAssertFalse(MemWikiLifecycle.isPlausibleProfile(title: "工具列表与能力概览",
+                                                           body: "具备代码执行、文件操作等功能"))
+        XCTAssertTrue(MemWikiLifecycle.isPlausibleProfile(title: "用户职业",
+                                                          body: "用户是 iOS 工程师，偏好深色主题"))
     }
 
     /// 校验规则：不误杀流程性 JSON 配方，拦截寒暄与敏感信息。
@@ -306,6 +347,117 @@ final class MemWikiTests: XCTestCase {
         XCTAssertFalse(MemWikiLifecycle.isTrivialChatter("用户偏好深色主题并拒绝弹窗广告"))
         XCTAssertNotNil(MemWikiLifecycle.parseJSONObject(
             "```json\n{\"conflict\": false}\n```"))
+    }
+
+    /// `_index.md` 导航索引：确定性重建、不被当成词条入库、外部编辑后同步刷新。
+    func testIndexFileGenerationAndExclusion() throws {
+        let workspace = tempWorkspace("index")
+        defer { try? FileManager.default.removeItem(atPath: workspace) }
+        let store = try makeStore(workspace)
+        defer { store.close() }
+        let indexPath = (store.directory as NSString).appendingPathComponent("_index.md")
+        _ = try store.write(title: "用户技术偏好", body: "用户是 iOS 工程师，偏好深色主题",
+                            tags: ["画像"], type: .profile)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: indexPath))
+        let index = try String(contentsOfFile: indexPath, encoding: .utf8)
+        XCTAssertTrue(index.contains("[用户技术偏好](用户技术偏好.md)"))
+        XCTAssertTrue(index.contains("共 1 条"))
+        XCTAssertTrue(index.contains("## 使用说明"))
+        XCTAssertTrue(index.contains("- 新增："))
+        XCTAssertEqual(store.pageCount(), 1, "_index.md 不得被当记忆词条入库")
+
+        // 外部软件新增词条 → sync 后索引刷新。
+        let external = (store.directory as NSString).appendingPathComponent("外部新增.md")
+        try """
+        ---
+        title: 外部新增
+        tags: [外部]
+        type: constraint
+        ---
+        禁止在正式答复中输出工具原始 JSON。
+        """.write(toFile: external, atomically: true, encoding: .utf8)
+        XCTAssertEqual(try store.sync(), 1)
+        let updated = try String(contentsOfFile: indexPath, encoding: .utf8)
+        XCTAssertTrue(updated.contains("[外部新增](外部新增.md)"))
+        XCTAssertTrue(updated.contains("共 2 条"))
+        XCTAssertEqual(store.pageCount(), 2)
+
+        // 外部删除词条 → 索引与 FTS 同步清理。
+        try FileManager.default.removeItem(atPath: external)
+        XCTAssertEqual(try store.sync(), 0)
+        let afterDelete = try String(contentsOfFile: indexPath, encoding: .utf8)
+        XCTAssertFalse(afterDelete.contains("外部新增.md"))
+        XCTAssertEqual(store.pageCount(), 1)
+    }
+
+    /// 端到端质量：含系统提示/工具清单的真实 transcript 只抽取用户独有信息，
+    /// 无用户独有信息时输出 [] 不硬凑；写入通道同样拒绝系统提示内容。
+    func testEndToEndMemoryQualityGuards() async throws {
+        let workspace = tempWorkspace("quality")
+        defer { try? FileManager.default.removeItem(atPath: workspace) }
+        let store = try makeStore(workspace)
+        defer { store.close() }
+
+        let transcript = """
+        @@SYSTEM
+        You are base-agent. 工具列表与能力概览：code_run, shell_run, file_tools, rag_tools。
+        @@TURN-PROMPT
+        [System] 知识库分区说明：社会、历史、自然科学。操作确认机制与典型使用场景。
+        @@USER
+        我是一名 iOS 工程师，偏好深色主题，之后写 Swift 代码请用中文注释，不要使用Objective-C。
+        @@TOOL
+        {"output": "工具原始输出"}
+        @@ASSISTANT-RESPONSE
+        好的，已记录。
+        """
+        // 抽取器即使拿到未剥离的 transcript，也只应产出用户独有信息。
+        let collected: ([ChatMessage]) -> String = { messages in
+            let prompt = messages.last?.content ?? ""
+            XCTAssertFalse(prompt.contains("工具列表与能力概览"), "系统提示不得进入抽取提示")
+            XCTAssertTrue(prompt.contains("我是一名 iOS 工程师"))
+            return """
+            [{"title":"工具列表与能力概览","body":"作为基座智能体具备代码执行、文件操作、知识检索等能力","type":"profile","tags":["工具"],"importance":1.0},
+             {"title":"用户技术偏好","body":"用户是 iOS 工程师，偏好深色主题，要求 Swift 代码用中文注释且不用 Objective-C。2026-12-24 知道并生效，长期有效。","type":"profile","tags":["画像","偏好"],"importance":0.9}]
+            """
+        }
+        let written = await MemWikiLifecycle.extract(transcript: transcript,
+                                                     store: store,
+                                                     collect: { messages, _ in collected(messages) })
+        XCTAssertEqual(written, 1, "系统提示类记忆应被拒收，只写入用户独有记忆")
+        let all = store.allPages()
+        XCTAssertEqual(all.count, 1)
+        let realTitle = all.first.map { page in
+            WikiPageParser.parse(markdown: store.readOriginal(filePath: page.filePath) ?? "",
+                                 filePath: page.filePath).title
+        }
+        XCTAssertEqual(realTitle, "用户技术偏好")
+        XCTAssertEqual(all.first?.2.type, .profile)
+
+        // 空输出（只执行任务、无用户独有信息）不硬凑。
+        let empty = await MemWikiLifecycle.extract(transcript: transcript,
+                                                   store: store, collect: { _, _ in "[]" })
+        XCTAssertEqual(empty, 0)
+
+        // 写入通道：拒绝系统提示内容，非法 profile 降级。
+        let write = MemWikiWriteTool(store: store)
+        let rejected = try await write.run([
+            "title": .string("工具分类详解"),
+            "body": .string("工具分为代码执行、文件操作、网络连接与搜索等类别。"),
+            "type": .string("profile"),
+        ])
+        XCTAssertFalse(rejected.success)
+        let downgraded = try await write.run([
+            "title": .string("系统操作说明"),
+            "body": .string("项目 X 的构建命令见 README，每次发版前需要跑全量测试并核对版本号。"),
+            "type": .string("profile"),
+        ])
+        XCTAssertTrue(downgraded.success, downgraded.error)
+        let pages = store.allPages()
+        let downgradedPage = pages.first { page in
+            let text = store.readOriginal(filePath: page.filePath) ?? ""
+            return WikiPageParser.parse(markdown: text, filePath: page.filePath).title == "系统操作说明"
+        }
+        XCTAssertEqual(downgradedPage?.2.type, .episode, "非用户画像内容不得常驻注入")
     }
 
     /// long_memory 工具：search 命中后返回 markdown 原文，read/list/write 可用。
@@ -335,9 +487,211 @@ final class MemWikiTests: XCTestCase {
 
         let write = MemWikiWriteTool(store: store)
         let created = try await write.run([
-            "title": .string("工具配方"), "body": .string("用 [[rag_tools]] 查大纲"),
+            "title": .string("工具配方"),
+            "body": .string("先用 [[rag_tools]] 查大纲确认文档名，再按章节检索具体切片。"),
             "type": .string("procedure"),
         ])
         XCTAssertTrue(created.success, created.error)
+    }
+
+    /// `_index.md` 绝不污染记忆：排除入库、检索不命中、词条标题不能覆盖它。
+    func testIndexFileNeverPollutesMemory() throws {
+        let workspace = tempWorkspace("nopollute")
+        defer { try? FileManager.default.removeItem(atPath: workspace) }
+        let store = try makeStore(workspace)
+        defer { store.close() }
+        let indexPath = (store.directory as NSString).appendingPathComponent("_index.md")
+        try """
+        ---
+        title: 记忆 Wiki 索引
+        ---
+        # 记忆 Wiki 索引
+        索引导航专用关键词苍穹检索词，仅供外部软件查看与修改记忆。
+        """.write(toFile: indexPath, atomically: true, encoding: .utf8)
+        XCTAssertEqual(try store.sync(), 0)
+        XCTAssertEqual(store.pageCount(), 0)
+        XCTAssertTrue(try store.search(query: "苍穹检索词").isEmpty)
+        XCTAssertFalse(store.hasTitleKey(MemWikiLifecycle.normalizedTitleKey("记忆 Wiki 索引")))
+
+        // 标题 slugify 不允许 `_` 开头，绝不能覆盖 _index.md。
+        XCTAssertNotEqual(MemWikiStore.slugify("_index"), "_index")
+        XCTAssertFalse(MemWikiStore.slugify("_index").hasPrefix("_"))
+        _ = try store.write(title: "_index", body: "用户明确的发布检查清单与要求。")
+        XCTAssertTrue((try FileManager.default.contentsOfDirectory(atPath: store.directory))
+            .contains("_index.md"))
+        // 索引由 sync 确定性重建，但绝不会被标题为 _index 的词条覆盖或写入记忆正文。
+        let rebuiltIndex = try String(contentsOfFile: indexPath, encoding: .utf8)
+        XCTAssertTrue(rebuiltIndex.contains("# 记忆 Wiki 索引"))
+        XCTAssertTrue(rebuiltIndex.contains("## 使用说明"))
+        XCTAssertFalse(rebuiltIndex.contains("用户明确的发布检查清单与要求。"))
+        XCTAssertFalse(try store.search(query: "苍穹检索词").contains {
+            $0.filePath == indexPath
+        })
+        XCTAssertEqual(store.pageCount(), 1)
+    }
+
+    /// 标题归一化、正文近重复、覆写保护与重复行清理（对齐 WikiBuilder 护栏）。
+    func testWikiQualityGuardPrimitives() {
+        XCTAssertEqual(MemWikiLifecycle.normalizedTitleKey("用户技术偏好！"),
+                       MemWikiLifecycle.normalizedTitleKey("用户技术偏好"))
+        XCTAssertTrue(MemWikiLifecycle.hasMetaCommentary("DUPLICATE: 与提供的相关记忆第一条一致"))
+        XCTAssertTrue(MemWikiLifecycle.hasMetaCommentary("与已有记忆一致，无需新增"))
+        XCTAssertFalse(MemWikiLifecycle.hasMetaCommentary("用户要求发布前运行全量测试"))
+        XCTAssertTrue(MemWikiLifecycle.isNearDuplicate(
+            oldBody: "用户是 iOS 工程师，偏好深色主题，要求 Swift 代码用中文注释。",
+            newBody: "用户是 iOS 工程师，偏好深色主题，要求 Swift 代码用中文注释"))
+        XCTAssertFalse(MemWikiLifecycle.isNearDuplicate(
+            oldBody: "用户偏好深色主题并长期使用深色终端配色",
+            newBody: "用户要求发版前运行全量测试并核对版本号"))
+        XCTAssertTrue(MemWikiLifecycle.shouldSkipOverwrite(
+            oldBody: String(repeating: "用户要求发布前核对版本号并跑全量测试。", count: 10),
+            newBody: "一句话"))
+        XCTAssertEqual(MemWikiLifecycle.cleanBody("""
+        第一行重复内容测试
+        第一行重复内容测试
+
+
+        第二行不同内容测试
+        """), "第一行重复内容测试\n\n第二行不同内容测试")
+    }
+
+    /// 抽取：标题变体、换标题复写同一事实、对已有记忆的元评论均拒收，只写真正增量。
+    func testExtractionDedupesTitleVariantsAndRejectsMetaCommentary() async throws {
+        let workspace = tempWorkspace("dedupe")
+        defer { try? FileManager.default.removeItem(atPath: workspace) }
+        let store = try makeStore(workspace)
+        defer { store.close() }
+        _ = try store.write(title: "用户技术偏好",
+                            body: "用户是 iOS 工程师，偏好深色主题，要求 Swift 代码用中文注释。",
+                            tags: ["画像"], type: .profile)
+        let transcript = """
+        USER: 我是 iOS 工程师，偏好深色主题，发版前一定要跑全量测试。
+        AGENT: 好的。
+        """
+        let json = """
+        [{"title":"用户技术偏好！","body":"用户是 iOS 工程师，偏好深色主题，要求 Swift 代码用中文注释。","type":"profile"},
+         {"title":"主题偏好总结","body":"用户是 iOS 工程师，偏好深色主题，要求 Swift 代码用中文注释。","type":"preference"},
+         {"title":"元评论","body":"DUPLICATE: 与提供的相关记忆第一条一致，用户偏好深色主题。","type":"preference"},
+         {"title":"发布检查约束","body":"用户要求发版前必须运行全量测试并核对版本号，禁止跳过测试步骤。","type":"constraint"}]
+        """
+        let written = await MemWikiLifecycle.extract(transcript: transcript,
+                                                     store: store,
+                                                     collect: { _, _ in json })
+        XCTAssertEqual(written, 1, "只应写入真正的新增约束")
+        XCTAssertEqual(store.pageCount(), 2)
+        let titles = store.allPages().map { page in
+            WikiPageParser.parse(markdown: store.readOriginal(filePath: page.filePath) ?? "",
+                                 filePath: page.filePath).title
+        }
+        XCTAssertTrue(titles.contains("发布检查约束"))
+        XCTAssertFalse(titles.contains("元评论"))
+        XCTAssertFalse(titles.contains("主题偏好总结"))
+    }
+
+    /// 写入工具：短正文覆写保护、归一化标题判重、正文近重复拒收。
+    func testWriteToolOverwriteAndDuplicateProtection() async throws {
+        let workspace = tempWorkspace("writeprotect")
+        defer { try? FileManager.default.removeItem(atPath: workspace) }
+        let store = try makeStore(workspace)
+        defer { store.close() }
+        let write = MemWikiWriteTool(store: store)
+        let longBody = String(repeating: "用户要求发版前运行全量测试并核对版本号，不得跳过。", count: 6)
+        let first = try await write.run([
+            "title": .string("用户工作流"), "body": .string(longBody),
+            "type": .string("procedure"),
+        ])
+        XCTAssertTrue(first.success, first.error)
+
+        // 大幅缩短正文 → 拒绝覆写。
+        let shorter = try await write.run([
+            "title": .string("用户工作流"), "body": .string("用户要求发版前跑测试。"),
+            "type": .string("procedure"),
+        ])
+        XCTAssertFalse(shorter.success)
+
+        // 不同路径但标题归一化后相同 → 拒绝重复新建。
+        let sameTitle = try await write.run([
+            "title": .string("用户 工作流"),
+            "body": .string(longBody + " 追加一条新的说明文字以区别于原词条的正文长度。"),
+            "type": .string("procedure"),
+        ])
+        XCTAssertFalse(sameTitle.success)
+
+        // 换标题复写同一正文 → 近重复拒收。
+        let nearDup = try await write.run([
+            "title": .string("发版流程说明"), "body": .string(longBody),
+            "type": .string("procedure"),
+        ])
+        XCTAssertFalse(nearDup.success)
+        XCTAssertEqual(store.pageCount(), 1)
+    }
+
+    /// Dreaming：清理退化页 + 确定性归并近重复词条并保留双链与 frontmatter。
+    func testDreamingPurgesDegeneratePagesAndMergesDuplicates() async throws {
+        let workspace = tempWorkspace("consolidate")
+        defer { try? FileManager.default.removeItem(atPath: workspace) }
+        let store = try makeStore(workspace)
+        defer { store.close() }
+        let body = "用户偏好深色主题，要求代码编辑器与终端界面均使用深色配色方案并长期保持一致。"
+        let keep = try store.write(title: "界面主题偏好", body: body,
+                                   tags: ["偏好"], type: .preference)
+        _ = try store.write(title: "深色主题配置", body: body,
+                            tags: ["主题"], type: .preference)
+        _ = try store.write(title: "元评论垃圾", body: "DUPLICATE: 与提供的相关记忆第一条一致",
+                            tags: ["垃圾"], type: .episode)
+        _ = try store.write(title: "第三方引用", body: "详见 [[深色主题配置]] 的说明。",
+                            tags: ["关联"], type: .entity)
+
+        _ = await MemWikiLifecycle.dream(store: store, collect: { _, _ in "{\"merges\":[]}" })
+        XCTAssertEqual(store.pageCount(), 2, "近重复合并 + 退化页清理后应只剩 2 条")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: keep))
+        let merged = store.readOriginal(filePath: keep) ?? ""
+        XCTAssertTrue(merged.contains("合并自"))
+        XCTAssertTrue(WikiPageParser.parse(markdown: merged, filePath: keep).tags.contains("主题"))
+        let third = store.allPages().first {
+            WikiPageParser.parse(markdown: store.readOriginal(filePath: $0.filePath) ?? "",
+                                 filePath: $0.filePath).title == "第三方引用"
+        }
+        let thirdText = third.map { store.readOriginal(filePath: $0.filePath) ?? "" } ?? ""
+        XCTAssertTrue(thirdText.contains("[[界面主题偏好]]"), "全库双链应改写到保留页")
+        XCTAssertFalse(thirdText.contains("[[深色主题配置]]"))
+    }
+
+    /// 旧库迁移：memory_meta 无 title_key 列时补列并回填，不破坏运行时状态。
+    func testLegacyDatabaseMigrationBackfillsTitleKey() throws {
+        let workspace = tempWorkspace("migration")
+        defer { try? FileManager.default.removeItem(atPath: workspace) }
+        let store = try makeStore(workspace)
+        let dbPath = (store.directory as NSString).appendingPathComponent("index.sqlite")
+        store.close()
+        let db = try SQLiteDatabase(path: dbPath)
+        try db.execute("DROP INDEX IF EXISTS idx_memory_meta_title_key")
+        try db.execute("ALTER TABLE memory_meta DROP COLUMN title_key")
+        try db.execute("DELETE FROM memory_meta")
+        try db.execute("DELETE FROM memory_sync")
+        try db.execute("DELETE FROM memory")
+        db.close()
+
+        let legacyPage = (store.directory as NSString).appendingPathComponent("旧库词条.md")
+        try """
+        ---
+        title: 旧库词条
+        tags: [历史]
+        type: preference
+        ---
+        用户偏好深色主题，旧库升级后应能按标题归一化键判重。
+        """.write(toFile: legacyPage, atomically: true, encoding: .utf8)
+        // 用旧 stat_sig 模拟已同步，验证迁移会清空指纹并回填 title_key。
+        let legacy = try SQLiteDatabase(path: dbPath)
+        try legacy.execute("""
+        INSERT INTO memory_sync(file_path, content_hash, stat_sig) VALUES(?, ?, ?)
+        """, [.text(legacyPage), .text("old"), .text("old")])
+        legacy.close()
+
+        let reopened = try makeStore(workspace)
+        defer { reopened.close() }
+        XCTAssertEqual(try reopened.sync(), 1)
+        XCTAssertNotNil(reopened.path(forTitleKey: MemWikiLifecycle.normalizedTitleKey("旧库词条！")))
+        XCTAssertTrue(reopened.hasTitleKey(MemWikiLifecycle.normalizedTitleKey("旧库词条")))
     }
 }

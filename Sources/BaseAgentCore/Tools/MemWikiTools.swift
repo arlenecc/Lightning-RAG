@@ -139,14 +139,55 @@ public final class MemWikiWriteTool: AgentTool {
     public func run(_ args: [String: JSONValue]) async throws -> ToolResult {
         guard let store else { return .fail("记忆 wiki 索引未就绪") }
         let title = args.trimmed("title")
-        let body = args.trimmed("body")
+        let body = MemWikiLifecycle.cleanBody(args.trimmed("body"))
         guard !title.isEmpty, !body.isEmpty else { return .fail("title 与 body 必填") }
-        let type = MemWikiType(rawValue: args.trimmed("type")) ?? .episode
+        // 与 4h 抽取共用同一套硬校验：系统提示/工具清单/原始输出/寒暄/元评论不入库，
+        // profile 必须真正描述用户，防止经写入通道污染常驻上下文。
+        guard body.count >= 20,
+              !MemWikiLifecycle.shouldExclude(title),
+              !MemWikiLifecycle.shouldExclude(body),
+              !MemWikiLifecycle.hasMetaCommentary(title),
+              !MemWikiLifecycle.hasMetaCommentary(body),
+              !MemWikiLifecycle.isTrivialChatter(body) else {
+            return .fail("该内容属于系统固有信息/工具输出/元评论或信息过短，不写入长期记忆")
+        }
+        let requested = MemWikiType(rawValue: args.trimmed("type")) ?? .episode
+        let type = requested == .profile
+            && !MemWikiLifecycle.isPlausibleProfile(title: title, body: body)
+            ? .episode : requested
         let tags = args.trimmed("tags").split(separator: ",")
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
         do {
-            let path = try store.write(title: title, body: body, tags: tags, type: type)
-            return .ok("记忆已保存：\(path)")
+            try store.sync()
+            let titleKey = MemWikiLifecycle.normalizedTitleKey(title)
+            let path = (store.directory as NSString)
+                .appendingPathComponent("\(MemWikiStore.slugify(title)).md")
+            // 覆写保护与标题判重（参考 WikiBuilder.shouldSkipOverwrite / normalizedTitleKey）。
+            if let oldMarkdown = store.readOriginal(filePath: path) {
+                let (_, oldBody) = WikiPageParser.splitFrontmatter(oldMarkdown)
+                if MemWikiLifecycle.shouldSkipOverwrite(oldBody: oldBody, newBody: body) {
+                    return .fail("新内容明显短于已有记忆，拒绝覆写以免丢失事实")
+                }
+            } else if let existing = store.path(forTitleKey: titleKey), existing != path {
+                return .fail("已存在标题相同或相近的记忆，请修改已有词条而非重复新建")
+            }
+            // 跨页正文近重复拒收（换标题复写同一事实）。
+            var candidates: Set<String> = []
+            for query in [title, String(body.prefix(120))] where !query.isEmpty {
+                let hits = (try? store.search(query: query, limit: 4,
+                                              includeArchived: true)) ?? []
+                candidates.formUnion(hits.map(\.filePath))
+            }
+            let duplicate = candidates.contains(where: { candidatePath in
+                guard candidatePath != path,
+                      let markdown = store.readOriginal(filePath: candidatePath) else { return false }
+                let record = WikiPageParser.parse(markdown: markdown, filePath: candidatePath)
+                return MemWikiLifecycle.normalizedTitleKey(record.title) == titleKey
+                    || MemWikiLifecycle.isNearDuplicate(oldBody: record.body, newBody: body)
+            })
+            if duplicate { return .fail("与已有记忆高度重复，不重复新建词条") }
+            let written = try store.write(title: title, body: body, tags: tags, type: type)
+            return .ok("记忆已保存：\(written)")
         } catch {
             return .fail("记忆保存失败：\(error.localizedDescription)")
         }
