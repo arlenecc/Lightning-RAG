@@ -11,16 +11,16 @@ import Foundation
 /// 抽取时必须对比已有相关记忆，避免重复和矛盾；明确允许抽取器什么都不输出。
 public enum MemWikiLifecycle {
 
-    /// 确定性排除：密钥、凭证、敏感个人信息、工具原始输出/推理链的常见形态。
-    /// 即使抽取模型误判，这些也绝不落盘。
+    /// 确定性排除：密钥、凭证、敏感个人信息、工具原始输出/抓取结果/中间推理链、
+    /// 未经确认的推断与无教训的失败尝试。即使抽取模型误判，这些也绝不落盘。
     static func shouldExclude(_ text: String) -> Bool {
         let lower = lowercased(text)
         let forbidden = [
             "api_key", "apikey", "secret_key", "access_token", "bearer ",
-            "password", "passwd", "private_key", "-----begin",
+            "password", "passwd", "private_key", "-----begin", "client_secret",
+            "access_key", "私钥", "访问令牌",
             "sk-", "ghp_", "github_pat_", "aws_secret", "身份证号", "银行卡号",
             "手机号:", "验证码", "密码:", "token=", "authorization:",
-            "<tool_data", "<thinking>", "tool_result", "raw_output",
         ]
         if forbidden.contains(where: { lower.contains($0) }) { return true }
         // 系统提示 / 工具清单 / 助手自身能力说明属于每次都随 prompt 提供的固有信息，
@@ -32,41 +32,143 @@ public enum MemWikiLifecycle {
             "具备代码执行、文件操作", "操作机制", "使用场景",
         ]
         if systemPromptMarkers.contains(where: { lower.contains($0) }) { return true }
-        // 超长的 JSON / 堆栈 / 数据边界块才视为工具原始输出；
-        // 流程性记忆里可能包含简短 JSON 配方，不能仅凭 400 字 + 花括号误杀。
+        return isScrapedResult(text) || isUnconfirmedInference(text)
+            || isFailureWithoutLesson(text) || isEphemeralData(text)
+    }
+
+    /// 工具原始输出 / 定时抓取结果 / 一次性网页清单与 URL 列表的确定性判定。
+    /// 流程性记忆里可能含 1 个文档链接或简短 JSON 配方，阈值保守避免误杀。
+    public static func isScrapedResult(_ text: String) -> Bool {
+        let lower = lowercased(text)
+        let urlCount = lower.components(separatedBy: "https://").count - 1
+            + lower.components(separatedBy: "http://").count - 1
+        if urlCount >= 2 { return true }
+        let newsContent = [
+            "今日热点", "头条新闻", "热点新闻", "新闻汇总", "每日新闻", "新闻列表",
+            "今日抓取", "前 5 条", "前5条", "headlines", "top stories", "breaking news",
+        ]
+        if newsContent.contains(where: { lower.contains($0) }) { return true }
+        if urlCount >= 1, ["链接", "标题", "抓取", "扫描", "搜索结果", "列表"]
+            .contains(where: { lower.contains($0) }) { return true }
+        // 内核中间产物与推理链形态。
+        let intermediate = [
+            "<tool_data", "<thinking>", "</think>", "tool_result", "raw_output",
+            "@@tool", "@@turn-prompt", "### [working memory]", "<key_info>",
+            "<review>", "plan created:", "[当前任务]", "goal:", "now: 1.",
+            "remaining:", "决策模型认为", "update_plan(",
+        ]
+        if intermediate.contains(where: { lower.contains($0) }) { return true }
+        // 超长的 JSON / 堆栈 / 数据边界块才视为工具原始输出。
         if text.count > 8_000, text.contains("{"), text.contains("\"") { return true }
         return false
     }
 
-    /// 防御性清洗：即使调用方传入未剥离的 raw_session 或 allDigestLines，
-    /// 也只保留 `@@USER` / `@@AGENT` 与纯对话正文，剥离 `@@SYSTEM`、
-    /// `@@TURN-PROMPT`、`@@TOOL`、`[System]` 等注入块与工具轨迹。
+    /// 未经确认的推断：尤其拦截小模型为抓取结果自行臆断「数据稳定 / 有效期 365 天」。
+    /// 这类对信息稳定度的自造声明无条件拒绝；其余推测词在用户明确要求语境下放行。
+    public static func isUnconfirmedInference(_ text: String) -> Bool {
+        let lower = lowercased(text)
+        let hallucinatedStability = ["数据稳定", "有效期 365 天", "有效期365天",
+                                     "未经确认的推断", "推测", "猜测"]
+        if hallucinatedStability.contains(where: { lower.contains($0) }) { return true }
+        if ["用户要求", "用户明确", "用户偏好", "用户规定"].contains(where: { lower.contains($0) }) {
+            return false
+        }
+        return ["估计是", "应该是用户"].contains { lower.contains($0) }
+    }
+
+    /// 一次性的临时数值（当日天气、股价、航班/统计数字等）不构成长期记忆；
+    /// 若含用户偏好/要求/规则等稳定信号则不误杀。
+    public static func isEphemeralData(_ text: String) -> Bool {
+        let lower = lowercased(text)
+        let stableSignals = ["用户", "偏好", "要求", "禁止", "不要", "规则", "配方",
+                             "教训", "以后", "每次", "始终", "必须", "习惯", "规定"]
+        if stableSignals.contains(where: { lower.contains($0) }) { return false }
+        let numeric = text.range(of: #"\d+(?:\.\d+)?\s*(?:度|元|美元|块|航班|人|次|%|点|万股|亿元)"#,
+                                 options: .regularExpression) != nil
+        let timeMarkers = ["今日", "今天", "昨日", "昨天", "当前", "实时", "截至",
+                           "2026-", "收盘", "涨幅", "气温", "天气预报"]
+        let hasNumeric = numeric || text.range(of: #"\d{4}-\d{2}-\d{2}"#,
+                                               options: .regularExpression) != nil
+        return hasNumeric && timeMarkers.contains { lower.contains($0) }
+    }
+
+    /// 分类 TTL 上限护栏：防止小模型把一次性情节/任务状态发成长期记忆。
+    public static func clampedTTLDays(type: MemWikiType, raw: Double?) -> Double {
+        let maxDays: Double
+        switch type {
+        case .taskStatus: maxDays = 2
+        case .episode: maxDays = 60
+        case .procedure: maxDays = 730
+        case .constraint, .correction: maxDays = 1_825
+        case .entity: maxDays = 3_650
+        case .preference, .profile: maxDays = 3_650
+        }
+        let candidate = raw ?? type.defaultTTLDays
+        return min(maxDays, max(0.1, candidate))
+    }
+
+    /// 没有教训的失败尝试（如「抓取持续失败/结果被截断」）不构成记忆；
+    /// 含原因/改为/以后/不要等复盘信号的约束或流程仍在保留之列。
+    public static func isFailureWithoutLesson(_ text: String) -> Bool {
+        let lower = lowercased(text)
+        let failure = ["失败", "failing", "failed", "报错", "重试", "truncated"]
+        guard failure.contains(where: { lower.contains($0) }) else { return false }
+        let lesson = ["教训", "原因", "因为", "改为", "改用", "以后", "不要", "禁止",
+                      "应该", "方案", "解决", "lesson", "root cause", "instead", "avoid"]
+        return !lesson.contains { lower.contains($0) }
+    }
+
+    /// 防御性清洗：只保留 `@@USER` / `@@AGENT` 与纯对话正文，剥离 `@@SYSTEM`、
+    /// `@@TURN-PROMPT`、`@@TOOL`、`[System]` 等注入块与工具轨迹；
+    /// `@@AGENT` 最终答复若为抓取结果/一次性清单，整段不喂给抽取模型。
     public static func sanitizeTranscript(_ raw: String) -> String {
         var kept: [String] = []
-        var skipping = false
+        // "" 表示无 @@ 标记的纯对话正文；nil 表示处于需剥离的注入段。
+        var currentMarker: String? = ""
+        var skipUntilBlank = false
+        var buffer: [String] = []
+        func flush() {
+            guard let marker = currentMarker else { buffer.removeAll(); return }
+            let body = buffer.joined(separator: "\n")
+            if marker.isEmpty {
+                if !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    kept.append(body)
+                }
+            } else if marker.hasPrefix("@@USER") {
+                kept.append(marker)
+                kept.append(body)
+            } else if marker.hasPrefix("@@AGENT"), !isScrapedResult(body) {
+                kept.append(marker)
+                kept.append(body)
+            }
+            buffer.removeAll()
+        }
         for rawLine in raw.split(separator: "\n", omittingEmptySubsequences: false) {
             let line = String(rawLine)
             if line.hasPrefix("@@") {
-                if line.hasPrefix("@@USER") || line.hasPrefix("@@AGENT") {
-                    skipping = false
-                    kept.append(line)
-                } else {
-                    skipping = true
-                }
+                flush()
+                currentMarker = (line.hasPrefix("@@USER") || line.hasPrefix("@@AGENT")) ? line : nil
+                skipUntilBlank = false
                 continue
             }
             if line.hasPrefix("[System]") {
-                skipping = true
-                continue
-            }
-            if skipping {
-                if line.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    skipping = false
+                flush()
+                if currentMarker == "" {
+                    skipUntilBlank = true
+                } else {
+                    currentMarker = nil
                 }
                 continue
             }
-            kept.append(line)
+            if skipUntilBlank {
+                if line.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    skipUntilBlank = false
+                }
+                continue
+            }
+            if currentMarker != nil { buffer.append(line) }
         }
+        flush()
         return kept.joined(separator: "\n")
     }
 
@@ -174,13 +276,18 @@ public enum MemWikiLifecycle {
         return lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    /// 纯寒暄 / 确认语不构成值得长期保留的记忆。
+    /// 纯寒暄 / 确认语（含多句拼接）不构成值得长期保留的记忆。
     static func isTrivialChatter(_ text: String) -> Bool {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
             .trimmingCharacters(in: CharacterSet(charactersIn: "。！!.，, "))
         let chatter = ["好的", "收到", "明白", "谢谢", "不客气", "已记录", "已完成",
-                       "ok", "yes", "thanks", "done", "got it"]
-        return chatter.contains { t.lowercased() == $0 }
+                       "没问题", "了解", "ok", "yes", "thanks", "done", "got it"]
+        if chatter.contains(where: { t.lowercased() == $0 }) { return true }
+        let segments = t.split(whereSeparator: { "。！!，,、；; \n".contains($0) })
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { !$0.isEmpty }
+        return !segments.isEmpty && segments.count <= 4
+            && segments.allSatisfy { chatter.contains($0) }
     }
 
     /// 抽取提示词：明确边界、允许空输出、要求双时间轴与分类 TTL、对比已有记忆。
@@ -196,15 +303,17 @@ public enum MemWikiLifecycle {
 
         当前时间：\(date)
 
-        明确不进记忆：工具原始输出、中间推理链、寒暄、一次性临时数值、没有教训的失败尝试、
-        密钥/凭证/敏感个人信息、未经确认的推断。
+        明确不进记忆：工具原始输出、网页/新闻/定时抓取结果、URL 与标题清单、中间推理链、
+        寒暄、一次性临时数值（日期/股价/天气/航班/统计）、没有教训的失败尝试、
+        密钥/凭证/敏感个人信息、未经确认的推断（尤其不要臆断「数据稳定/有效期 365 天」）。
         特别注意：助手自身的能力、工具清单、工具分类、系统提示、知识库分区说明、操作协议
-        （如 <summary>、任务推进规则）、本次任务的执行过程与工具返回结果，都属于系统固有信息
-        或一次性过程，每次已随系统提示提供或仅为完成任务服务，绝不算记忆、绝不入库。
+        （如 <summary>、任务推进规则）、本次任务的执行过程与工具返回结果，以及每天自动抓取的
+        新闻/网页内容，都属于系统固有信息或一次性工具产出，绝不算记忆、绝不入库。
         只抽「用户独有、系统提示里读不到、不问就得不到、且会改变未来决策或行为」的信息。
         值得存的记忆：用户纠正/明确指令、约束/负面记忆（不能做什么、被拒绝过的方案）、
         可复用成功套路与工具配方、稳定画像/偏好、实体与别名、情节摘要（任务/做法/结果/教训）、
-        任务状态(TODO/进度/未闭环)。注明信息稳定还是易变、何时知道、何时生效/过期、TTL。
+        任务状态(TODO/进度/未闭环)。注明信息稳定还是易变（画像/偏好/纠正/约束/流程/实体为稳定，
+        情节摘要/任务状态为易变）、何时知道、何时生效/过期、TTL。
         若对话中只有任务执行、工具调用与结果，没有上述用户独有信息，必须输出 []，禁止硬凑。
 
         正文只写客观事实句，禁止写「与已有记忆一致」「DUPLICATE」「无冲突」等对已有记忆的
@@ -222,11 +331,37 @@ public enum MemWikiLifecycle {
         - body: markdown 正文，用 [[实体]] 双链关联其它词条，注明双时间轴（何时知道/何时生效/过期）
         - type: profile|preference|correction|constraint|procedure|entity|episode|taskStatus
         - tags: 字符串数组（别名/标签）
-        - ttl_days: 数字（taskStatus 0.5、episode 21、procedure 365、constraint/correction 730、
-          preference/profile 3650；可按稳定性调整）
+        - ttl_days: 数字（taskStatus 0.5 上限 2、episode 21 上限 60、procedure 365 上限 730、
+          constraint/correction 730 上限 1825、entity 1825、preference/profile 3650；不得给一次性
+          情节或任务状态发放长期 TTL）
         - importance: 0~1
         仅输出 JSON 数组，不要解释。
         """
+    }
+
+    /// 从骨架化对话里提取用户原话，作为抽取前检索已有记忆的参考查询。
+    /// 注意 `@@USER` 独占一行、正文在后续行，不能直接筛「以 @@USER 开头的行」。
+    public static func userReferenceQuery(from transcript: String) -> String {
+        var parts: [String] = []
+        var capturing = false
+        for rawLine in transcript.split(separator: "\n", omittingEmptySubsequences: false) {
+            let line = String(rawLine)
+            if line.hasPrefix("@@USER") {
+                capturing = true
+                continue
+            }
+            if line.hasPrefix("@@") || line.hasPrefix("[System]") {
+                capturing = false
+                continue
+            }
+            if capturing {
+                parts.append(line)
+            } else if line.hasPrefix("USER:") || line.hasPrefix("用户:") {
+                parts.append(String(line.dropFirst(line.hasPrefix("USER:") ? 5 : 3)))
+            }
+        }
+        return String(parts.joined(separator: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines).prefix(200))
     }
 
     /// 从对话历史抽取并写入记忆 wiki。返回实际写入条数。
@@ -239,12 +374,10 @@ public enum MemWikiLifecycle {
         let trimmed = sanitizeTranscript(transcript)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.count >= 40 else { return 0 }
-        // 对比已有相关记忆：优先取对话中的用户问句做检索（避免整段历史前 200 字
+        // 对比已有相关记忆：优先取用户原话做检索（避免整段历史前 200 字
         // 混入寒暄/工具日志，产生过宽 OR 查询），作为去重/防矛盾参考。
-        let userLines = trimmed.split(separator: "\n")
-            .filter { $0.hasPrefix("USER:") || $0.hasPrefix("用户:") || $0.hasPrefix("@@USER") }
-            .map(String.init).joined(separator: " ")
-        let referenceQuery = String((userLines.isEmpty ? trimmed : userLines).prefix(200))
+        let userQuery = userReferenceQuery(from: trimmed)
+        let referenceQuery = userQuery.isEmpty ? String(trimmed.prefix(200)) : userQuery
         let existing = (try? store.search(query: referenceQuery,
                                           limit: 8, includeArchived: true)) ?? []
         let existingText = existing.map { hit -> String in
@@ -294,16 +427,18 @@ public enum MemWikiLifecycle {
             if duplicate { continue }
             let meta = MemWikiMeta(type: type,
                                    knownAt: now, effectiveAt: now,
-                                   ttlDays: item.ttlDays ?? item.type.defaultTTLDays,
-                                   importance: item.importance ?? 0.5)
+                                   ttlDays: clampedTTLDays(type: type, raw: item.ttlDays),
+                                   importance: min(0.9, max(0.1, item.importance ?? 0.5)))
             do {
+                // 单批多条记忆只做一次全库 sync()，避免每条都重建 FTS 与 _index.md。
                 try store.write(title: title, body: body,
-                                tags: item.tags, type: type, meta: meta)
+                                tags: item.tags, type: type, meta: meta, syncAfter: false)
                 written += 1
             } catch {
                 continue
             }
         }
+        if written > 0 { try? store.sync() }
         return written
     }
 

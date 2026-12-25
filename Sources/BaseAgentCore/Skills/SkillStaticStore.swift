@@ -337,25 +337,188 @@ public final class SkillStaticStore: @unchecked Sendable {
     }
 }
 
+// MARK: - 技能静态检索模型按需自下载
+
+/// 技能混合检索依赖的 blink（稠密）与 shimmer（稀疏）模型清单。
+/// 与 `RequiredModelCatalog.models(for:)` 的目录/仓库/白名单完全同源，
+/// 即使这两个模型未出现在启动清单里（例如用户关闭了 `rag_shimmer_enabled`），
+/// skill tool 真正用到静态检索时仍能按同一落点补齐。
+public enum SkillStaticModelCatalog {
+    public static func requiredModels(config: AgentConfig) -> [RequiredModel] {
+        let blinkRepo = "\(HFModelDownloader.repoOwner)/blink-multilingual-64M-onnx-int8"
+        let shimmerRepo = "\(HFModelDownloader.repoOwner)/shimmer-multilingual-onnx-int8"
+        let catalog = RequiredModelCatalog.models(for: config)
+        let blink = catalog.first { $0.repo == blinkRepo } ?? RequiredModel(
+            kind: "语义切片", repo: blinkRepo,
+            directory: BlinkStaticEmbedding.modelDirectory()
+                ?? BlinkStaticEmbedding.downloadDirectory(),
+            allowedWeightNames: ["model.onnx"])
+        let shimmer = catalog.first { $0.repo == shimmerRepo } ?? RequiredModel(
+            kind: "稀疏检索", repo: shimmerRepo,
+            directory: ShimmerSparseEmbedding.resolveDirectory(config: config)
+                ?? ShimmerSparseEmbedding.downloadDirectory(config: config),
+            allowedWeightNames: ["model.onnx"])
+        return [blink, shimmer]
+    }
+
+    /// 按「权重 + tokenizer.json」判定缺失（与 RequiredModelCatalog.isComplete 同源）。
+    public static func missingModels(config: AgentConfig) -> [RequiredModel] {
+        requiredModels(config: config).filter { !RequiredModelCatalog.isComplete($0) }
+    }
+}
+
+/// blink / shimmer 按需自下载器：与 `MeteorDecisionScorer.ensureDownloaded`
+/// 同源，复用 `HFModelDownloader` 断点续传 + `RequiredModelCatalog.scopedFiles`。
+///
+/// 背景：此前 skill tool 用到静态混合检索时，Shimmer 缺失只会抛
+/// `ShimmerError.modelNotFound` 并被吞掉回退词面扫描，既不提示也不下载；
+/// 启用 `rag_shimmer_enabled` 后可能长期没有稀疏模型。现在只要
+/// `auto_download_missing_models` 开启，首次检索即自动补齐并复用已下好的模型。
+public final class SkillStaticModelDownloader: @unchecked Sendable {
+    public typealias DownloadHandler = @Sendable (
+        _ models: [RequiredModel], _ status: @Sendable (String) -> Void
+    ) async throws -> Void
+
+    /// 下载失败后的冷却时间：网络不可用时避免每轮对话都卡 10~20s 重试。
+    private static let failureCooldown: TimeInterval = 60
+
+    private let config: AgentConfig
+    private let lock = NSLock()
+    private var statusHandler: (@Sendable (String) -> Void)?
+    private let runner: DownloadHandler
+    private var task: Task<Void, Error>?
+    private var lastFailureAt: Date?
+
+    public init(config: AgentConfig,
+                statusHandler: (@Sendable (String) -> Void)? = nil,
+                runner: DownloadHandler? = nil) {
+        self.config = config
+        self.statusHandler = statusHandler
+        self.runner = runner ?? Self.defaultRunner
+    }
+
+    public var downloadStatusHandler: (@Sendable (String) -> Void)? {
+        get { lock.lock(); defer { lock.unlock() }; return statusHandler }
+        set { lock.lock(); statusHandler = newValue; lock.unlock() }
+    }
+
+    /// 单飞下载：并发的多次 skill 检索只触发一次下载；失败后 60s 冷却，
+    /// 避免网络不可用时每轮对话都重复 3×3 次重试拖慢响应。
+    public func ensureReady() async throws {
+        lock.lock()
+        let cooldownActive: Bool = {
+            if let lastFailureAt,
+               Date().timeIntervalSince(lastFailureAt) < Self.failureCooldown {
+                return true
+            }
+            return false
+        }()
+        lock.unlock()
+        if cooldownActive { return }
+
+        let missing = SkillStaticModelCatalog.missingModels(config: config)
+        guard !missing.isEmpty else {
+            lock.lock(); lastFailureAt = nil; lock.unlock()
+            return
+        }
+        guard config.autoDownloadMissingModels else {
+            AgentLog.warning("[skill] 静态检索模型缺失且已关闭自动下载："
+                + missing.map(\.repo).joined(separator: ", ")
+                + "（回退词面扫描）")
+            return
+        }
+        let report = downloadStatusHandler
+        do {
+            try await withTaskLock(missing: missing, report: report)
+            lock.lock(); lastFailureAt = nil; lock.unlock()
+        } catch {
+            lock.lock(); lastFailureAt = Date(); lock.unlock()
+            throw error
+        }
+    }
+
+    private func withTaskLock(missing: [RequiredModel],
+                              report: (@Sendable (String) -> Void)?) async throws {
+        lock.lock()
+        if let task {
+            lock.unlock()
+            try await task.value
+            return
+        }
+        let task = Task { [runner] in
+            try await runner(missing) { text in report?(text) }
+        }
+        self.task = task
+        lock.unlock()
+        defer {
+            lock.lock()
+            if let current = self.task, current == task { self.task = nil }
+            lock.unlock()
+        }
+        try await task.value
+    }
+
+    /// 真实下载：与 AppModel.runModelDownload 同语义，只拉运行时要读的文件。
+    public static let defaultRunner: DownloadHandler = { models, status in
+        let downloader = HFModelDownloader()
+        for model in models {
+            try Task.checkCancellation()
+            let listed = try await downloader.listNeededFiles(repo: model.repo)
+            let files = RequiredModelCatalog.scopedFiles(for: model, in: listed)
+            guard !files.isEmpty else {
+                throw AgentError.storage("技能模型仓库清单为空：\(model.repo)")
+            }
+            let total = files.reduce(Int64(0)) { $0 + $1.size }
+            status("正在自动下载技能检索模型 \(model.repo)…")
+            AgentLog.info("[skill] 自动下载缺失模型 repo=\(model.repo) "
+                + "dir=\(model.directory.path) files=\(files.count)")
+            for file in files {
+                try Task.checkCancellation()
+                status("下载 \(model.repo)/\(file.path)（\(file.size / 1_048_576)MB / 共 \(total / 1_048_576)MB）")
+                try await downloader.download(
+                    repo: model.repo, file: file, into: model.directory
+                ) { _, _ in }
+            }
+            guard RequiredModelCatalog.isComplete(model) else {
+                throw AgentError.storage(
+                    "\(model.repo) 下载完成后仍缺少权重或 tokenizer.json")
+            }
+            status("技能检索模型已就绪：\(model.repo)")
+            AgentLog.info("[skill] 缺失模型已就绪 repo=\(model.repo)")
+        }
+    }
+}
+
 /// 技能静态向量检索器：封装 blink/shimmer 模型加载、扫描增量入库与混合检索。
 /// 替换旧 `SkillIndex`（_index.json）与 `SkillRetriever`（skill_vectors.json）。
 public final class SkillStaticRetriever: @unchecked Sendable {
     private let config: AgentConfig
     private let manager: SkillManager
     private let store: SkillStaticStore
+    private let downloader: SkillStaticModelDownloader
     private let lock = NSLock()
     private var blink: BlinkStaticEmbedding?
     private var shimmer: ShimmerSparseEmbedding?
     private var stale = true
     private var syncing = false
 
-    public init(config: AgentConfig, manager: SkillManager) throws {
+    public init(config: AgentConfig, manager: SkillManager,
+                downloadStatusHandler: (@Sendable (String) -> Void)? = nil,
+                downloadRunner: SkillStaticModelDownloader.DownloadHandler? = nil) throws {
         self.config = config
         self.manager = manager
         let dbPath = URL(fileURLWithPath: manager.skillsDirectory)
             .deletingLastPathComponent()
             .appendingPathComponent("skills.sqlite").path
         self.store = try SkillStaticStore(dbPath: dbPath)
+        self.downloader = SkillStaticModelDownloader(
+            config: config, statusHandler: downloadStatusHandler, runner: downloadRunner)
+    }
+
+    /// App 侧可热接状态回调（如刷新状态栏与 missingDefaultModels）。
+    public var downloadStatusHandler: (@Sendable (String) -> Void)? {
+        get { downloader.downloadStatusHandler }
+        set { downloader.downloadStatusHandler = newValue }
     }
 
     public func markStale() {
@@ -366,7 +529,16 @@ public final class SkillStaticRetriever: @unchecked Sendable {
         store.close()
     }
 
-    private func models() throws -> (BlinkStaticEmbedding, ShimmerSparseEmbedding) {
+    private func models() async throws -> (BlinkStaticEmbedding, ShimmerSparseEmbedding) {
+        // 已加载时直接复用，跳过每轮全量模型的目录 stat / catalog 解析。
+        lock.lock()
+        if let blink, let shimmer {
+            lock.unlock()
+            return (blink, shimmer)
+        }
+        lock.unlock()
+        // 首次使用时补齐 blink/shimmer；已就绪时仅做一次目录 stat，不触发网络。
+        try await downloader.ensureReady()
         lock.lock(); defer { lock.unlock() }
         if let blink, let shimmer { return (blink, shimmer) }
         guard let blinkDir = BlinkStaticEmbedding.modelDirectory() else {
@@ -384,7 +556,7 @@ public final class SkillStaticRetriever: @unchecked Sendable {
 
     /// 每次检索前确保扫描结果与 SQLite 索引一致（指纹增量）。
     private func ensureSynced() async throws -> (BlinkStaticEmbedding, ShimmerSparseEmbedding) {
-        let (b, s) = try models()
+        let (b, s) = try await models()
         let needsSync: Bool = {
             lock.lock(); defer { lock.unlock() }
             return stale
@@ -413,7 +585,8 @@ public final class SkillStaticRetriever: @unchecked Sendable {
             let (b, s) = try await ensureSynced()
             return try await store.search(query: query, topK: topK, blink: b, shimmer: s)
         } catch {
-            AgentLog.warning("[skill] 静态混合检索失败，回退空结果：\(error.localizedDescription)")
+            AgentLog.warning("[skill] 静态混合检索失败（blink/shimmer 未就绪或下载失败），"
+                + "回退空结果：\(error.localizedDescription)")
             return []
         }
     }

@@ -850,9 +850,17 @@ final class AppViewModel: ObservableObject {
     private func blockForMissingModels(_ operation: String) -> Bool {
         guard !missingDefaultModels.isEmpty else { return false }
         let models = missingDefaultModels.map(\.repo).joined(separator: "、")
+        // 开启自动下载时，用户真正发起操作即触发补全，不再只给一个静态提示。
+        if config.autoDownloadMissingModels, !isDownloadingModels {
+            startModelDownload()
+            showInfoAlert(
+                title: L("默认模型未就绪，已开始自动下载"),
+                message: L("\(operation)需要以下模型就绪：\(models)。\n")
+                    + L("正在从 hf-mirror.com 自动补全（支持断点续传），完成后即可继续操作。"))
+            return true
+        }
         let hint = config.autoDownloadMissingModels
-            ? L("可点击状态栏「下载」从 hf-mirror.com 自动补全（支持断点续传），")
-                + L("或在配置窗口指定已就绪的模型。")
+            ? L("正在自动下载补全，请稍候；也可在配置窗口指定已就绪的模型。")
             : L("你已选择自行下载指定模型：请自行获取后，在配置窗口为各阶段指定")
                 + L("已就绪的模型并应用，配置就绪后自动解除限制。")
         showInfoAlert(
@@ -949,6 +957,15 @@ final class AppViewModel: ObservableObject {
             DispatchQueue.main.async {
                 self?.statusText = text
                 self?.appendLog("[decision] \(text)")
+            }
+        }
+        // 技能静态检索模型（blink/shimmer）按需自下载：skill tool 用到时
+        // 补齐缺失权重并同步刷新状态栏与 missingDefaultModels。
+        newAgent.skillStaticRetriever?.downloadStatusHandler = { [weak self] text in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.statusText = text
+                self.checkDefaultModels()
             }
         }
         // 知识图谱抽取/关键词提取复用辅助模型实例。

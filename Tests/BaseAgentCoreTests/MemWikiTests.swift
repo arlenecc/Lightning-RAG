@@ -694,4 +694,247 @@ final class MemWikiTests: XCTestCase {
         XCTAssertNotNil(reopened.path(forTitleKey: MemWikiLifecycle.normalizedTitleKey("旧库词条！")))
         XCTAssertTrue(reopened.hasTitleKey(MemWikiLifecycle.normalizedTitleKey("旧库词条")))
     }
+
+    /// 明确不进记忆的每一类都有确定性拦截，同时不误杀合法的用户独有记忆。
+    func testExclusionCoversEveryDisallowedCategory() {
+        let disallowed = [
+            // 工具原始输出 / 定时抓取结果 / 一次性网页清单
+            "今日抓取 CNN 首页前 5 条热点新闻，包含标题与链接。数据稳定，有效期 365 天。\n"
+                + "1. 基辅圣诞停火 | https://edition.cnn.com/2026/12/24/a\n"
+                + "2. 芯片法案 | https://edition.cnn.com/2026/12/24/b",
+            "抓取结果：https://example.com/a 与 https://example.com/b 的标题与链接。",
+            "<tool_data name=\"web_scan\">页面正文</tool_data>",
+            // 中间推理链 / 内核计划块
+            "<thinking>我需要先分析用户意图，再决定工具调用</thinking>",
+            "[当前任务] Goal: 抓取新闻\nNow: 1. 使用 web_scan 抓取首页",
+            "### [WORKING MEMORY]\n<key_info>已有 2026-12-07 新闻摘要</key_info>",
+            // 密钥 / 凭证 / 敏感个人信息
+            "client_secret=abcdef123456",
+            "用户身份证号 110101199001011234 与银行卡号 6222",
+            // 没有教训的失败尝试
+            "web_scan keeps failing (truncated results)，本次未获取到内容。",
+            // 未经确认的推断（小模型臆断稳定度与 TTL）
+            "今日抓取 CNN 首页前 5 条热点新闻。数据稳定，有效期 365 天。",
+        ]
+        for text in disallowed {
+            XCTAssertTrue(MemWikiLifecycle.shouldExclude(text), "应拒收：\(text.prefix(60))")
+        }
+        XCTAssertTrue(MemWikiLifecycle.isTrivialChatter("好的，已记录，谢谢。"))
+        XCTAssertTrue(MemWikiLifecycle.isTrivialChatter("收到。已完成！"))
+
+        let allowed = [
+            "用户是 iOS 工程师，偏好深色主题，要求 Swift 代码用中文注释。",
+            "工具调用配方：先用 rag_tools 查大纲确认文档名，再按章节检索具体切片。",
+            "用户要求发版前必须运行全量测试并核对版本号，禁止跳过。",
+            "web_scan 结果常被截断，以后改用 playwright 脚本抓取，避免重复踩坑。",
+            "用户要求写 Swift 时参考 https://example.com/style-guide 的命名约定。",
+        ]
+        for text in allowed {
+            XCTAssertFalse(MemWikiLifecycle.shouldExclude(text), "不应误杀：\(text.prefix(60))")
+        }
+        XCTAssertFalse(MemWikiLifecycle.isTrivialChatter("用户偏好深色主题并拒绝弹窗广告"))
+    }
+
+    /// 真实定时新闻抓取会话：sanitizeTranscript 与抽取链路均不产出记忆。
+    func testScheduledNewsCrawlProducesNoMemory() async throws {
+        let workspace = tempWorkspace("news")
+        defer { try? FileManager.default.removeItem(atPath: workspace) }
+        let store = try makeStore(workspace)
+        defer { store.close() }
+        let transcript = """
+        @@SESSION-BEGIN 1225_081244_007 | 2026-12-25 08:12:44
+        @@SYSTEM e6f9f9 -> 2026-12-25-system.txt
+        @@USER
+        抓取 https://www.cnn.com 的今日热点新闻，列出前 5 条的标题和链接，直接把结果输出到对话里。
+        @@TURN-PROMPT turn=34
+        [System] 非平凡任务先 update_plan 登记 2~7 步
+        ### [WORKING MEMORY]
+        <key_info>CNN网络环境：已确认可访问</key_info>
+        @@TOOL web_scan
+        {"content": "CNN 首页原始 HTML"}
+        @@AGENT
+        Based on the existing CNN news data, here are the first 5 CNN news headlines and links:
+
+        1. Scenes from Kyiv as Christmas ceasefire takes hold. | https://edition.cnn.com/2026/12/24/europe/ceasefire-ukraine-russia-hope-intl
+        2. Trump says he'll sign bill restricting export of advanced chips | https://edition.cnn.com/2026/12/24/politics/trump-chip-bill
+        3. Nvidia corporate structure | https://edition.cnn.com/2026/12/24/business/nvidia-unorthodox-corporate-structure
+        4. Megaspeed criminal charges | https://edition.cnn.com/2026/12/24/business/megaspeed-criminal-charges-singapore-intl
+        5. Winter storm delays flights | https://edition.cnn.com/2026/12/24/winter-storm-wallops-northeast-intl
+        @@SESSION-END 1225_081244_007 | 2026-12-25 08:12:44
+        """
+        let cleaned = MemWikiLifecycle.sanitizeTranscript(transcript)
+        XCTAssertFalse(cleaned.contains("edition.cnn.com"), "抓取结果整段不得进入抽取提示")
+        XCTAssertFalse(cleaned.contains("WORKING MEMORY"))
+        XCTAssertFalse(cleaned.contains("CNN 首页原始 HTML"))
+        XCTAssertTrue(cleaned.contains("@@USER"))
+
+        let pollutedJSON = """
+        [{"title":"CNN 2026-12-24 头条新闻汇总","body":"今日抓取 CNN 首页前 5 条热点新闻，包含标题与链接。数据稳定，有效期 365 天。\\n1. 基辅圣诞停火 | https://edition.cnn.com/2026/12/24/a\\n2. 芯片出口 | https://edition.cnn.com/2026/12/24/b","type":"episode","tags":["news","cnn"],"ttl_days":365,"importance":0.8}]
+        """
+        let written = await MemWikiLifecycle.extract(transcript: transcript,
+                                                     store: store,
+                                                     collect: { _, _ in pollutedJSON })
+        XCTAssertEqual(written, 0)
+        XCTAssertEqual(store.pageCount(), 0)
+
+        let writeTool = MemWikiWriteTool(store: store)
+        let rejected = try await writeTool.run([
+            "title": .string("CNN 2026-12-24 头条新闻汇总"),
+            "body": .string("今日抓取 CNN 首页前 5 条热点新闻，包含标题与链接。数据稳定，有效期 365 天。\n1. 基辅圣诞停火 | https://edition.cnn.com/2026/12/24/a\n2. 芯片出口 | https://edition.cnn.com/2026/12/24/b"),
+            "type": .string("episode"),
+        ])
+        XCTAssertFalse(rejected.success)
+        XCTAssertEqual(store.pageCount(), 0)
+    }
+
+    /// 自动注入：先过纯相关性阈值，再做结构化过滤，避免高重要度但无关的记忆混入。
+    func testAutoInjectionRelevanceThresholdAndStructuredFilter() throws {
+        let workspace = tempWorkspace("autoinject")
+        defer { try? FileManager.default.removeItem(atPath: workspace) }
+        let store = try makeStore(workspace)
+        defer { store.close() }
+        let high = MemWikiMeta(knownAt: Date(), importance: 0.9)
+        _ = try store.write(title: "用户技术偏好",
+                            body: "用户偏好深色主题，要求 Swift 代码用中文注释。",
+                            tags: ["画像"], type: .preference, meta: high)
+        _ = try store.write(title: "发布检查约束",
+                            body: "发布前必须运行全量测试并核对版本号。",
+                            tags: ["约束"], type: .constraint, meta: high)
+        let target = try store.write(title: "量子计算进展",
+                                     body: "量子计算在纠错码方面取得新进展。",
+                                     tags: ["科技"], type: .entity, meta: high)
+        let candidateTypes = Set(MemWikiType.allCases).subtracting([.profile])
+        let hits = try store.search(query: "量子计算", limit: 12,
+                                    includeArchived: false, types: candidateTypes)
+        let selected = hits.filter { hit in
+            hit.relevance >= MemWikiStore.defaultMinRelevance
+                && hit.score >= MemWikiStore.defaultAutoInjectThreshold
+                && hit.meta.status == .active
+        }
+        XCTAssertEqual(selected.map(\.filePath), [target],
+                       "实际命中：\(hits.map { "\($0.title)=\($0.relevance)" })")
+
+        // 只共享高频词「用户」的问句，即使记忆重要度 0.9 也不得注入。
+        let weak = try store.search(query: "用户是谁", limit: 12,
+                                    includeArchived: false, types: candidateTypes)
+        let weakSelected = weak.filter { hit in
+            hit.relevance >= MemWikiStore.defaultMinRelevance
+                && hit.score >= MemWikiStore.defaultAutoInjectThreshold
+        }
+        XCTAssertTrue(weakSelected.isEmpty,
+                      "弱相关不得注入：\(weak.map { "\($0.title)=\($0.relevance)" })")
+    }
+
+    /// TTL 上限、一次性临时数值、稳定性元数据与外部 ISO8601 日期兼容。
+    func testTTLCapsEphemeralDataAndStabilityMetadata() async throws {
+        XCTAssertEqual(MemWikiLifecycle.clampedTTLDays(type: .episode, raw: 365), 60)
+        XCTAssertEqual(MemWikiLifecycle.clampedTTLDays(type: .taskStatus, raw: 30), 2)
+        XCTAssertEqual(MemWikiLifecycle.clampedTTLDays(type: .preference, raw: 3650), 3650)
+        XCTAssertTrue(MemWikiLifecycle.isEphemeralData("今日气温 23 度，航班延误 5500+。"))
+        XCTAssertFalse(MemWikiLifecycle.isEphemeralData("用户要求温度超过 26 度时提醒。"))
+        XCTAssertTrue(MemWikiLifecycle.isUnconfirmedInference(
+            "用户要求抓取今日热点。数据稳定，有效期 365 天。"))
+
+        let workspace = tempWorkspace("ttlcap")
+        defer { try? FileManager.default.removeItem(atPath: workspace) }
+        let store = try makeStore(workspace)
+        defer { store.close() }
+        let transcript = """
+        USER: 我是一个 iOS 工程师，偏好深色主题，之后写 Swift 代码请用中文注释。
+        AGENT: 好的。
+        """
+        let json = """
+        [{"title":"代码注释偏好","body":"用户要求 Swift 代码使用中文注释。2026-12-25 知道并生效。","type":"episode","ttl_days":365,"importance":0.95}]
+        """
+        let written = await MemWikiLifecycle.extract(transcript: transcript,
+                                                     store: store,
+                                                     collect: { _, _ in json })
+        XCTAssertEqual(written, 1)
+        let page = store.allPages().first
+        XCTAssertEqual(page?.2.ttlDays, 60, "episode 的 TTL 不得被小模型放大到 365 天")
+        XCTAssertLessThanOrEqual(page?.2.importance ?? 1, 0.9)
+        let markdown = page.map { store.readOriginal(filePath: $0.filePath) ?? "" } ?? ""
+        XCTAssertTrue(markdown.contains("stability: volatile"))
+        XCTAssertFalse(MemWikiType.episode.isStable)
+        XCTAssertTrue(MemWikiType.preference.isStable)
+
+        // 外部软件以 ISO8601 编辑 frontmatter 时双时间轴仍能正确解析。
+        let external = (store.directory as NSString).appendingPathComponent("外部编辑.md")
+        try """
+        ---
+        title: 外部编辑
+        known_at: 2020-01-15T10:30:00Z
+        effective_at: 2020-01-15
+        ttl_days: 30
+        ---
+        用户要求发布前核对版本号。
+        """.write(toFile: external, atomically: true, encoding: .utf8)
+        XCTAssertEqual(try store.sync(), 1)
+        let meta = store.allPages().first {
+            $0.filePath == external
+        }?.2
+        XCTAssertEqual(meta?.knownAt.timeIntervalSince1970 ?? 0,
+                       1_579_084_200, accuracy: 60)
+    }
+
+    /// 抽取前对比已有记忆：@@USER 骨架的用户原话必须被正确提取并注入提示词。
+    func testExtractionReferenceQueryParsesUserBlocks() async throws {
+        let raw = """
+        @@USER
+        我是 iOS 工程师，偏好深色主题，之后写 Swift 代码请用中文注释。
+        @@AGENT
+        好的，已记录。
+        """
+        XCTAssertEqual(MemWikiLifecycle.userReferenceQuery(from: raw),
+                       "我是 iOS 工程师，偏好深色主题，之后写 Swift 代码请用中文注释。")
+        XCTAssertEqual(MemWikiLifecycle.userReferenceQuery(from: "USER: 用户偏好深色主题\nAGENT: 好的"),
+                       "用户偏好深色主题")
+
+        let workspace = tempWorkspace("refquery")
+        defer { try? FileManager.default.removeItem(atPath: workspace) }
+        let store = try makeStore(workspace)
+        defer { store.close() }
+        _ = try store.write(title: "用户技术偏好",
+                            body: "用户是 iOS 工程师，偏好深色主题，要求 Swift 代码用中文注释。",
+                            tags: ["画像"], type: .profile)
+
+        var promptSeen = ""
+        let collect: ([ChatMessage], Double) async -> String = { messages, _ in
+            promptSeen = messages.last?.content ?? ""
+            return "[]"
+        }
+        let written = await MemWikiLifecycle.extract(transcript: raw,
+                                                     store: store, collect: collect)
+        XCTAssertEqual(written, 0)
+        XCTAssertTrue(promptSeen.contains("用户技术偏好"),
+                      "已有记忆应作为对比参考进入抽取提示词：\(promptSeen.suffix(300))")
+    }
+
+    /// 单批多条记忆的批量写入：一次 sync 后 FTS、title_key 与 _index.md 全部一致。
+    func testBatchExtractionSyncsIndexConsistently() async throws {
+        let workspace = tempWorkspace("batchsync")
+        defer { try? FileManager.default.removeItem(atPath: workspace) }
+        let store = try makeStore(workspace)
+        defer { store.close() }
+        let transcript = """
+        USER: 我是 iOS 工程师，偏好深色主题，发版前必须全量测试，禁止用 Objective-C。
+        AGENT: 好的，已记录。
+        """
+        let json = """
+        [{"title":"用户技术画像","body":"用户是 iOS 工程师，偏好深色主题，要求 Swift 代码用中文注释。","type":"profile","ttl_days":3650},
+         {"title":"发版测试约束","body":"用户要求每次发版前必须运行全量测试并核对版本号，禁止跳过。","type":"constraint","ttl_days":730},
+         {"title":"语言选择约束","body":"用户明确要求新项目使用 Swift，禁止使用 Objective-C 编写新代码。","type":"constraint","ttl_days":730}]
+        """
+        let written = await MemWikiLifecycle.extract(transcript: transcript,
+                                                     store: store,
+                                                     collect: { _, _ in json })
+        XCTAssertEqual(written, 3)
+        XCTAssertEqual(store.pageCount(), 3)
+        XCTAssertTrue(store.hasTitleKey(MemWikiLifecycle.normalizedTitleKey("发版测试约束")))
+        let index = try String(contentsOfFile:
+            (store.directory as NSString).appendingPathComponent("_index.md"), encoding: .utf8)
+        XCTAssertTrue(index.contains("共 3 条"))
+        XCTAssertTrue(index.contains("[用户技术画像](用户技术画像.md)"))
+        XCTAssertEqual(try store.search(query: "发版前必须运行全量测试", limit: 5).count, 1)
+    }
 }

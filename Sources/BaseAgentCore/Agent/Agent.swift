@@ -2478,13 +2478,17 @@ public final class Agent: @unchecked Sendable {
                     + String(markdown.prefix(1_200)))
                 injected += 1
             }
-            // ② 按需检索：回复生成前自动检索，低于阈值不注入，避免无关记忆污染上下文。
+            // ② 按需检索：回复生成前自动检索，先过纯相关性阈值，再做结构化过滤，
+            // 最后按融合分（相关性/新近度/重要性/使用率）排序注入，上限 5 条。
             if !lastUserText.isEmpty, injected < maxItems {
+                let candidateTypes = Set(MemWikiType.allCases).subtracting([.profile])
                 let hits = (try? wiki.search(query: lastUserText,
-                                            limit: maxItems - injected,
-                                            includeArchived: false)) ?? []
+                                            limit: max(12, maxItems - injected),
+                                            includeArchived: false,
+                                            types: candidateTypes)) ?? []
                 let selected = hits.filter { hit in
-                    hit.score >= MemWikiStore.defaultAutoInjectThreshold
+                    hit.relevance >= MemWikiStore.defaultMinRelevance
+                        && hit.score >= MemWikiStore.defaultAutoInjectThreshold
                         && !hit.meta.type.isAlwaysInjected
                         && hit.meta.status == .active
                 }

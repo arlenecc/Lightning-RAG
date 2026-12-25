@@ -251,8 +251,8 @@ HTML 与 Office 解析另有专项覆盖：HTML 保存页的本地 iframe / fram
 | `file_tools` | 组合 | `read` / `write` / `modify`（别名 `patch`）/ `list` / `search` |
 | `web_search` | 独立 | 多引擎聚合搜索：7 个主引擎并发 + 50 个备用源按意图/延迟补位（自动取最快的 8 个）；返回去重排序的标题/URL/摘要 |
 | `web_scan` | 组合 | `scan`（抓取并提取正文，JS 页面自动渲染）/ `render`（WebKit 渲染、等待选择器、执行 JS、截图） |
-| `long_memory` | 组合 | `graph`（实体 / 关系 / 观察）/ `search`（语义召回） |
-| `skill_tools` | 组合 | `search` / `semantic_search` / `load` / `save` / `list` |
+| `long_memory` | 组合 | `search` / `read` / `list` / `write`（记忆 Wiki，FTS5 BM25）/ `graph`（旧实体关系图兼容） |
+| `skill_tools` | 组合 | `search` / `load` / `save` / `list`（blink + shimmer 混合检索） |
 | `rag_tools` | 组合 | `search` / `outline` / `status` / `ingest` |
 | `code_run` | 独立 | 受控进程内运行 Python |
 | `shell_run` | 独立 | 受控 shell 命令 |
@@ -285,9 +285,27 @@ RAG 知识图谱与长期记忆的 **memory graph 是两套完全独立的实现
 
 所有文件类工具（`file_tools`）路径锁定在 workspace 内，并解析 symlink 防止逃逸。`code_run` / `shell_run` / MCP 调用按配置触发确认；`schedule_task` 的创建、删除与立即执行同样需要用户确认（确认框展示完整任务指令）。
 
-技能保存会同时写 `SKILL.md` 与 `skill.json`：前者供模型加载，后者供关键词索引扫描；只有主技能目录是 `<workspace>/skills` 时才额外镜像到 `.agent/skills`，不会出现 `.agent/.agent/skills` 的嵌套路径。索引入口缺失时会自动回退到实际存在的 `SKILL.md` / `prompt.md`。语义检索的向量缓存落在 `<workspace>/.agent/skill_vectors.json`（技能目录上一级），按技能绝对路径 + 内容指纹增量同步：启动时加载，技能新增/修改只重算变化项，删除技能同步清理缓存；embedding 模型或维度变化时整份作废重算。语义检索先走向量 + BM25 粗排，再用多语 reranker 对前 40 个候选精排；每个技能的向量由 description 与「examples 或 name+tags+keywords」两路融合，同名技能只保留分数最高的一份。`top_k` 默认 3、上限 5。`<workspace>/skills/need-deps/` 用于存放依赖外部服务/工具的技能，扫描、语义召回与自动注入都会跳过该目录；需要时仍可按路径手动加载（`skill_tools(op="load", path="need-deps/..."`）。
+**技能检索与执行（v1.5.20 / v1.5.21）**：技能静态索引存于 `<workspace>/.agent/skills.sqlite`，替代旧的 `_index.json` / `skill_vectors.json`。`SkillStaticStore` 用 blink int8 稠密 256 维（60%）+ shimmer-multilingual 稀疏（40%）加权 RRF 融合，`top_k` 默认 3、上限 5；按 SKILL.md 绝对路径 + 内容指纹增量同步，删除技能同步清理，模型签名变化时重建派生向量表。`SkillStaticRetriever` 在首次使用时由 `SkillStaticModelDownloader` 按需补齐缺失的 blink / shimmer（与 `RequiredModelCatalog` 目录/仓库同源，复用 `HFModelDownloader` 断点续传、单飞下载、失败 60s 冷却；关闭 `auto_download_missing_models` 时只回退词面扫描不联网）。`<workspace>/skills/need-deps/` 仍跳过扫描、召回与自动注入，可按路径手动 `load`。
 
-技能建议只针对真正需要学习的长任务：寒暄、问候、简单问询与一次性查询不进入重复请求统计；只有计划**至少 3 步**、所有步骤都已 `done`，且同一计划下用户中途**纠正或补充**过要求时，才会提示固化。`skill_tools(op="save")` 也会做同样校验，新建技能不满足条件直接拒绝；定时任务/无人值守任务不允许新建，更新已有技能不受此限制。模型一轮直接做完的 3 步以上任务也不会学习。没有计划的对话不会注入 `skill_tools(op="save")` 的周期性 TIPS，系统提示同样禁止对这类请求询问是否保存技能。
+候选技能只把**名称、描述、文件路径**注入上下文，由模型决定最终使用哪个；模型调用 `skill_tools(op="load")` 后，内核（`Loop.swift`）对成功的 `SKILL.md` 注入免除 L0/L1 裁剪与 spill 落盘，保证技能完整不截断。加载成功后 `SkillExecutionProtocol` 解析 `1. / 1) / 1、`、`## Step N`、`## Day N` 等步骤结构，自动生成 `[技能执行]` 计划并经 `onPlanUpdated` 推送到计划面板；内核按步骤监督执行，未执行步骤标为 `blocked` 并给出提醒，不会自动标 `done`。
+
+技能保存会同时写 `SKILL.md` 与 `skill.json`：前者供模型加载，后者供关键词索引与兜底扫描；只有主技能目录是 `<workspace>/skills` 时才额外镜像到 `.agent/skills`，不会出现 `.agent/.agent/skills` 的嵌套路径；入口缺失时回退到实际存在的 `SKILL.md` / `prompt.md`。技能建议只针对真正需要学习的长任务：寒暄、问候、简单问询与一次性查询不进入重复请求统计；只有计划**至少 3 步**、所有步骤都已 `done`，且同一计划下用户中途**纠正或补充**过要求时，才会提示固化。`skill_tools(op="save")` 也会做同样校验，新建技能不满足条件直接拒绝；定时任务/无人值守任务不允许新建，更新已有技能不受此限制。模型一轮直接做完的 3 步以上任务也不会学习。没有计划的对话不会注入 `skill_tools(op="save")` 的周期性 TIPS，系统提示同样禁止对这类请求询问是否保存技能。
+
+#### 长期记忆 Wiki（memwiki，v1.5.22 / v1.5.23）
+
+`long_memory` 已重构为 wiki 模式：记忆以 markdown 词条存放于 `<workspace>/memwiki/`，SQLite FTS5 `memory` 表字段 `file_path`（UNINDEXED，命中后回读原文）、`title`、`tags`、`links`、`body`，BM25 权重 `10 / 5 / 3 / 1`；入库用 jieba `QuerySegment` 分词并解析 YAML frontmatter 与 `[[双链]]`，查询用 jieba `MixSegment`。`_index.md` 为人工导航索引，不入库、不参与检索；词条增删或索引缺失时重建。
+
+- **8 类记忆**：`profile / preference / correction / constraint / procedure / entity / episode / taskStatus`；记录 `known_at` / `effective_at` 双时间轴、分类 TTL 与 `stability`。
+- **生命周期**：过期遗忘并打 `forgotten` 标签（不再检索）；有效期内长期未使用降级 `archive`（仍可主动搜索、不自动注入）；反复使用提权；`sync()` 用 `ON CONFLICT DO UPDATE` 保留运行时状态，避免索引同步重置统计。
+- **自动注入**：画像常驻；其余先过纯相关性阈值（BM25 `relevance >= 1.5`），再按 `user/scope/type` 结构化过滤，最后融合相关性、新近度、重要性与历史使用率，最多注入 5 条。
+- **Dreaming**：`memory_wiki_dreaming_enabled` 默认开启、24h 节流，独立于默认关闭的 `memoryTidyEnabled`；执行遗忘/归档、退化页清理、确定性重复归并 + LLM 计划归并、时间种子抽检冲突复核（`CONFLICT:` 标注在 frontmatter 之后）。
+- **质量护栏**：`sanitizeTranscript()` 段级清洗，拒绝系统提示/工具原始输出/抓取结果/中间推理链/寒暄/一次性临时数值/无教训失败/未确认推断/凭证与敏感信息；`title_key` 与正文近重复判重、覆写保护、TTL 上限；4 小时抽取批次只做一次全库 `sync()`。
+
+原 RAG 知识 Wiki 模式（`WikiBuilder` / `WikiVerifier` / `WikiStore` / `WikiDreamingCoordinator`）保持独立、未受改动。
+
+#### 完成度门反过度拦截（v1.5.21）
+
+为避免判定模型给出 `0.1x` 完成度导致已完成的计划反复打回重跑，内核采用 `A1+B1+B2+C1+C2` 组合：A1 `informationSufficient` 只判材料充分性不混入草稿质量；B1 `informationSignature` 按目标签名识别新信息，无增量即停并忽略分页/数量参数绕过；B2 `finishBlockReason` 区分缺事实、未执行步骤、需用户交互三类打回原因；C1 收尾打回撞上周期 CONSOLIDATE 时延后一次折叠；C2 开放式咨询/建议、列举多候选、技能已加载/执行计划等豁免 `complete` 门。
 
 ### 2.1 安全与资源
 
@@ -445,7 +463,7 @@ swift run RAGBenchmark --corpus <语料目录> --no-embedding
 
 `rag_shimmer_enabled` 默认 `false`，开启后新增一条**完全离线**的稀疏检索通道，供后续应用内离线检索/证据检索调用；它不进入默认 `RAGEngine.search()`，也不会改变现有 FTS5 BM25、向量 RRF、rerank、wiki/decision/ColBERT 路径。
 
-- **模型**：`shimmer-multilingual` 的 ONNX int8 导出，来自 `arlenecc/shimmer-multilingual-onnx-int8`，只下载 `model.onnx` + `tokenizer.json` + 小 JSON。模型目录按 `rag_shimmer_model_path` → `BASE_AGENT_SHIMMER_MODEL` → 应用 models 目录 → 配置目录解析；显式路径同时是下载落点。
+- **模型**：`shimmer-multilingual` 的 ONNX int8 导出，来自 `arlenecc/shimmer-multilingual-onnx-int8`，只下载 `model.onnx` + `tokenizer.json` + 小 JSON。模型目录按 `rag_shimmer_model_path` → `BASE_AGENT_SHIMMER_MODEL` → 应用 models 目录 → 配置目录解析；显式路径同时是下载落点。除 RAG 稀疏索引外，技能静态混合检索（`SkillStaticStore`）也依赖它；`SkillStaticModelDownloader` 在 skill tool 首次使用时按 `auto_download_missing_models` 按需补齐 blink/shimmer，并与 App 启动下载共享 `HFModelDownloader` 的文件级单飞，不会重复写同一个 `.part`。
 - **非对称编码**：`encodeQuery` 与 `encodeDocument` 分别走 ONNX `mode=0/1`；文档向量按 rowid 写入同一 `index.sqlite` 的 `chunk_shimmer_vectors` 表（indices/values 两个 little-endian blob），查询时读入文档向量做稀疏点积。打分是 dot，不是 cosine。
 - **调用**：`RAGEngine.rebuildShimmerIndex()` 显式构建/刷新索引，`RAGEngine.shimmerSearch(query:topK:sourceContains:)` 检索并返回 hydrate 后的 `SearchHit`（score 为稀疏点积）；`shimmerIndexedCount()` / `clearShimmerIndex()` 用于状态与清理。索引构建是显式操作，不在 ingest 时隐式增加成本。
 - **性能与边界**：726 块真实索引上，ONNX query 编码约 1.2ms，全库点积约 2.8ms（100/300/726 块分别 0.39/1.11/2.75ms），完整查询约 6.6ms；FTS5 BM25 同语料约 0.96ms。当前实现是全库线性扫描，小规模知识库足够；大语料后续可在不改变 API 的前提下替换为稀疏倒排索引/ANN。索引缓存仅 ≤20000 块时驻留内存，更大语料每次从 SQLite 读取；只读索引可检索，但重建/清理会明确拒绝。
@@ -463,7 +481,7 @@ swift run RAGBenchmark --corpus <语料目录> --no-embedding
   - jina-embeddings-v5-text-nano（默认）：MLX int4 与可选 ONNX int8 都不在通用工厂中。`JinaV5MLXModel` 直接读取 `model.safetensors`（兼容 `weights.safetensors`）推理 EuroBERT-210M（双向 attention + last-token pooling）；ONNX 图内完成 last-token + L2。两类后端按 `rag_matryoshka_dim`（默认 128，六档 32 / 64 / 128 / 256 / 512 / 768）截断、**重新 L2 归一化**，元素类型由用户配置（默认 int8，可选 fp32 / fp16 / bin）；文档切片前缀 `Document: `，检索查询前缀 `Query: `（provider 内部只加一次）；provider 内部完成截断，Matryoshka 不再包装；关闭 Matryoshka 时输出原生 768 维。
     二值签名始终取截断前的原生 768 维，与主向量共用同一次前向。
   - jina-embeddings-v3：MLX unified 权重（RoPE + task LoRA）不在 `MLXEmbedders` 默认工厂中，由 `JinaV3MLXModel` 直接读取 `weights.safetensors` 推理；ONNX 单文件用标量 `task_id` 选择任务。两类后端统一加 `passage: ` / `query: ` 前缀，文档切片用 `retrieval.passage`（task_id=1），检索用 `retrieval.query`（task_id=0）。
-  - **静态句向量模型**：语义分片用 blink（默认）或 potion，由 `rag_semantic_model` 选择，均从 HF 自动下载；shimmer 是稀疏检索模型（非密集 embedding），只在 `rag_shimmer_enabled=true` 时下载并使用。`ShimmerSparseEmbedding` 内置与 `tokenizer.json` 对齐的 WordPiece 分词与 token 去重计数，query/document 非对称编码共用同一 ONNX 图；`ShimmerSparseRetriever` 负责稀疏索引持久化与检索。
+  - **静态句向量模型**：语义分片用 blink（默认）或 potion，由 `rag_semantic_model` 选择，均从 HF 自动下载；shimmer 是稀疏检索模型（非密集 embedding），在 `rag_shimmer_enabled=true` 或静态向量模式时进入启动下载清单，且技能静态检索首次使用时也会按需补齐。`ShimmerSparseEmbedding` 内置与 `tokenizer.json` 对齐的 WordPiece 分词与 token 去重计数，query/document 非对称编码共用同一 ONNX 图；`ShimmerSparseRetriever` 负责稀疏索引持久化与检索，`SkillStaticStore` 负责技能索引的 blink + shimmer 混合检索。
   - **输入上限 1024 token**：模型声明窗口（jina-v5 / jina-v3 8192、GGUF 2048）远大于默认 800 token 的切片，所有本地 embedding 后端在推理前都统一压到 1024 token（含特殊 token；模型窗口更小时按更小值），切片收口也读同一上限，避免为用不到的窗口容量做无效计算。
 - Tokenizer：**swift-transformers** 的 `Tokenizers` 模块，读取模型目录内 `tokenizer.json`。
 - OpenAI 兼容 SSE 按事件边界聚合多行 `data:`（服务端把 JSON 拆成多行时不会丢增量），并忽略注释/心跳行。
@@ -561,7 +579,9 @@ PDF Ovis 引擎按 `rag_ocr_model_path` / `rag_ocr_model_name` 加载，不受 `
   "decision_coarse_candidates": 50,
   "decision_use_core_sentences": true,
   "decision_core_sentence_count": 3,
-  "decision_top_n": 5
+  "decision_top_n": 5,
+  "auto_download_missing_models": true,
+  "memory_wiki_dreaming_enabled": true
 }
 ```
 
@@ -606,8 +626,8 @@ Sources/
                                # + 独立工具（web_search/code_run/shell_run/ask_user/plan/schedule_task/MCP）
                                # + Web 搜索适配器与 50 源备用目录（WebSearchTool/WebSearchBackupEngines）
     Scheduling/                # 定时任务模型、schedules.json 存储、DispatchSourceTimer 调度器
-    Memory/                    # 工作记忆、长期记忆、memory graph（与 RAG 知识图谱独立）
-    Skills/                    # 技能发现、索引、语义检索
+    Memory/                    # 记忆 Wiki（memwiki/FTS5 BM25 + 抽取 + Dreaming）、工作记忆、memory graph
+    Skills/                    # 技能发现、SQLite 静态混合检索（blink/shimmer）与按需自下载
     Agent/                     # Agent 门面、工具工厂、系统提示
     RSI/                       # SPAR 九阶段闭环、固定探针、挖掘/提案/评测门、谱系与经验库、空闲调度
   BaseAgentApp/                # SwiftUI 界面（含 RSIAppCoordinator 空闲后台接线）
@@ -637,6 +657,7 @@ docs/软件设计文档.md
 - cppjieba 词典约 13MB，会让 DMG 从约 38MB 增至约 44MB；2,000 文档基准下 FTS 库体积约 +23.5%。词典加载失败时会回退旧分词路径，但旧库与新查询模式混用可能降低中文召回，建议按上一条重建索引。
 - RSI 状态与用户工作区隔离，App 接线按 `rsi_canary_stage` 分阶段灰度（默认 0：只跑固定探针评测、失败挖掘与周期报告，不自动修改 harness）；阶段 1 提案 dryRun、阶段 2 才允许合并、阶段 3 另允许经验晋升，需显式配置。合并后的 harness 在下次重建 Agent 后才生效。
 - 知识 Wiki 抽取质量依赖辅助模型能力：4B 模型真机验证约 24 页词条（单轮输出受 `maxOutputChars=8000` 字符即 GAPS 收尾约束），2B 可稳定出词条但细节抽取偏浅，0.8B 不建议用于 Wiki 构建。质检闭环（`WikiVerifier`）能修正事实句错误但无法凭空补写缺失主题；同主题散页 `-extended`/`-N` 变体在归并 pass 收敛前会短暂共存，属正常中间状态。离线排查可运行 `scripts/wiki-quality-report.py <wiki目录>`（只读，统计覆盖/空壳/复读残留/悬空双链/FTS 索引）。
+- 长期记忆 Wiki（memwiki）的抽取仍受辅助模型判断影响：质量护栏会硬拒系统提示、工具原始输出、抓取新闻、一次性数值、未确认推断与无教训失败，但不保证每条抽取都精准；Dreaming 按 24h 节流做重复归并、退化页清理与冲突复核，人工可直接编辑 `<workspace>/memwiki/*.md` 与 `_index.md`，下次 `sync()` 自动增量同步。
 - 章节摘要偶发跨主题拼贴（如"霍乱与罗马的感官地图"）属模型粒度偏好，非 bug；全书摘要去重（2-gram 包含率 ≥0.85）在极端情况下可能把两章描述同一事件但侧重不同的句子合并，已保守设阈值避免误杀。
 - Wiki 模式用 LLM 蒸馏词条，质量依赖辅助/主模型，可能漏掉细粒度条目；检索是 FTS5 BM25 关键词加权而非语义召回，命中分数与向量模式不可比。词条不随知识同步自动更新，源内容变化后需重新构建 Wiki；删除文档后旧词条页会保留到下次重建。
 - 从源码构建依赖本地 ONNX Runtime SwiftPM checkout 与 XCFramework；干净克隆不能直接 `swift build`。运行发布 DMG 不受此限制。

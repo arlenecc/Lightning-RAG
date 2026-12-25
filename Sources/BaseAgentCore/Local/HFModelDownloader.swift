@@ -185,6 +185,33 @@ public final class HFModelDownloader: @unchecked Sendable {
 
     // MARK: 单文件下载（断点续传）
 
+    /// 同一个 `(repo, 远端路径, 本地落点)` 在进程内只下载一次。
+    ///
+    /// AppModel 启动下载、技能静态检索按需下载、决策模型自下载可能同时
+    /// 指向同一个模型目录；若各自写同一个 `.part`，会互相截断造成损坏。
+    /// 这里按文件做单飞，后来者共享同一 Task 与进度广播。
+    private struct InflightKey: Hashable {
+        let repo: String
+        let remotePath: String
+        let localPath: String
+        let directory: String
+    }
+
+    private final class InflightEntry: @unchecked Sendable {
+        let downloader: HFModelDownloader
+        var listeners: [@Sendable (Int64, Int64) -> Void]
+        var task: Task<Void, Error>!
+
+        init(downloader: HFModelDownloader,
+             listeners: [@Sendable (Int64, Int64) -> Void]) {
+            self.downloader = downloader
+            self.listeners = listeners
+        }
+    }
+
+    private static let inflightLock = NSLock()
+    private static var inflight: [InflightKey: InflightEntry] = [:]
+
     /// 下载仓库内的一个文件到 `directory/<path>`。
     ///
     /// 目标文件已存在且大小一致时直接返回；存在 `.part` 临时文件时从其
@@ -203,10 +230,50 @@ public final class HFModelDownloader: @unchecked Sendable {
         guard Self.isContained(destination, in: directory) else {
             throw HFError.badResponse("模型文件路径越出目标目录：\(file.path)")
         }
-        if Self.fileSize(at: destination) == file.size {
+        if file.size > 0, Self.fileSize(at: destination) == file.size {
             progress(file.size, file.size)
             return
         }
+
+        let key = InflightKey(repo: repo, remotePath: file.remotePath,
+                              localPath: file.path,
+                              directory: directory.standardizedFileURL.path)
+        let listener: @Sendable (Int64, Int64) -> Void = progress
+        Self.inflightLock.lock()
+        if let existing = Self.inflight[key] {
+            existing.listeners.append(listener)
+            Self.inflightLock.unlock()
+            try await existing.task.value
+            return
+        }
+        let entry = InflightEntry(downloader: self, listeners: [listener])
+        let task = Task { [self] in
+            try await downloadExclusive(repo: repo, file: file, into: directory) { received, total in
+                Self.inflightLock.lock()
+                let targets = entry.listeners
+                Self.inflightLock.unlock()
+                for target in targets { target(received, total) }
+            }
+        }
+        entry.task = task
+        Self.inflight[key] = entry
+        Self.inflightLock.unlock()
+        defer {
+            Self.inflightLock.lock()
+            if let current = Self.inflight[key], current === entry {
+                Self.inflight.removeValue(forKey: key)
+            }
+            Self.inflightLock.unlock()
+        }
+        try await task.value
+    }
+
+    /// 真正的单文件下载（仅在单飞胜出时执行）。
+    private func downloadExclusive(repo: String, file: FileEntry, into directory: URL,
+                                   progress: @escaping @Sendable (_ received: Int64, _ total: Int64) -> Void
+    ) async throws {
+        let fm = FileManager.default
+        let destination = directory.appendingPathComponent(file.path).standardizedFileURL
         try fm.createDirectory(at: destination.deletingLastPathComponent(),
                                withIntermediateDirectories: true)
         let partial = destination.appendingPathExtension("part")
@@ -283,7 +350,17 @@ public final class HFModelDownloader: @unchecked Sendable {
     }
 
     /// 取消当前正在下载的文件（.part 保留，下次从断点续传）。
+    /// 同时取消进程内所有单飞下载：App 停止下载时，技能/决策模型自下载
+    /// 若正共享同一个文件也不应继续在后台写盘。
     public func cancelCurrent() {
+        cancelOwn()
+        Self.inflightLock.lock()
+        let entries = Array(Self.inflight.values)
+        Self.inflightLock.unlock()
+        for entry in entries { entry.downloader.cancelOwn() }
+    }
+
+    private func cancelOwn() {
         lock.lock()
         let task = activeTask
         lock.unlock()

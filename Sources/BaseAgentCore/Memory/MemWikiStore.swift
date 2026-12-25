@@ -28,6 +28,15 @@ public enum MemWikiType: String, Sendable, Equatable, CaseIterable {
 
     /// 画像类记忆常驻上下文，其余按需检索。
     public var isAlwaysInjected: Bool { self == .profile }
+
+    /// 信息稳定度：画像/偏好/纠正/约束/流程/实体为稳定，情节摘要与任务状态易变。
+    /// 按类型确定性判定，不依赖抽取模型自觉声明。
+    public var isStable: Bool {
+        switch self {
+        case .taskStatus, .episode: return false
+        case .profile, .preference, .correction, .constraint, .procedure, .entity: return true
+        }
+    }
 }
 
 /// 记忆状态：active / archived（归档，可主动搜但不自动注入）/ forgotten（遗忘，检索不再采用）。
@@ -112,7 +121,9 @@ public final class MemWikiStore: @unchecked Sendable {
     public static let fieldWeights: [Double] = [10.0, 5.0, 3.0, 1.0]
     public static let tableName = "memory"
     public static let directoryName = "memwiki"
-    /// 自动注入相关性阈值（融合分低于此值不注入）。
+    /// 自动注入纯相关性阈值（BM25 归一化值低于此值不注入，避免 OR 查询引入弱相关记忆）。
+    public static let defaultMinRelevance: Double = 1.5
+    /// 自动注入融合分阈值（相关性 + 新近度 + 重要性 + 使用率）。
     public static let defaultAutoInjectThreshold: Double = 0.28
     /// 自动注入条数上限。
     public static let defaultAutoInjectLimit = 5
@@ -384,13 +395,14 @@ public final class MemWikiStore: @unchecked Sendable {
     /// 写入一条记忆 wiki（带 YAML frontmatter），随后增量同步入库。
     @discardableResult
     public func write(title: String, body: String, tags: [String] = [],
-                      type: MemWikiType = .episode, meta: MemWikiMeta? = nil) throws -> String {
+                      type: MemWikiType = .episode, meta: MemWikiMeta? = nil,
+                      syncAfter: Bool = true) throws -> String {
         let slug = Self.slugify(title)
         let filePath = (directory as NSString).appendingPathComponent("\(slug).md")
         let m = meta ?? MemWikiMeta(type: type)
         let markdown = Self.renderMarkdown(title: title, tags: tags, meta: m, body: body)
         try markdown.write(toFile: filePath, atomically: true, encoding: .utf8)
-        try sync()
+        if syncAfter { try sync() }
         return filePath
     }
 
@@ -404,6 +416,7 @@ public final class MemWikiStore: @unchecked Sendable {
         title: \(title)
         tags: \(tagLine)
         type: \(meta.type.rawValue)
+        stability: \(meta.type.isStable ? "stable" : "volatile")
         user: \(meta.user)
         scope: \(meta.scope)
         known_at: \(fm.string(from: meta.knownAt))
@@ -600,10 +613,8 @@ public final class MemWikiStore: @unchecked Sendable {
             guard let (k, v) = WikiPageParser.parseFrontmatterField(line) else { continue }
             fields[k] = v
         }
-        let fm = DateFormatter()
-        fm.dateFormat = "yyyy-MM-dd HH:mm"
-        let known = fields["known_at"].flatMap { fm.date(from: $0) } ?? Date()
-        let effective = fields["effective_at"].flatMap { fm.date(from: $0) } ?? known
+        let known = fields["known_at"].flatMap(Self.parseDate) ?? Date()
+        let effective = fields["effective_at"].flatMap(Self.parseDate) ?? known
         let ttl = fields["ttl_days"].flatMap(Double.init)
             ?? (fields["type"].flatMap(MemWikiType.init(rawValue:)) ?? type).defaultTTLDays
         return MemWikiMeta(
@@ -614,6 +625,25 @@ public final class MemWikiStore: @unchecked Sendable {
             importance: fields["importance"].flatMap(Double.init) ?? 0.5,
             status: fields["status"].flatMap(MemWikiStatus.init(rawValue:)) ?? .active,
             statusReason: fields["status_reason"] ?? "")
+    }
+
+    /// 兼容内核格式（yyyy-MM-dd HH:mm）、ISO8601 与纯日期，方便外部软件编辑 frontmatter。
+    private static func parseDate(_ value: String) -> Date? {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        let formats = ["yyyy-MM-dd HH:mm", "yyyy-MM-dd'T'HH:mm:ss'Z'",
+                       "yyyy-MM-dd'T'HH:mm:ss", "yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd"]
+        for format in formats {
+            let fm = DateFormatter()
+            fm.dateFormat = format
+            fm.locale = Locale(identifier: "en_US_POSIX")
+            if format.hasSuffix("'Z'") { fm.timeZone = TimeZone(secondsFromGMT: 0) }
+            if let date = fm.date(from: trimmed) { return date }
+        }
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime]
+        if let date = iso.date(from: trimmed) { return date }
+        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return iso.date(from: trimmed)
     }
 
     private static func writeMeta(_ meta: MemWikiMeta, titleKey: String,

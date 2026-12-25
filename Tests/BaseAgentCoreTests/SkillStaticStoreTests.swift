@@ -176,4 +176,194 @@ final class SkillStaticStoreTests: XCTestCase {
                       "实际：\(hits.map(\.name))")
         XCTAssertLessThanOrEqual(hits.count, 3, "topK 应限制在 3")
     }
+
+    // MARK: - 缺失模型按需自下载
+
+    /// 把 blink/shimmer 的解析锚定到空目录，确保测试不碰用户真实模型。
+    private func isolateMissingStaticModels() throws -> URL {
+        let anchor = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("skill-models-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: anchor, withIntermediateDirectories: true)
+        setenv("BASE_AGENT_MODELS_DIR", anchor.path, 1)
+        unsetenv("BASE_AGENT_BLINK_MODEL")
+        unsetenv("BASE_AGENT_SHIMMER_MODEL")
+        return anchor
+    }
+
+    private func restoreModelEnv(_ previous: [String: String?]) {
+        for (key, value) in previous {
+            if let value { setenv(key, value, 1) } else { unsetenv(key) }
+        }
+    }
+
+    private func snapshotModelEnv() -> [String: String?] {
+        let keys = ["BASE_AGENT_MODELS_DIR", "BASE_AGENT_BLINK_MODEL", "BASE_AGENT_SHIMMER_MODEL"]
+        var out: [String: String?] = [:]
+        for key in keys { out[key] = ProcessInfo.processInfo.environment[key] }
+        return out
+    }
+
+    func testMissingStaticModelsIncludeShimmerAndBlink() throws {
+        let env = snapshotModelEnv()
+        let anchor = try isolateMissingStaticModels()
+        defer { restoreModelEnv(env); try? FileManager.default.removeItem(at: anchor) }
+
+        var config = AgentConfig()
+        config.workspace = anchor.path
+        config.ragShimmerEnabled = true
+        let missing = SkillStaticModelCatalog.missingModels(config: config)
+        let repos = Set(missing.map(\.repo))
+        XCTAssertEqual(repos, [
+            "arlenecc/blink-multilingual-64M-onnx-int8",
+            "arlenecc/shimmer-multilingual-onnx-int8",
+        ])
+        XCTAssertTrue(missing.allSatisfy { $0.allowedWeightNames == ["model.onnx"] })
+        XCTAssertTrue(missing.allSatisfy { $0.requiresTokenizer })
+        XCTAssertTrue(missing.allSatisfy {
+            $0.directory.standardizedFileURL.path.hasPrefix(anchor.path)
+        })
+    }
+
+    /// skill tool 用到静态混合检索时，Shimmer 缺失必须触发缺失模型下载，
+    /// 而不再只是静默回退词面扫描。
+    func testSkillSearchTriggersOnDemandDownloadForMissingShimmer() async throws {
+        let env = snapshotModelEnv()
+        let anchor = try isolateMissingStaticModels()
+        defer { restoreModelEnv(env); try? FileManager.default.removeItem(at: anchor) }
+
+        let root = anchor.appendingPathComponent("ws", isDirectory: true)
+        let skillsDir = root.appendingPathComponent("skills", isDirectory: true)
+        try FileManager.default.createDirectory(at: skillsDir, withIntermediateDirectories: true)
+
+        var config = AgentConfig()
+        config.workspace = root.path
+        config.ragShimmerEnabled = true
+        config.autoDownloadMissingModels = true
+
+        let lock = NSLock()
+        var downloaded: [[RequiredModel]] = []
+        var statuses: [String] = []
+        let retriever = try SkillStaticRetriever(
+            config: config, manager: makeManager(at: skillsDir),
+            downloadStatusHandler: { text in
+                lock.lock(); statuses.append(text); lock.unlock()
+            },
+            downloadRunner: { models, status in
+                lock.lock(); downloaded.append(models); lock.unlock()
+                status("正在下载技能检索模型…")
+                throw AgentError.storage("mock download")
+            })
+        defer { retriever.close() }
+
+        let hits = await retriever.search(query: "帮我优化简历")
+        XCTAssertTrue(hits.isEmpty, "下载失败时静默回退，由 SkillSearchTool 走词面扫描")
+        lock.lock()
+        let calls = downloaded
+        let reported = statuses
+        lock.unlock()
+        XCTAssertEqual(calls.count, 1, "缺失 blink/shimmer 应触发一次按需下载")
+        XCTAssertEqual(Set(calls.first?.map(\.repo) ?? []), [
+            "arlenecc/blink-multilingual-64M-onnx-int8",
+            "arlenecc/shimmer-multilingual-onnx-int8",
+        ])
+        XCTAssertTrue(reported.contains { $0.contains("下载") })
+    }
+
+    /// 用户关闭自动下载时不得擅自联网，保持用户选择。
+    func testSkillSearchRespectsAutoDownloadDisabled() async throws {
+        let env = snapshotModelEnv()
+        let anchor = try isolateMissingStaticModels()
+        defer { restoreModelEnv(env); try? FileManager.default.removeItem(at: anchor) }
+
+        let root = anchor.appendingPathComponent("ws", isDirectory: true)
+        let skillsDir = root.appendingPathComponent("skills", isDirectory: true)
+        try FileManager.default.createDirectory(at: skillsDir, withIntermediateDirectories: true)
+
+        var config = AgentConfig()
+        config.workspace = root.path
+        config.ragShimmerEnabled = true
+        config.autoDownloadMissingModels = false
+
+        let lock = NSLock()
+        var calls = 0
+        let retriever = try SkillStaticRetriever(
+            config: config, manager: makeManager(at: skillsDir),
+            downloadRunner: { _, _ in
+                lock.lock(); calls += 1; lock.unlock()
+                throw AgentError.storage("不应触发下载")
+            })
+        defer { retriever.close() }
+
+        _ = await retriever.search(query: "帮我优化简历")
+        lock.lock(); let count = calls; lock.unlock()
+        XCTAssertEqual(count, 0)
+    }
+
+    /// 同一轮内并发多次 skill 检索只能触发一次下载（单飞）。
+    func testConcurrentSkillSearchDownloadsOnce() async throws {
+        let env = snapshotModelEnv()
+        let anchor = try isolateMissingStaticModels()
+        defer { restoreModelEnv(env); try? FileManager.default.removeItem(at: anchor) }
+
+        let root = anchor.appendingPathComponent("ws", isDirectory: true)
+        let skillsDir = root.appendingPathComponent("skills", isDirectory: true)
+        try FileManager.default.createDirectory(at: skillsDir, withIntermediateDirectories: true)
+
+        var config = AgentConfig()
+        config.workspace = root.path
+        config.ragShimmerEnabled = true
+        config.autoDownloadMissingModels = true
+
+        let lock = NSLock()
+        var calls = 0
+        let retriever = try SkillStaticRetriever(
+            config: config, manager: makeManager(at: skillsDir),
+            downloadRunner: { _, _ in
+                lock.lock(); calls += 1; lock.unlock()
+                try? await Task.sleep(nanoseconds: 80_000_000)
+                throw AgentError.storage("mock download")
+            })
+        defer { retriever.close() }
+
+        await withTaskGroup(of: Void.self) { group in
+            for _ in 0..<3 {
+                group.addTask {
+                    _ = await retriever.search(query: "简历")
+                }
+            }
+        }
+        lock.lock(); let count = calls; lock.unlock()
+        XCTAssertEqual(count, 1, "并发检索应共享同一次下载任务")
+    }
+
+    /// 下载失败后 60s 冷却：网络不可用时不能每轮对话都重复长耗时重试。
+    func testFailedDownloadIsThrottled() async throws {
+        let env = snapshotModelEnv()
+        let anchor = try isolateMissingStaticModels()
+        defer { restoreModelEnv(env); try? FileManager.default.removeItem(at: anchor) }
+
+        let root = anchor.appendingPathComponent("ws", isDirectory: true)
+        let skillsDir = root.appendingPathComponent("skills", isDirectory: true)
+        try FileManager.default.createDirectory(at: skillsDir, withIntermediateDirectories: true)
+
+        var config = AgentConfig()
+        config.workspace = root.path
+        config.ragShimmerEnabled = true
+        config.autoDownloadMissingModels = true
+
+        let lock = NSLock()
+        var calls = 0
+        let retriever = try SkillStaticRetriever(
+            config: config, manager: makeManager(at: skillsDir),
+            downloadRunner: { _, _ in
+                lock.lock(); calls += 1; lock.unlock()
+                throw AgentError.storage("mock offline")
+            })
+        defer { retriever.close() }
+
+        _ = await retriever.search(query: "简历")
+        _ = await retriever.search(query: "法律")
+        lock.lock(); let count = calls; lock.unlock()
+        XCTAssertEqual(count, 1, "失败后冷却期内不应重复触发下载")
+    }
 }

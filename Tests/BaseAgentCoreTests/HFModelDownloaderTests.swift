@@ -1,4 +1,5 @@
 import XCTest
+import Network
 @testable import BaseAgentCore
 
 /// HF 镜像模型下载：文件过滤、必需模型清单解析、（门控的）真实下载。
@@ -557,5 +558,110 @@ final class HFModelDownloaderTests: XCTestCase {
         // 再下载一次应直接跳过（文件已完整）。
         try await downloader.download(repo: repo, file: config, into: dir) { _, _ in }
         XCTAssertTrue(progressCalls > 0)
+    }
+
+    /// 最小本地镜像：单文件 GET，记录请求次数并人为延迟以制造并发重叠。
+    private final class LocalMirrorServer: @unchecked Sendable {
+        private let listener: NWListener
+        private let queue = DispatchQueue(label: "hf-mirror-test")
+        private let body: Data
+        private let delay: TimeInterval
+        private let lock = NSLock()
+        private var count = 0
+
+        var baseURL: String { "http://127.0.0.1:\(listener.port?.rawValue ?? 0)" }
+        var hits: Int { lock.lock(); defer { lock.unlock() }; return count }
+
+        init(body: Data, delay: TimeInterval = 0.08) throws {
+            self.body = body
+            self.delay = delay
+            listener = try NWListener(using: NWParameters.tcp, on: .any)
+            listener.newConnectionHandler = { [weak self] conn in
+                guard let self else { conn.cancel(); return }
+                conn.start(queue: self.queue)
+                self.read(conn, buffer: Data())
+            }
+        }
+
+        private let ready = DispatchSemaphore(value: 0)
+
+        func start() {
+            listener.stateUpdateHandler = { [weak self] state in
+                if case .ready = state { self?.ready.signal() }
+            }
+            listener.start(queue: queue)
+            _ = ready.wait(timeout: .now() + 3)
+        }
+        func stop() { listener.cancel() }
+
+        private func read(_ conn: NWConnection, buffer: Data) {
+            conn.receive(minimumIncompleteLength: 1, maximumLength: 16 * 1024) { [weak self] data, _, _, error in
+                guard let self else { conn.cancel(); return }
+                var buf = buffer
+                if let data { buf.append(data) }
+                guard let headerEnd = buf.range(of: Data("\r\n\r\n".utf8)) else {
+                    if error != nil { conn.cancel() } else { self.read(conn, buffer: buf) }
+                    return
+                }
+                let header = String(data: buf[..<headerEnd.lowerBound], encoding: .utf8) ?? ""
+                let path = header.split(separator: " ").dropFirst().first.map(String.init) ?? ""
+                let wanted = path.hasSuffix("/resolve/main/model.onnx")
+                self.lock.lock()
+                if wanted { self.count += 1 }
+                self.lock.unlock()
+                let payload: Data
+                if wanted {
+                    let head = "HTTP/1.1 200 OK\r\nContent-Length: \(self.body.count)\r\nConnection: close\r\n\r\n"
+                    payload = Data(head.utf8) + self.body
+                } else {
+                    payload = Data("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
+                }
+                self.queue.asyncAfter(deadline: .now() + (wanted ? self.delay : 0)) {
+                    conn.send(content: payload, completion: .contentProcessed { _ in conn.cancel() })
+                }
+            }
+        }
+    }
+
+    /// AppModel 与技能按需下载同时拉同一文件时必须共享单次下载，
+    /// 不能各自写同一个 `.part` 造成截断损坏。
+    func testConcurrentDownloadsShareSingleFileTransfer() async throws {
+        let body = Data(repeating: 0x5A, count: 16_384)
+        let server = try LocalMirrorServer(body: body)
+        server.start()
+        defer { server.stop() }
+        let previous = ProcessInfo.processInfo.environment["HF_MIRROR_BASE"]
+        setenv("HF_MIRROR_BASE", server.baseURL, 1)
+        defer {
+            if let previous { setenv("HF_MIRROR_BASE", previous, 1) } else { unsetenv("HF_MIRROR_BASE") }
+        }
+
+        let dir = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("hf-singleflight-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = HFModelDownloader.FileEntry(path: "model.onnx", size: Int64(body.count))
+
+        let lock = NSLock()
+        var errors: [String] = []
+        await withTaskGroup(of: Void.self) { group in
+            for _ in 0..<2 {
+                group.addTask {
+                    let downloader = HFModelDownloader()
+                    do {
+                        try await downloader.download(
+                            repo: "arlenecc/test-shimmer", file: file, into: dir
+                        ) { _, _ in }
+                    } catch {
+                        lock.lock(); errors.append(error.localizedDescription); lock.unlock()
+                    }
+                }
+            }
+        }
+        XCTAssertTrue(errors.isEmpty, "下载不应失败：\(errors)")
+        XCTAssertEqual(server.hits, 1, "同一文件应只发一次 HTTP 请求")
+        let saved = try Data(contentsOf: dir.appendingPathComponent("model.onnx"))
+        XCTAssertEqual(saved, body)
+        XCTAssertFalse(FileManager.default.fileExists(
+            atPath: dir.appendingPathComponent("model.onnx.part").path))
     }
 }
